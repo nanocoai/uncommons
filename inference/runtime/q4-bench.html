@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>2.2 Unified Q4G64 Looped-MoE WebGPU Scaffold</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: rgba(20, 27, 40, 0.88);
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --green: #34d399;
+      --blue: #60a5fa;
+      --amber: #fbbf24;
+      --red: #f87171;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: radial-gradient(circle at top right, #131c31, var(--bg) 55%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      padding: 20px 24px;
+      line-height: 1.4;
+      min-height: 100vh;
+    }
+    .shell { max-width: 980px; min-width: 0; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .header {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      border-bottom: 1px solid var(--border); padding-bottom: 12px;
+    }
+    h1 { font-size: 19px; font-weight: 650; letter-spacing: -0.02em; }
+    #subtitle { font-size: 11.5px; color: var(--muted); margin-top: 3px; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, monospace; }
+    .header-actions { display: flex; align-items: center; gap: 8px; }
+    .badge {
+      padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      letter-spacing: 0.04em; border: 1px solid transparent;
+    }
+    .badge-pass { background: rgba(52, 211, 153, 0.14); color: var(--green); border-color: rgba(52, 211, 153, 0.35); }
+    .badge-fail { background: rgba(248, 113, 113, 0.14); color: var(--red); border-color: rgba(248, 113, 113, 0.35); }
+    #rerun-btn {
+      background: rgba(148, 163, 184, 0.12); color: var(--text); border: 1px solid var(--border);
+      padding: 5px 10px; border-radius: 8px; font-size: 12px; cursor: pointer;
+    }
+    #rerun-btn:hover { background: rgba(148, 163, 184, 0.22); }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    .kpi-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .kpi-label { font-size: 10px; font-weight: 650; letter-spacing: 0.06em; color: var(--muted); }
+    .kpi-val { font-size: 20px; font-weight: 700; margin-top: 5px; letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 10.5px; color: var(--muted); margin-top: 4px; }
+    .accent-green { color: var(--green); }
+    .accent-blue { color: var(--blue); }
+    .accent-amber { color: var(--amber); }
+    .accent-red { color: var(--red); }
+    .two-col { display: grid; grid-template-columns: 1.15fr 1fr; gap: 12px; align-items: start; }
+    .panel {
+      min-width: 0; overflow-x: auto;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .panel-title { font-size: 11.5px; font-weight: 650; color: #cbd5e1; margin-bottom: 8px; }
+    .data-table { width: 100%; border-collapse: collapse; font-size: 11px; font-family: ui-monospace, SFMono-Regular, monospace; }
+    .data-table th {
+      text-align: left; font-size: 10px; font-weight: 650; color: var(--muted);
+      border-bottom: 1px solid var(--border); padding: 5px 5px;
+    }
+    .data-table td { padding: 5px 5px; border-bottom: 1px solid rgba(148, 163, 184, 0.08); }
+    .ok-cell { color: var(--green); font-weight: 600; }
+    .bad-cell { color: var(--red); font-weight: 600; }
+    .meta-list { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+    .meta-row {
+      display: flex; justify-content: space-between; gap: 8px;
+      padding: 6px 8px; border-radius: 7px; background: rgba(15, 23, 42, 0.55); font-size: 11px;
+    }
+    .meta-k { color: var(--muted); }
+    .meta-v { font-family: ui-monospace, SFMono-Regular, monospace; color: var(--text); text-align: right; }
+    .err-box {
+      background: rgba(248, 113, 113, 0.12); border: 1px solid rgba(248, 113, 113, 0.35);
+      border-radius: 10px; padding: 14px; color: var(--red); font-family: ui-monospace, monospace; font-size: 12px;
+    }
+    @media (max-width: 720px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .kpi-card { min-width: 0; overflow-wrap: anywhere; }
+      .two-col { grid-template-columns: minmax(0, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="header">
+      <div>
+        <h1>2.2 Unified Q4G64 Looped-MoE WebGPU Scaffold</h1>
+        <div id="subtitle">Initializing 2.2a Q4G64 kernels + 2.2b multi-GPUBuffer OPFS loader...</div>
+      </div>
+      <div class="header-actions">
+        <span id="status-badge" class="badge badge-pass">LOADING</span>
+        <button id="rerun-btn" type="button">Re-run</button>
+      </div>
+    </div>
+    <div id="app-body"></div>
+  </div>
+  <script type="module" src="./q4-bench-ui.js"></script>
+</body>
+</html>

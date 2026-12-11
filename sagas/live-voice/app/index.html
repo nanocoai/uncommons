@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Duplex audio bench</title>
+<style>
+  body { max-width: 52rem; margin: 2.5rem auto; padding: 0 1rem; font: 1rem system-ui; color: #172738; }
+  button, input, select { font: inherit; margin: 0 .4rem .4rem 0; padding: .45rem .7rem; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .5rem 0; }
+  label { font-size: .9rem; color: #43576b; }
+  pre { background: #eef2f5; padding: 1rem; overflow: auto; min-height: 8rem; }
+</style>
+<h1>Duplex audio bench</h1>
+<div class="row">
+  <button id="loop">Run 60-second loopback</button>
+  <button id="mic">Check microphone AEC</button>
+  <button id="duplex">Run live duplex (Local Inkling)</button>
+  <button id="stop" disabled>Stop</button>
+</div>
+<div class="row">
+  <label for="endpoint">Backend:</label>
+  <input id="endpoint" type="text" placeholder="Local Inkling through this preview" size="38">
+  <label for="budget">Turn cap (s):</label>
+  <select id="budget">
+    <option value="12" selected>12 s (calibrated)</option>
+    <option value="8">8 s (short)</option>
+    <option value="0">Off (uncalibrated)</option>
+  </select>
+  <label><input id="speech" type="checkbox"> Hear &amp; speak (on-device; use headphones)</label>
+</div>
+<p id="status" role="status">Ready</p>
+<pre id="reply" aria-label="Local model reply"></pre>
+<pre id="trace" aria-label="Recent audio rows"></pre>
+<script type="module" src="./bench.js"></script>
+</html>
