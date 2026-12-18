@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Live voice · Inkling 2 Mini</title>
+<link rel="icon" href="data:,">
+<style>
+  * { box-sizing: border-box }
+  :root { color-scheme: light; font: 16px/1.45 system-ui,sans-serif; color: #122e31; background: #f3f5ef; --green: #086c56 }
+  body { margin: 0; min-height: 100svh; display: grid; place-items: center }
+  main { width: min(940px,100%); padding: 28px }
+  header, .line, dt { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+  header { margin-bottom: 22px; font-size: .88rem; font-weight: 650 }
+  header span { display: inline-flex; gap: 9px; align-items: center }
+  header span:last-child, .caption { color: #48635e; font-weight: 450; font-size: .82rem }
+  h1 { font-size: clamp(2rem,4vw,2.7rem); letter-spacing: -.05em; margin: 0 }
+  h2 { font-size: 1rem; letter-spacing: -.015em; margin: 0 0 16px }
+  .console { background: white; border-radius: 24px; display: grid; grid-template-columns: 1.15fr 1fr; overflow: hidden; box-shadow: 0 8px 36px #04282209 }
+  section { min-width: 0; padding: 30px }
+  .stage { display: flex; flex-direction: column; align-items: center; background: #103c3b; color: #fff; text-align: center }
+  #mode { display: inline-flex; align-items: center; gap: 8px; color: #cce6df; font-size: .9rem }
+  #mode::before { content: ""; width: 8px; height: 8px; background: #8facaa; border-radius: 50% }
+  [data-state=live] #mode::before { background: #90ecc5 }
+  [data-state=error] #mode::before { background: #ff977e }
+  .disc { display: grid; place-items: center; position: relative; margin: 14px auto; flex: 1; min-height: 190px; width: 100% }
+  .disc::before, .disc::after { content: ""; position: absolute; width: 176px; height: 176px; border: 1px solid #ffffff25; border-radius: 50% }
+  .disc::after { width: 136px; height: 136px; background: #ffffff06 }
+  #wave { color: #9ff1cd; transition: transform 110ms linear; z-index: 1 }
+  #status { font-size: .91rem; line-height: 1.4; min-height: 2.8em; margin: 0; color: #e2eeeb; overflow-wrap: anywhere }
+  progress { width: 100%; height: 6px; margin: 7px 0 15px; accent-color: #9ff1cd; visibility: hidden }
+  [data-state=loading] progress { visibility: visible }
+  button { width: 100%; padding: 15px; font: inherit; font-weight: 680; border: 0; border-radius: 15px; background: #a4f3ce; color: #073631; cursor: pointer }
+  button:hover { filter: brightness(1.05) }
+  button:disabled { opacity: .7; cursor: wait }
+  button:focus-visible { outline: 3px solid white; outline-offset: 4px }
+  [data-state=live] button { background: #ffcfbb; color: #5a190f }
+  .level { display: block; font-size: .88rem; margin-top: 12px }
+  meter { display: block; width: 100%; height: 12px; margin-top: 4px; background: #ecf1ee; border-radius: 6px; overflow: hidden }
+  meter::-webkit-meter-bar { border: none; background: #ecf1ee; border-radius: 0 }
+  meter::-webkit-meter-optimum-value { background: var(--green) }
+  #output-level::-webkit-meter-optimum-value { background: #2180a3 }
+  hr { border: 0; border-top: 1px solid #dfe7e4; margin: 23px 0 }
+  dl { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 0; font-variant-numeric: tabular-nums }
+  dt { font-size: .8rem; color: #48635e }
+  dd { margin: 0; font-weight: 600; font-size: 1.55rem; letter-spacing: -.035em }
+  small { font-size: .82rem; font-weight: 450; letter-spacing: normal }
+  #clock { font: 500 .9rem ui-monospace,monospace }
+  .line h2 { margin: 0 }
+  .caption { margin: 10px 0 0 }
+  label[for=manifest] { font-size: .87rem; font-weight: 620 }
+  input { font: .9rem system-ui; width: 100%; border: 1px solid #c9d6d1; border-radius: 9px; padding: 10px; margin-top: 7px; color: inherit; background: #f9fbfa }
+  footer { margin: 16px 2px 0; color: #48635e; font-size: .85rem }
+  @media(max-width: 670px) {
+    main { padding: 16px }
+    section { padding: 20px }
+    .console { grid-template-columns: 1fr }
+    header { margin: 0 2px 13px }
+    .disc { min-height: 108px; margin: 10px 0 }
+    .disc::before { width: 106px; height: 106px }
+    .disc::after { width: 80px; height: 80px }
+    #wave { width: 65px }
+    hr { margin: 16px 0 }
+    input { font-size: 1rem }
+  }
+  @media(prefers-reduced-motion: reduce) { #wave { transform: none !important } }
+</style>
+</head>
+<body data-state="idle">
+<main>
+  <header>
+    <span><svg width="26" height="24" viewBox="0 0 26 24" aria-hidden="true"><path d="M3 9v6m5-9v12m5-15v18m5-15v12m5-9v6" stroke="#086c56" stroke-width="3" stroke-linecap="round"/></svg> Live voice</span>
+    <span>On-device · WebGPU</span>
+  </header>
+  <div class="console">
+    <section class="stage">
+      <h1>Inkling 2 Mini</h1>
+      <span id="mode">Microphone off</span>
+      <div class="disc" aria-hidden="true">
+        <svg id="wave" width="100" height="78" viewBox="0 0 100 78">
+          <path d="M5 36v6m10-15v24m10-33v42m10-32v22m10-42v62m10-50v38m10-44v50m10-38v26m10-22v18m10-12v6" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <p id="status" role="status">Use headphones. Your browser will ask for microphone access after the model loads.</p>
+      <progress id="progress" value="0" max="1" aria-label="Voice files loaded"></progress>
+      <button id="toggle" type="button">Start Live Voice Call</button>
+    </section>
+    <section aria-label="Call details">
+      <div class="line"><h2>Audio levels</h2><span id="clock">00:00</span></div>
+      <label class="level">Microphone<meter id="input-level" value="0"></meter></label>
+      <label class="level">Speaker<meter id="output-level" value="0"></meter></label>
+      <hr>
+      <h2>Processing time per row</h2>
+      <dl>
+        <div><dt>Median · p50</dt><dd><span id="p50">—</span> <small>ms</small></dd></div>
+        <div><dt>Tail · p95</dt><dd><span id="p95">—</span> <small>ms</small></dd></div>
+        <div><dt>Rows</dt><dd id="rows">0</dd></div>
+        <div><dt>Barge-ins</dt><dd id="interruptions">0</dd></div>
+      </dl>
+      <p class="caption">Last 120 rows · 80 ms of audio per row</p>
+      <hr>
+      <label for="manifest">Voice manifest</label>
+      <input id="manifest" type="text" spellcheck="false" autocomplete="off" value="./voice-manifest.json">
+      <p class="caption" id="cache">Requires a cached Inkling pack. Voice files download on first use.</p>
+    </section>
+  </div>
+  <footer>Audio stays in this browser. You can speak while Inkling replies.</footer>
+</main>
+<script type="module" src="./native-call-ui.js"></script>
+</body>
+</html>

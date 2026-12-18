@@ -40,10 +40,12 @@ import {
 	type InklingComposedStreamContext,
 	type InklingKvPersistOptions,
 	type InklingKvPrefixStore,
+	type InklingKvRestoreOptions,
 	type InklingPersistable,
 } from "./inkling-kv-store.ts";
+import { sleepAbortable, type InklingGpuPacing } from "./inkling-power-policy.ts";
 import type { OpenPack } from "../loader/inkling-opfs-store.ts";
-import type { InklingSampling } from "../webgpu/inkling-sampling.ts";
+import { snapshotSampling, type InklingSampling } from "../webgpu/inkling-sampling.ts";
 import {
 	fetchSafetensorsHeader,
 	fetchSafetensorsTensor,
@@ -86,6 +88,7 @@ import {
 	type DFlash2DraftTreeOptions,
 	type DFlash2DraftTreeResult,
 } from "./inkling-dflash2-drafter.ts";
+import { dflashTreeAdaptiveBuildParams } from "../webgpu/inkling-dflash-tree.ts";
 
 // The opt-in DFlash 2 drafter, for `PackSpecLoopOptions.drafterFactory` (re-exported so callers that lazy-load this
 // module get it without a second loader entry).
@@ -101,8 +104,19 @@ export {
 
 /** In dynamic mode, after this many consecutive K=1 steps the loop verifies one draft (K=2) to refresh acceptance stats. */
 export const DYNAMIC_K1_PROBE_EVERY = 16;
+const MIN_COPY_DRAFT_TOKENS = 3;
 /** With `confidenceMaxK`: one-token steps to take before drafting again once drafting looks slower. */
 const CONFIDENCE_K1_RUN = 8;
+
+/**
+ * Counterfactual bare-metal 8 GiB Apple Silicon (3.125 GiB bounded 8gb-cptc-v1) per-width tree step cost curve
+ * (`W=1..8` ms). Calibrated via full 16-prompt + long-context sweeps across linear (`+40..+120 ms/width`) and
+ * concave curves (`+50 ms/width` pollution externality above `W=2`): avoids cold-expert selection bias and
+ * bounded-cache thrashing on wide speculative trees while preserving `W=8` bursts on high-confidence chains.
+ */
+export const BOUNDED_8GB_DEFAULT_TREE_COST_MS: readonly number[] = Object.freeze([
+	105, 125, 175, 225, 275, 325, 375, 425,
+]);
 
 export interface EmpiricalAcceptanceTrackerOptions {
 	maxDraft?: number;
@@ -267,12 +281,17 @@ export interface InklingSpecLoopOptions {
 	defaultVerifyK?: number;
 	/**
 	 * With a shared device, the drafter leaves its draft ids in a GPU buffer and the verify reads them from there in queue
-	 * order, so a step waits on one readback (the verify's) instead of two. Wide prefill chunks also hand their taps to
-	 * the drafter on the GPU, queued behind the chunk, with no tap readback. Separate devices use host draft ids and
-	 * host tap commits. Default false.
+	 * order, so a step waits on one readback (the verify's) instead of two. Prefill also hands taps to the drafter on
+	 * the GPU, except for short batches that exceed its commit width. Separate devices use host draft ids and host
+	 * tap commits. Default false.
 	 */
 	gpuChained?: boolean;
-	/** Commit verifier taps on the GPU. Prefill tails (verify-path chunks) still use the host path. */
+	/**
+	 * Submit an encoded linear GPU draft before verify preparation instead of atomically with its first verify piece.
+	 * Queue order is unchanged; a later verify error resets both engines. Default false.
+	 */
+	earlyDraftSubmit?: boolean;
+	/** Commit speculative decode taps on the GPU. Prefill uses `gpuChained`. */
 	gpuTapCommit?: boolean;
 	/**
 	 * Skip the verify's GPU timestamp readback on steps whose width choice does not use it: fixed-width steps, and K>1
@@ -308,6 +327,8 @@ export interface InklingSpecLoopOptions {
 	useDraftTree?: boolean;
 	/** When `useDraftTree` is true, merge prompt/history suffix n-gram continuations via `matchPromptCopySuffix`. Default true. */
 	treePromptCopy?: boolean;
+	/** Tokens searched for tree prompt copies, including the anchor. Default 8192, maximum 65536. */
+	treePromptCopyScanWindow?: number;
 	/** Optional overrides forwarded to `drafter.draftTree()` when `useDraftTree` is true. */
 	treeOptions?: Omit<DFlash2DraftTreeOptions, "gpuOnly" | "copyIds">;
 	/**
@@ -367,6 +388,11 @@ export interface SpecLoopStepOptions {
 	mode?: "dynamic" | "fixed";
 	verifyK?: number;
 	maxVerifyK?: number;
+	/**
+	 * `maxVerifyK` is the chat backend's default cap, not a request: it bounds the plain dynamic schedule only, and
+	 * confidence and prompt-copy widths keep their own caps (`confidenceMaxK`, `promptCopyMaxK`).
+	 */
+	maxVerifyKIsDefault?: boolean;
 	/** With `promptCopyMinMatch`: more text `streamDecode` may copy drafts from, although it is not in the context. */
 	copySource?: readonly number[];
 	/** Time a confidence draft. Off unless a caller asks, so ordinary chat does not wait on draft timestamps. */
@@ -389,6 +415,8 @@ export interface SpecLoopStreamOptions extends SpecLoopStepOptions {
 	 */
 	turnEndTokenId?: number;
 	signal?: AbortSignal;
+	/** Optional battery-aware GPU burst pacing (drains GPU queue every `decodeBurstTokens` for `decodeBurstGapMs`). */
+	pacing?: InklingGpuPacing;
 	/** Sees every emitted token in order, stop tokens included; return false to stop after it. */
 	onToken?: (tokenId: number) => boolean | void;
 }
@@ -417,6 +445,8 @@ export interface SpecLoopGenerateOptions {
 	stopOnEos?: boolean;
 	recordStepTrace?: boolean;
 	onToken?: (tokenId: number, step: SpecLoopStepRecord) => void;
+	/** Optional cancellation signal checked before reset/prefill and before each decode step. */
+	signal?: AbortSignal;
 	draftOverride?: SpecLoopStepOptions["draftOverride"];
 }
 
@@ -529,6 +559,8 @@ export interface InklingSpecDrafter {
 		numDraft: number,
 		opts?: { readGpuMs?: boolean },
 	): Promise<{ draftTokens: number[]; acceptProbs: number[]; gpuMs?: number | null }>;
+	/** Optional batched path for all rows of a wide prompt chunk. */
+	prepareWideTapCommit?(tapIds: readonly number[]): ((taps: ReadonlyMap<number, GPUBuffer>, rows: number) => void) | undefined;
 	/** Encode a commit of the verify step's tap rows straight from the target's GPU buffers (chained loop). */
 	encodeCommitFromGpu(enc: GPUCommandEncoder, src: GpuCommitSource): void;
 	/** Optional zero-submit GPU-resident W <= 8 best-first tree encoder (`InklingDFlash2Drafter.encodeDraftTree`). */
@@ -550,12 +582,66 @@ export interface InklingSpecDrafter {
 	exportState(snapshot: InklingStateSnapshot): Promise<InklingExportedState>;
 	/** Optional lower bound on exported bytes, available without reading GPU buffers. */
 	exportBytes?(snapshot: InklingStateSnapshot): number;
+	exportCurrentBytes?(): number;
 	importState(state: InklingExportedState, preserveSnapshotsThrough?: number): Promise<void>;
 	/** Optional preflights: throw where `restoreState`/`importState` would, before anything is written, so the loop can
 	 * reject a drafter part before it touches the target. */
 	validateRestoreState?(snapshot: InklingStateSnapshot): void;
 	validateImportState?(state: InklingExportedState): void;
 	destroy(): void;
+}
+
+function destroyResourceSafely(resource: { destroy(): void } | null | undefined): void {
+	if (!resource) return;
+	try {
+		resource.destroy();
+	} catch {
+		// Best-effort GPU teardown so remaining buffers/engines are always released and primary errors are never masked.
+	}
+}
+
+// Only the target's pre-encode check may skip failure cleanup. A real failure
+// can throw the caller's abort reason too, even after a GPU submission.
+const STOP_BEFORE_VERIFY = Symbol("stop before verify");
+
+function abortReason(signal: AbortSignal): unknown {
+	return signal.reason !== undefined ? signal.reason : new DOMException("The operation was aborted.", "AbortError");
+}
+
+function samePrefixMark(a: InklingStatePrefixMark, b: InklingStatePrefixMark): boolean {
+	return a.generation === b.generation && a.rewindSeq === b.rewindSeq;
+}
+
+function exportedStatePartBytes(state: InklingExportedState | InklingDeltaExportedState): number {
+	let sum = 0;
+	for (const p of state.parts) sum += p.byteLength;
+	for (const c of state.children ?? []) sum += exportedStatePartBytes(c);
+	return sum;
+}
+
+function waitQueueWorkDone(queue: GPUQueue | null | undefined, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(abortReason(signal));
+	if (!queue?.onSubmittedWorkDone) return Promise.resolve();
+	const pending = Promise.resolve(queue.onSubmittedWorkDone());
+	if (!signal) return pending;
+	void pending.catch(() => {});
+	return new Promise<void>((resolve, reject) => {
+		const onAbort = () => {
+			signal.removeEventListener("abort", onAbort);
+			reject(abortReason(signal));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		pending.then(
+			() => {
+				signal.removeEventListener("abort", onAbort);
+				resolve();
+			},
+			(err) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(err);
+			},
+		);
+	});
 }
 
 /**
@@ -571,6 +657,8 @@ export class InklingSpecLoop {
 	readonly defaultVerifyK: number;
 	/** See `InklingSpecLoopOptions.gpuChained`; can be toggled between steps. */
 	gpuChained: boolean;
+	/** See `InklingSpecLoopOptions.earlyDraftSubmit`; can be toggled between steps. */
+	earlyDraftSubmit: boolean;
 	gpuTapCommit: boolean;
 	/** See `InklingSpecLoopOptions.skipUnusedGpuTiming`; can be toggled between steps. */
 	skipUnusedGpuTiming: boolean;
@@ -586,10 +674,12 @@ export class InklingSpecLoop {
 	private sampling = false;
 	/** See `InklingSpecLoopOptions.treePromptCopy`; can be toggled between steps. */
 	treePromptCopy: boolean;
+	private readonly treePromptCopyScanWindow: number;
 	/** Optional overrides forwarded to `drafter.draftTree()` when `useDraftTree` is true. */
 	treeOptions: Omit<DFlash2DraftTreeOptions, "gpuOnly" | "copyIds"> | undefined;
 	private readonly promptCopyMinMatch: number;
 	private readonly promptCopyMaxK: number;
+	readonly minCopyWidth = MIN_COPY_DRAFT_TOKENS + 1;
 	/** See `InklingSpecLoopOptions.confidenceMaxK`; can be changed between calls. */
 	confidenceMaxK: number;
 	/** One-token steps left before the next confidence-picked draft. */
@@ -605,7 +695,7 @@ export class InklingSpecLoop {
 	private get maxTokenHistory(): number {
 		return !this.useDraftTree && this.promptCopyMinMatch > 0
 			? InklingSpecLoop.MAX_COPY_HISTORY
-			: InklingSpecLoop.MAX_TOKEN_HISTORY;
+			: Math.max(InklingSpecLoop.MAX_TOKEN_HISTORY, this.treePromptCopyScanWindow - 1);
 	}
 	private readonly maxVerifyKCap: number;
 	/** Row-0-based staging for GPU tap commits of wide prefill chunks: one buffer per tap, and the constants 1..rows. */
@@ -620,6 +710,7 @@ export class InklingSpecLoop {
 		drafter: InklingStateSnapshot;
 		tokenHistory: number[];
 		settled: boolean;
+		failed: boolean;
 	}>();
 
 	constructor(
@@ -668,6 +759,7 @@ export class InklingSpecLoop {
 			...opts.trackerOptions,
 		});
 		this.gpuChained = opts.gpuChained === true;
+		this.earlyDraftSubmit = opts.earlyDraftSubmit === true;
 		this.gpuTapCommit = opts.gpuTapCommit === true;
 		this.skipUnusedGpuTiming = opts.skipUnusedGpuTiming === true;
 		this.pipelineK1 = opts.pipelineK1 === true;
@@ -675,6 +767,11 @@ export class InklingSpecLoop {
 		this.widePrefillTokens = opts.widePrefillTokens ?? 0;
 		this.useDraftTree = opts.useDraftTree === true;
 		this.treePromptCopy = opts.treePromptCopy !== false;
+		this.treePromptCopyScanWindow = opts.treePromptCopyScanWindow ?? InklingSpecLoop.MAX_TOKEN_HISTORY;
+		if (!Number.isSafeInteger(this.treePromptCopyScanWindow) || this.treePromptCopyScanWindow < 1 ||
+			this.treePromptCopyScanWindow > InklingSpecLoop.MAX_COPY_HISTORY) {
+			throw new RangeError(`treePromptCopyScanWindow must be in 1..${InklingSpecLoop.MAX_COPY_HISTORY}`);
+		}
 		this.treeOptions = opts.treeOptions;
 		this.promptCopyMinMatch = opts.promptCopyMinMatch ?? 0;
 		if (!Number.isSafeInteger(this.promptCopyMinMatch) || this.promptCopyMinMatch < 0) {
@@ -702,12 +799,19 @@ export class InklingSpecLoop {
 		device: GPUDevice,
 		urls: PublishedSpecLoopUrls,
 		opts: {
-			targetOptions?: InklingSpecEngineOptions;
+			targetOptions?: InklingSpecEngineOptions & { signal?: AbortSignal };
 			drafterOptions?: InklingDFlareDrafterOptions;
 			mtpConfig?: InklingMtpConfig;
 			loopOptions?: InklingSpecLoopOptions;
 		} = {},
 	): Promise<InklingSpecLoop> {
+		const targetSignal = opts.targetOptions?.signal;
+		const drafterSignal = opts.drafterOptions?.signal;
+		// Either request can cancel the shared load. An absent signal must not clear the other one.
+		const loadSignal = targetSignal && drafterSignal && targetSignal !== drafterSignal
+			? AbortSignal.any([targetSignal, drafterSignal])
+			: targetSignal ?? drafterSignal;
+		loadSignal?.throwIfAborted();
 		const target = await InklingSpecEngine.fromUrl(
 			device,
 			{
@@ -715,16 +819,20 @@ export class InklingSpecLoop {
 				configUrl: urls.configUrl,
 				quantConfigUrl: urls.quantConfigUrl,
 			},
-			opts.targetOptions,
+			{ ...opts.targetOptions, ...(loadSignal ? { signal: loadSignal } : {}) },
 		);
 		let drafter: InklingDFlareDrafter | undefined;
 		try {
+			loadSignal?.throwIfAborted();
 			const bindings = target.getDrafterWeightBindings();
+			const unembedFetchOpts = loadSignal ? { signal: loadSignal } : {};
 			const unembed = bindings.unembed ?? (await fetchSafetensorsTensor(
 				urls.modelSafetensorsUrl,
-				await fetchSafetensorsHeader(urls.modelSafetensorsUrl),
+				await fetchSafetensorsHeader(urls.modelSafetensorsUrl, unembedFetchOpts),
 				"model.llm.unembed.weight",
+				unembedFetchOpts,
 			)).bytes;
+			loadSignal?.throwIfAborted();
 			drafter = await InklingDFlareDrafter.fromUrl(
 				device,
 				urls.mtpSafetensorsUrl,
@@ -736,12 +844,14 @@ export class InklingSpecLoop {
 					drafterFormat: opts.drafterOptions?.drafterFormat === undefined
 						? "q4"
 						: opts.drafterOptions.drafterFormat,
+					...(loadSignal ? { signal: loadSignal } : {}),
 				},
 			);
+			loadSignal?.throwIfAborted();
 			return new InklingSpecLoop(target, drafter, opts.loopOptions);
 		} catch (err) {
-			drafter?.destroy();
-			target.destroy();
+			destroyResourceSafely(drafter);
+			destroyResourceSafely(target);
 			throw err;
 		}
 	}
@@ -817,8 +927,8 @@ export class InklingSpecLoop {
 			loadSignal?.throwIfAborted();
 			return new InklingSpecLoop(target, drafter, opts.loopOptions);
 		} catch (err) {
-			drafter?.destroy();
-			target.destroy();
+			destroyResourceSafely(drafter);
+			destroyResourceSafely(target);
 			throw err;
 		}
 	}
@@ -868,8 +978,8 @@ export class InklingSpecLoop {
 			);
 			return new InklingSpecLoop(target, drafter, opts.loopOptions);
 		} catch (err) {
-			drafter?.destroy();
-			target.destroy();
+			destroyResourceSafely(drafter);
+			destroyResourceSafely(target);
 			throw err;
 		}
 	}
@@ -901,8 +1011,8 @@ export class InklingSpecLoop {
 			});
 			return new InklingSpecLoop(target, drafter, opts.loopOptions);
 		} catch (err) {
-			drafter?.destroy();
-			target.destroy();
+			destroyResourceSafely(drafter);
+			destroyResourceSafely(target);
 			throw err;
 		}
 	}
@@ -953,11 +1063,11 @@ export class InklingSpecLoop {
 		this.assertIdle();
 		if (s && this.useDraftTree) throw new Error("Sampling needs linear speculative decoding (useDraftTree is on)");
 		this.busy = true;
-		this.sampling = false;
 		try {
-			await this.target.setSampling(s);
-			await this.drafter.setSampling?.(s);
-			this.sampling = s !== null;
+			const next = snapshotSampling(s);
+			await this.target.setSampling(next);
+			await this.drafter.setSampling?.(next);
+			this.sampling = next !== null;
 		} catch (err) {
 			// All or nothing: a failed sampled compile leaves both models greedy.
 			if (s) {
@@ -973,11 +1083,13 @@ export class InklingSpecLoop {
 					rollbackErrors.push(rollbackErr);
 				}
 				if (rollbackErrors.length > 0) {
+					this.sampling = true;
 					throw new AggregateError(
 						[err, ...rollbackErrors],
 						"InklingSpecLoop.setSampling failed and greedy rollback also threw",
 					);
 				}
+				this.sampling = false;
 			}
 			throw err;
 		} finally {
@@ -1047,12 +1159,14 @@ export class InklingSpecLoop {
 		const fixed = (opts.mode ?? this.defaultMode) === "fixed";
 		const fixedK = fixed ? opts.verifyK ?? this.defaultVerifyK : this.maxVerifyKCap;
 		const posCap = Math.min(this.target.maxGlobalPositions, this.drafter.maxGlobalPositions) - this.target.currentPosition;
-		const widthOpts = !fixed && this.promptCopyMaxK > 0 ? { ...opts, maxVerifyK: this.promptCopyMaxK } : opts;
+		const widthOpts = !fixed && this.promptCopyMaxK > 0
+			? { ...opts, maxVerifyK: opts.maxVerifyKIsDefault ? this.promptCopyMaxK : Math.min(this.promptCopyMaxK, opts.maxVerifyK ?? this.maxVerifyKCap) }
+			: opts;
 		const maxTokens = Math.min(this.verifyWidthCap(widthOpts, posCap), fixedK, remaining) - 1;
-		if (maxTokens < 3) return [];
+		if (maxTokens < MIN_COPY_DRAFT_TOKENS) return [];
 		const h = this.tokenHistory;
 		if (h.length + 1 < n) return [];
-		const minTail = fixed ? maxTokens : 3;
+		const minTail = fixed ? maxTokens : MIN_COPY_DRAFT_TOKENS;
 		const maxMatch = Math.min(h.length + 1, Math.max(n, 256));
 		// Match anchor + reversed history while scanning each source backwards. A
 		// prefix table prevents repetitive tokens from rescanning the same suffix.
@@ -1099,7 +1213,7 @@ export class InklingSpecLoop {
 
 	/** Whether `streamDecode` drafts by copying, so a caller can skip preparing a `copySource`. */
 	get copiesText(): boolean {
-		return this.promptCopyMinMatch > 0 && !this.useDraftTree;
+		return this.promptCopyMinMatch > 0 && !this.useDraftTree && this.maxVerifyKCap >= this.minCopyWidth;
 	}
 
 	/** KV position shared by the target and the drafter (they agree whenever the loop is idle). */
@@ -1115,15 +1229,23 @@ export class InklingSpecLoop {
 			throw new Error(`Target/drafter position desync before snapshot: ${position} vs ${this.drafter.contextLength}`);
 		}
 		const target = this.target.captureState();
+		let drafter: InklingStateSnapshot | undefined;
 		try {
-			const drafter = this.drafter.captureState();
+			drafter = this.drafter.captureState();
 			const snapshot = combineStateSnapshots(position, [target, drafter]);
-			const state = { target, drafter, tokenHistory: [...this.tokenHistory], settled: false };
+			const state = { target, drafter, tokenHistory: [...this.tokenHistory], settled: false, failed: false };
 			this.stateSnapshots.set(snapshot, state);
-			void snapshot.ready.then(() => { state.settled = true; }, () => {});
+			void snapshot.ready.then(
+				() => { state.settled = true; },
+				() => {
+					state.settled = true;
+					state.failed = true;
+				},
+			);
 			return snapshot;
 		} catch (err) {
-			target.destroy();
+			destroyResourceSafely(drafter);
+			destroyResourceSafely(target);
 			throw err;
 		}
 	}
@@ -1136,7 +1258,7 @@ export class InklingSpecLoop {
 		// One part can settle before the other; reject before either engine copies state back.
 		if (!state.settled) throw new Error("Spec loop: await snapshot.ready before restoring it");
 		const { target, drafter } = state;
-		if (!snapshot.valid || !target.valid || !drafter.valid) throw new Error(`Spec loop snapshot at position ${snapshot.position} is no longer valid`);
+		if (state.failed || !snapshot.valid || !target.valid || !drafter.valid) throw new Error(`Spec loop snapshot at position ${snapshot.position} is no longer valid`);
 		this.drafter.validateRestoreState?.(drafter);
 		this.target.restoreState(target);
 		try {
@@ -1158,6 +1280,16 @@ export class InklingSpecLoop {
 		return this.target.isPrefixIntact(mark, position);
 	}
 
+	/** Size the current export without capturing or reading GPU buffers. */
+	exportCurrentBytes(): number | undefined {
+		this.assertIdle();
+		if (this.target.currentPosition !== this.drafter.contextLength) {
+			throw new Error("Target/drafter position desync before export sizing");
+		}
+		const drafterBytes = this.drafter.exportCurrentBytes?.();
+		return drafterBytes === undefined ? undefined : this.target.exportBytes() + drafterBytes;
+	}
+
 	/** Exact target-plus-drafter export size for a captured snapshot, without reading GPU buffers. */
 	exportSnapshotBytes(snapshot: InklingStateSnapshot): number | undefined {
 		const state = this.stateSnapshots.get(snapshot);
@@ -1168,9 +1300,16 @@ export class InklingSpecLoop {
 
 	/** Copy a valid snapshot's target and drafter state to the CPU for persistence (see `InklingSpecEngine.exportState`). */
 	async exportState(snapshot: InklingStateSnapshot, maxStateBytes = Number.POSITIVE_INFINITY): Promise<InklingExportedState> {
+		if (this.destroyed) throw new Error("InklingSpecLoop has been destroyed");
+		if (maxStateBytes !== Number.POSITIVE_INFINITY && (!Number.isFinite(maxStateBytes) || maxStateBytes < 0)) {
+			throw new RangeError(`InklingSpecLoop: invalid export byte budget (${maxStateBytes})`);
+		}
 		const state = this.stateSnapshots.get(snapshot);
 		if (!state) throw new Error("Spec loop snapshot was not captured by this loop");
 		const { target, drafter } = state;
+		if (!state.settled || state.failed || !snapshot.valid || !target.valid || !drafter.valid) {
+			throw new Error(`Spec loop snapshot at position ${snapshot.position} is not exportable`);
+		}
 		if (maxStateBytes !== Number.POSITIVE_INFINITY) {
 			const targetBytes = this.target.exportBytes(target);
 			const drafterBytes = this.drafter.exportBytes?.(drafter) ?? 0;
@@ -1178,8 +1317,21 @@ export class InklingSpecLoop {
 				throw new RangeError("InklingSpecLoop: checkpoint exceeds the export byte budget");
 			}
 		}
-		const children = [await this.target.exportState(target), await this.drafter.exportState(drafter)];
-		return { engine: "InklingSpecLoop", layout: "target+drafter", position: snapshot.position, parts: [], children };
+		let targetState: InklingExportedState;
+		let drafterState: InklingExportedState;
+		try {
+			targetState = await this.target.exportState(target);
+			if (this.destroyed) throw new Error("InklingSpecLoop has been destroyed");
+			drafterState = await this.drafter.exportState(drafter);
+			if (this.destroyed) throw new Error("InklingSpecLoop has been destroyed");
+		} catch (err) {
+			if (this.destroyed) throw new Error("InklingSpecLoop has been destroyed");
+			throw err;
+		}
+		if (maxStateBytes !== Number.POSITIVE_INFINITY && exportedStatePartBytes(targetState) + exportedStatePartBytes(drafterState) > maxStateBytes) {
+			throw new RangeError("InklingSpecLoop: checkpoint exceeds the export byte budget");
+		}
+		return { engine: "InklingSpecLoop", layout: "target+drafter", position: snapshot.position, parts: [], children: [targetState, drafterState] };
 	}
 
 	/** Copy only newly grown target global-KV ranges `[startPosition .. snapshot.position)` plus target snapshot & drafter state. */
@@ -1188,18 +1340,38 @@ export class InklingSpecLoop {
 		startPosition: number,
 		maxStateBytes = Number.POSITIVE_INFINITY,
 	): Promise<InklingDeltaExportedState> {
+		if (this.destroyed) throw new Error("InklingSpecLoop has been destroyed");
+		if (maxStateBytes !== Number.POSITIVE_INFINITY && (!Number.isFinite(maxStateBytes) || maxStateBytes < 0)) {
+			throw new RangeError(`InklingSpecLoop: invalid export byte budget (${maxStateBytes})`);
+		}
 		const state = this.stateSnapshots.get(snapshot);
 		if (!state) throw new Error("Spec loop snapshot was not captured by this loop");
 		const { target, drafter } = state;
+		if (!state.settled || state.failed || !snapshot.valid || !target.valid || !drafter.valid) {
+			throw new Error(`Spec loop snapshot at position ${snapshot.position} is not exportable`);
+		}
+		let targetBytes = 0;
 		if (maxStateBytes !== Number.POSITIVE_INFINITY) {
-			const targetBytes = this.target.exportBytes(target);
+			targetBytes = this.target.exportBytes(target);
 			const drafterBytes = this.drafter.exportBytes?.(drafter) ?? 0;
 			if (targetBytes + drafterBytes > maxStateBytes) {
 				throw new RangeError("InklingSpecLoop: checkpoint exceeds the export byte budget");
 			}
 		}
-		const targetDelta = await this.target.exportStateDelta(target, startPosition);
-		const drafterState = await this.drafter.exportState(drafter);
+		let targetDelta: InklingDeltaExportedState;
+		let drafterState: InklingExportedState;
+		try {
+			targetDelta = await this.target.exportStateDelta(target, startPosition);
+			if (this.destroyed) throw new Error("InklingSpecLoop has been destroyed");
+			drafterState = await this.drafter.exportState(drafter);
+			if (this.destroyed) throw new Error("InklingSpecLoop has been destroyed");
+		} catch (err) {
+			if (this.destroyed) throw new Error("InklingSpecLoop has been destroyed");
+			throw err;
+		}
+		if (maxStateBytes !== Number.POSITIVE_INFINITY && targetBytes + exportedStatePartBytes(drafterState) > maxStateBytes) {
+			throw new RangeError("InklingSpecLoop: checkpoint exceeds the export byte budget");
+		}
 		return {
 			engine: "InklingSpecLoop",
 			layout: "target+drafter",
@@ -1220,7 +1392,19 @@ export class InklingSpecLoop {
 	): Promise<void> {
 		this.assertIdle();
 		const [target, drafter] = state.children ?? [];
-		if (state.engine !== "InklingSpecLoop" || !target || !drafter || target.position !== state.position || drafter.position !== state.position) {
+		if (
+			state.engine !== "InklingSpecLoop" ||
+			state.layout !== "target+drafter" ||
+			!Number.isSafeInteger(state.position) ||
+			state.position < 0 ||
+			state.parts.length !== 0 ||
+			!Array.isArray(state.children) ||
+			state.children.length !== 2 ||
+			!target ||
+			!drafter ||
+			target.position !== state.position ||
+			drafter.position !== state.position
+		) {
 			throw new Error("Exported state is not a spec loop state");
 		}
 		if (prefixTokens !== undefined && prefixTokens.length !== state.position) {
@@ -1230,14 +1414,26 @@ export class InklingSpecLoop {
 		if (history.length > 0) this.checkedPrompt(history);
 		// Reject an incompatible drafter part before the target is overwritten (a failure after that resets both).
 		this.drafter.validateImportState?.(drafter);
+		const posBefore = this.target.currentPosition;
+		const markBefore = this.target.getPrefixMark();
+		let targetImported = false;
 		this.busy = true;
 		try {
 			await this.target.importState(target, prefixTokens, preserveSnapshotsThrough);
+			targetImported = true;
 			await this.drafter.importState(drafter, preserveSnapshotsThrough);
 			this.tokenHistory.length = 0;
 			this.appendTokenHistory(history);
 		} catch (err) {
-			this.resetAfterFailure(err);
+			if (
+				targetImported ||
+				!samePrefixMark(markBefore, this.target.getPrefixMark()) ||
+				this.target.currentPosition !== posBefore ||
+				this.drafter.contextLength !== posBefore
+			) {
+				this.resetAfterFailure(err);
+			}
+			throw err;
 		} finally {
 			this.busy = false;
 		}
@@ -1255,6 +1451,9 @@ export class InklingSpecLoop {
 		if (
 			header.engine !== "InklingSpecLoop" ||
 			header.layout !== "target+drafter" ||
+			!Number.isSafeInteger(header.position) ||
+			header.position < 0 ||
+			header.partLengths.length !== 0 ||
 			!targetHdr ||
 			!drafterHdr ||
 			header.children!.length !== 2 ||
@@ -1268,35 +1467,68 @@ export class InklingSpecLoop {
 		}
 		const history = prefixTokens?.slice(-this.maxTokenHistory) ?? [];
 		if (history.length > 0) this.checkedPrompt(history);
+		const posBefore = this.target.currentPosition;
+		const markBefore = this.target.getPrefixMark();
 		let validatedDrafter: InklingExportedState | undefined;
-		let targetTouched = false;
+		let streamStarted = false;
+		let targetStreamed = false;
+		let finishPromise: Promise<void> | undefined;
 		let finishedChildren = false;
 		this.busy = true;
 		try {
 			await run({
 				validateChildren: (children) => {
-					if (children.length !== 1 || children[0]!.position !== header.position) {
+					if (validatedDrafter !== undefined || streamStarted || finishedChildren) {
+						throw new Error("Spec loop drafter children were already validated");
+					}
+					const child = children[0];
+					if (
+						children.length !== 1 ||
+						!child ||
+						child.engine !== drafterHdr.engine ||
+						child.layout !== drafterHdr.layout ||
+						child.position !== header.position ||
+						child.parts.length !== drafterHdr.partLengths.length ||
+						child.parts.some((p, i) => p.byteLength !== drafterHdr.partLengths[i])
+					) {
 						throw new Error("Exported state is not a spec loop state");
 					}
-					this.drafter.validateImportState?.(children[0]!);
-					validatedDrafter = children[0]!;
+					this.drafter.validateImportState?.(child);
+					validatedDrafter = child;
 				},
 				streamChild0: async (stream) => {
 					if (!validatedDrafter) throw new Error("Spec loop drafter must be validated before streaming target");
-					targetTouched = true;
+					if (streamStarted || finishedChildren) throw new Error("Spec loop target stream was already started");
+					streamStarted = true;
 					await this.target.importStateStream(targetHdr, stream, prefixTokens, preserveSnapshotsThrough);
+					targetStreamed = true;
 				},
 				finishChildren: async () => {
-					if (!targetTouched || !validatedDrafter) throw new Error("Spec loop target stream must finish before importing drafter");
-					await this.drafter.importState(validatedDrafter, preserveSnapshotsThrough);
-					this.tokenHistory.length = 0;
-					this.appendTokenHistory(history);
-					finishedChildren = true;
+					if (!targetStreamed || !validatedDrafter) throw new Error("Spec loop target stream must finish before importing drafter");
+					const drafter = validatedDrafter;
+					if (finishPromise) {
+						await finishPromise;
+						throw new Error("Spec loop composed streaming import already started finishing");
+					}
+					finishPromise = (async () => {
+						await this.drafter.importState(drafter, preserveSnapshotsThrough);
+						this.tokenHistory.length = 0;
+						this.appendTokenHistory(history);
+						finishedChildren = true;
+					})();
+					await finishPromise;
 				},
 			});
 			if (!finishedChildren) throw new Error("Spec loop composed streaming import did not finish");
 		} catch (err) {
-			if (targetTouched) this.resetAfterFailure(err);
+			if (
+				targetStreamed ||
+				!samePrefixMark(markBefore, this.target.getPrefixMark()) ||
+				this.target.currentPosition !== posBefore ||
+				this.drafter.contextLength !== posBefore
+			) {
+				this.resetAfterFailure(err);
+			}
 			throw err;
 		} finally {
 			this.busy = false;
@@ -1309,7 +1541,7 @@ export class InklingSpecLoop {
 	 */
 	async prefill(
 		promptTokens: number[],
-		opts: { chunkSize?: number; signal?: AbortSignal; interior?: boolean } = {},
+		opts: { chunkSize?: number; signal?: AbortSignal; interior?: boolean; pacing?: InklingGpuPacing } = {},
 	): Promise<SpecLoopPrefillResult> {
 		this.assertIdle();
 		this.busy = true;
@@ -1322,7 +1554,7 @@ export class InklingSpecLoop {
 
 	private async prefillInternal(
 		promptTokens: number[],
-		opts: { chunkSize?: number; signal?: AbortSignal; interior?: boolean } = {},
+		opts: { chunkSize?: number; signal?: AbortSignal; interior?: boolean; pacing?: InklingGpuPacing } = {},
 	): Promise<SpecLoopPrefillResult> {
 		const tokens = this.checkedPrompt(promptTokens);
 		const chunkSize = opts.chunkSize ?? this.maxVerifyKCap;
@@ -1353,35 +1585,70 @@ export class InklingSpecLoop {
 		if (wide !== 0 && (!Number.isSafeInteger(wide) || wide < 16 || wide % 8 !== 0 || wide > InklingSpecEngine.MAX_WIDE_PREFILL_TOKENS)) {
 			throw new RangeError(`widePrefillTokens (${wide}) must be 0 or a multiple of 8 in 16..${InklingSpecEngine.MAX_WIDE_PREFILL_TOKENS}`);
 		}
-		const useWide = wide !== 0 && this.target.supportsWidePrefill;
+		const prefillPacing = opts.pacing;
+		const signalOpt = opts.signal ? { signal: opts.signal } : {};
+		const maxPrefillCap =
+			prefillPacing &&
+			prefillPacing.maxPrefillChunkTokens !== null &&
+			Number.isFinite(prefillPacing.maxPrefillChunkTokens) &&
+			prefillPacing.maxPrefillChunkTokens >= 1
+				? Math.floor(prefillPacing.maxPrefillChunkTokens)
+				: null;
+		const prefillGapMs =
+			prefillPacing && Number.isFinite(prefillPacing.prefillChunkGapMs) && prefillPacing.prefillChunkGapMs > 0
+				? prefillPacing.prefillChunkGapMs
+				: 0;
+		const prefillSleep = prefillPacing?.sleep ?? sleepAbortable;
+		const effectiveWide =
+			wide === 0 || !this.target.supportsWidePrefill
+				? 0
+				: maxPrefillCap !== null
+					? (() => {
+							const capped = Math.min(wide, Math.floor(maxPrefillCap / 8) * 8);
+							return capped >= 16 ? capped : 0;
+						})()
+					: wide;
+		const useWide = effectiveWide >= 16;
+		const chainPrefill = this.gpuChained && this.target.device === this.drafter.device;
+		// The drafter commits at most min(8, maxCommitRows) rows per call.
+		const dCfg = this.drafter.config;
+		const maxCommitRows = dCfg?.localLayerIds?.length
+			? Math.min(dCfg.blockSize, dCfg.slidingWindowSize)
+			: (dCfg?.blockSize ?? 8);
+		const commitStep = Math.max(1, Math.min(8, maxCommitRows));
+		const effectiveChunkSize =
+			maxPrefillCap !== null
+				? Math.max(1, Math.min(chunkSize, this.maxVerifyKCap, maxPrefillCap))
+				: Math.min(chunkSize, this.maxVerifyKCap);
+		const waitPrefillCooldown = async () => {
+			await this.drainPacingQueues(opts.signal);
+			opts.signal?.throwIfAborted();
+			await prefillSleep(prefillGapMs, opts.signal);
+		};
 		for (let i = 0; i < tokens.length; ) {
 			// Target and drafter agree at every chunk boundary, so a cancelled request can stop here (callers reset).
 			opts.signal?.throwIfAborted();
 			const remaining = tokens.length - i;
-			const wideN = useWide ? Math.min(wide, remaining - (remaining % 8)) : 0;
+			const wideN = useWide ? Math.min(effectiveWide, remaining - (remaining % 8)) : 0;
 			if (wideN >= 16) {
 				const skipLogits = i + wideN < tokens.length || opts.interior === true;
-				// The drafter commits at most min(8, maxCommitRows) rows per call.
-				const dCfg = this.drafter.config;
-				const maxCommitRows = dCfg?.localLayerIds?.length
-					? Math.min(dCfg.blockSize, dCfg.slidingWindowSize)
-					: (dCfg?.blockSize ?? 8);
-				const commitStep = Math.max(1, Math.min(8, maxCommitRows));
 				let res: Awaited<ReturnType<InklingSpecEngine["prefillWide"]>>;
-				if (this.gpuChained && this.target.device === this.drafter.device) {
+				if (chainPrefill) {
 					// Chained: the commits are queued behind the chunk straight from its GPU taps, so nothing waits on a tap
 					// readback and the next chunk starts as soon as this one ends.
 					await this.drafter.ensureContextCapacity(this.drafter.contextLength + wideN);
 					opts.signal?.throwIfAborted();
-					const stage = this.prepareWideCommitStage(commitStep);
+					const stage = this.drafter.prepareWideTapCommit?.(tapIds) ?? this.prepareWideCommitStage(commitStep);
 					let commitStarted = false;
 					try {
 						res = await this.target.prefillWide(tokens.slice(i, i + wideN), {
+							...signalOpt,
 							...(skipLogits ? { skipLogits: true } : {}),
 							onTapsSubmitted: (taps, rows) => {
 								commitStarted = true;
 								const c0 = performance.now();
-								this.commitWideTapsFromGpu(taps, rows, commitStep, stage);
+								if (typeof stage === "function") stage(taps, rows);
+								else this.commitWideTapsFromGpu(taps, rows, commitStep, stage);
 								commitWallMs += performance.now() - c0;
 							},
 						});
@@ -1391,10 +1658,15 @@ export class InklingSpecLoop {
 						throw error;
 					}
 				} else {
-					res = await this.target.prefillWide(
-						tokens.slice(i, i + wideN),
-						skipLogits ? { readTaps: true, skipLogits: true } : { readTaps: true },
-					);
+					try {
+						res = await this.target.prefillWide(
+							tokens.slice(i, i + wideN),
+							{ readTaps: true, ...signalOpt, ...(skipLogits ? { skipLogits: true } : {}) },
+						);
+					} catch (error) {
+						if (this.target.currentPosition !== this.drafter.contextLength) this.resetAfterFailure(error);
+						throw error;
+					}
 					try {
 						if (!res.taps) throw new Error("Target prefillWide did not return capture taps");
 						const taps4 = packCommittedTaps(res.taps, tapIds, wideN, H);
@@ -1417,29 +1689,57 @@ export class InklingSpecLoop {
 				this.appendTokenHistory(tokens.slice(i, i + wideN));
 				if (!skipLogits) anchorToken = res.nextAnchor;
 				i += wideN;
+				if (prefillGapMs > 0 && i < tokens.length) await waitPrefillCooldown();
 				continue;
 			}
-			const chunk = tokens.slice(i, i + Math.min(chunkSize, this.maxVerifyKCap));
+			const chunk = tokens.slice(i, i + effectiveChunkSize);
 			i += chunk.length;
-			const res = await this.target.forwardVerifyBatch(chunk, { mode: "prefill", readTaps: true });
+			const gpuTapCommit = chainPrefill && chunk.length <= commitStep ? this.drafter : undefined;
+			if (gpuTapCommit) {
+				// Grow before encoding. A failed growth or cancellation leaves the previous prefix usable.
+				const end = this.target.currentPosition + chunk.length;
+				if (end > gpuTapCommit.globalPositionCapacity) {
+					await gpuTapCommit.ensureContextCapacity(end);
+					opts.signal?.throwIfAborted();
+				}
+				if (end > this.target.globalPositionCapacity) {
+					await this.target.ensureGlobalPositions(end);
+					opts.signal?.throwIfAborted();
+				}
+			}
+			let res: InklingVerifyBatchResult;
+			try {
+				res = await this.target.forwardVerifyBatch(chunk, {
+					mode: "prefill", readTaps: !gpuTapCommit, gpuTapCommit, combineGpuTapCommit: true, ...signalOpt,
+				});
+			} catch (error) {
+				// A failed readback can leave a GPU commit pending even when the host positions still match.
+				if (gpuTapCommit || this.target.currentPosition !== this.drafter.contextLength) this.resetAfterFailure(error);
+				throw error;
+			}
 			if (res.gpuMs !== null) gpuSum += res.gpuMs;
 			else hasGpu = false;
-			try {
-				if (!res.taps) throw new Error("Target forwardVerifyBatch did not return capture taps");
-				const taps4 = packCommittedTaps(res.taps, tapIds, chunk.length, H);
-				const c0 = performance.now();
-				await this.drafter.commitContextTaps(taps4, chunk.length);
-				commitWallMs += performance.now() - c0;
-			} catch (error) {
-				this.resetAfterFailure(error);
+			if (!gpuTapCommit) {
+				try {
+					if (!res.taps) throw new Error("Target forwardVerifyBatch did not return capture taps");
+					const taps4 = packCommittedTaps(res.taps, tapIds, chunk.length, H);
+					const c0 = performance.now();
+					await this.drafter.commitContextTaps(taps4, chunk.length);
+					commitWallMs += performance.now() - c0;
+				} catch (error) {
+					this.resetAfterFailure(error);
+				}
 			}
 			this.appendTokenHistory(chunk);
 			anchorToken = res.nextAnchor;
+			if (prefillGapMs > 0 && i < tokens.length) await waitPrefillCooldown();
 		}
 
 		if (this.target.currentPosition !== this.drafter.contextLength) {
-			throw new Error(
-				`Target/drafter position desync after prefill: ${this.target.currentPosition} vs ${this.drafter.contextLength}`,
+			this.resetAfterFailure(
+				new Error(
+					`Target/drafter position desync after prefill: ${this.target.currentPosition} vs ${this.drafter.contextLength}`,
+				),
 			);
 		}
 		opts.signal?.throwIfAborted();
@@ -1469,15 +1769,15 @@ export class InklingSpecLoop {
 				staged.set(id, device.createBuffer({ size: step * rowBytes, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST }));
 			}
 		} catch (error) {
-			counts.destroy();
-			for (const buffer of staged.values()) buffer.destroy();
+			destroyResourceSafely(counts);
+			for (const buffer of staged.values()) destroyResourceSafely(buffer);
 			throw error;
 		}
 		const stage = { rows: step, rowBytes, taps: staged, counts };
 		this.wideCommitStage = stage;
 		if (current) {
-			for (const buffer of current.taps.values()) buffer.destroy();
-			current.counts.destroy();
+			for (const buffer of current.taps.values()) destroyResourceSafely(buffer);
+			destroyResourceSafely(current.counts);
 		}
 		return stage;
 	}
@@ -1494,7 +1794,7 @@ export class InklingSpecLoop {
 		const { rowBytes } = stage;
 		for (let r = 0; r < rows; r += step) {
 			const take = Math.min(step, rows - r);
-			const enc = device.createCommandEncoder();
+			const enc = device.createCommandEncoder({ label: "dspark_prefill_commit" });
 			for (const id of tapIds) {
 				const src = taps.get(id);
 				if (!src) throw new Error(`Target prefillWide did not capture tap ${id}`);
@@ -1519,11 +1819,15 @@ export class InklingSpecLoop {
 	 *   4. Commit ONLY the `committed = accepted + 1` accepted positions' 4-tap stacks into the drafter.
 	 *   5. Update online acceptance probabilities & `InklingDynamicKController` latency EMAs.
 	 */
-	async step(anchorToken: number, opts: SpecLoopStepOptions = {}): Promise<SpecLoopStepRecord> {
+	step(anchorToken: number, opts: SpecLoopStepOptions, signal: AbortSignal | undefined): Promise<SpecLoopStepRecord | null>;
+	step(anchorToken: number, opts?: SpecLoopStepOptions): Promise<SpecLoopStepRecord>;
+	async step(anchorToken: number, opts: SpecLoopStepOptions = {}, signal?: AbortSignal): Promise<SpecLoopStepRecord | null> {
 		this.assertIdle();
+		if (signal?.aborted) return null;
 		this.busy = true;
 		try {
-			return await this.stepInternal(anchorToken, opts);
+			// Null means the anchor was never fed. Submitted verifies still return their committed tokens.
+			return await this.stepInternal(anchorToken, opts, undefined, true, signal);
 		} finally {
 			this.busy = false;
 		}
@@ -1558,6 +1862,7 @@ export class InklingSpecLoop {
 	 */
 	async streamDecode(anchorToken: number, maxEmit: number, opts: SpecLoopStreamOptions = {}): Promise<SpecLoopStreamResult> {
 		this.assertIdle();
+		if (this.sampling && this.useDraftTree) throw new Error("Sampling needs linear speculative decoding (useDraftTree is on)");
 		if (!Number.isSafeInteger(maxEmit) || maxEmit < 1) throw new RangeError(`maxEmit (${maxEmit}) must be a positive integer`);
 		this.checkStepOptions(opts);
 		this.busy = true;
@@ -1572,7 +1877,10 @@ export class InklingSpecLoop {
 
 	private async streamDecodeInternal(anchorToken: number, maxEmit: number, opts: SpecLoopStreamOptions): Promise<SpecLoopStreamResult> {
 		const stops = new Set(opts.stopTokenIds ?? []);
-		const stepOpts: SpecLoopStepOptions = { mode: opts.mode, verifyK: opts.verifyK, maxVerifyK: opts.maxVerifyK, copySource: opts.copySource, draftOverride: opts.draftOverride, timeDraftGpu: opts.timeDraftGpu };
+		const stepOpts: SpecLoopStepOptions = {
+			mode: opts.mode, verifyK: opts.verifyK, maxVerifyK: opts.maxVerifyK, maxVerifyKIsDefault: opts.maxVerifyKIsDefault,
+			copySource: opts.copySource, draftOverride: opts.draftOverride, timeDraftGpu: opts.timeDraftGpu,
+		};
 		const res: SpecLoopStreamResult = {
 			emittedTokens: [], fedTokens: [], stopReason: "length", nextAnchor: anchorToken,
 			steps: 0, pipelinedSteps: 0, drafted: 0, accepted: 0, gpuMs: 0,
@@ -1602,15 +1910,56 @@ export class InklingSpecLoop {
 			res.stopReason = "aborted";
 			return res;
 		}
+		const pacing = opts.pacing;
+		const burstTokens =
+			pacing &&
+			Number.isFinite(pacing.decodeBurstTokens) &&
+			pacing.decodeBurstTokens >= 1 &&
+			Number.isFinite(pacing.decodeBurstGapMs) &&
+			pacing.decodeBurstGapMs > 0
+				? Math.floor(pacing.decodeBurstTokens)
+				: 0;
+		const burstGapMs = burstTokens > 0 ? pacing!.decodeBurstGapMs : 0;
+		const paceSleep = pacing?.sleep ?? sleepAbortable;
+		const burstState = { count: 0 };
+		const waitBurstCooldown = async (): Promise<boolean> => {
+			if (opts.signal?.aborted) {
+				res.stopReason = "aborted";
+				return false;
+			}
+			try {
+				// A non-fused drafter commit may still be queued after the verify result resolves.
+				await this.drainPacingQueues(opts.signal);
+				opts.signal?.throwIfAborted();
+				await paceSleep(burstGapMs, opts.signal);
+			} catch (err) {
+				if (opts.signal?.aborted) {
+					res.stopReason = "aborted";
+					return false;
+				}
+				throw err;
+			}
+			if (opts.signal?.aborted) {
+				res.stopReason = "aborted";
+				return false;
+			}
+			return true;
+		};
 		let anchor = anchorToken;
 		let presetK: number | undefined;
 		let streakBeforePreset: number | undefined;
 		let mayCopy = !opts.draftOverride;
 		for (;;) {
+			if (opts.signal?.aborted) {
+				res.stopReason = "aborted";
+				return res;
+			}
 			const remaining = maxEmit - res.emittedTokens.length;
-			const widest = this.usesConfidence(stepOpts) ? this.confidenceMaxK : stepOpts.maxVerifyK ?? this.maxVerifyKCap;
+			const requestCap = stepOpts.maxVerifyK ?? this.maxVerifyKCap;
+			const widest = !this.usesConfidence(stepOpts) ? requestCap : stepOpts.maxVerifyKIsDefault ? this.confidenceMaxK : Math.min(this.confidenceMaxK, requestCap);
 			const capped: SpecLoopStepOptions = { ...stepOpts, maxVerifyK: Math.min(widest, remaining) };
-			const copied = mayCopy ? this.copyDraft(anchor, capped, remaining) : [];
+			const copyOpts = this.promptCopyMaxK > 0 ? stepOpts : capped;
+			const copied = mayCopy ? this.copyDraft(anchor, copyOpts, remaining) : [];
 			const copying = copied.length > 0;
 			mayCopy = !opts.draftOverride;
 			// A copied burst takes precedence over an unused pipelined width choice.
@@ -1619,7 +1968,19 @@ export class InklingSpecLoop {
 			presetK = undefined;
 			streakBeforePreset = undefined;
 			if (k === 1 && this.pipelineK1 && this.target.device === this.drafter.device) {
-				const run = await this.runPipelinedK1(anchor, remaining, capped, accept, res, addGpu, opts.signal);
+				const run = await this.runPipelinedK1(
+					anchor,
+					remaining,
+					capped,
+					copyOpts,
+					accept,
+					res,
+					addGpu,
+					opts.signal,
+					burstTokens,
+					burstState,
+					waitBurstCooldown,
+				);
 				res.nextAnchor = run.nextAnchor;
 				if (run.stopped) return res;
 				anchor = run.nextAnchor;
@@ -1635,15 +1996,19 @@ export class InklingSpecLoop {
 				res.stopReason = "aborted";
 				return res;
 			}
-			// The linear verifier can also wait for a target KV copy before it encodes.
-			if (!this.useDraftTree && this.target.currentPosition + k > this.target.globalPositionCapacity) {
+			// Target verifiers (linear and tree) can also wait for a target KV copy before encoding.
+			if (this.target.currentPosition + k > this.target.globalPositionCapacity) {
 				await this.target.ensureGlobalPositions(this.target.currentPosition + k);
 				if (opts.signal?.aborted) {
 					res.stopReason = "aborted";
 					return res;
 				}
 			}
-			const rec = await this.stepInternal(anchor, copying ? { ...capped, draftOverride: () => copied } : capped, k, !copying);
+			const rec = await this.stepInternal(anchor, copying ? { ...capped, draftOverride: () => copied } : capped, k, !copying, opts.signal);
+			if (rec === null) {
+				res.stopReason = "aborted";
+				return res;
+			}
 			// After a poor copy, let the drafter take one step before trying again.
 			if (copying && rec.accepted < 2) mayCopy = false;
 			res.steps++;
@@ -1655,6 +2020,20 @@ export class InklingSpecLoop {
 			res.nextAnchor = rec.nextAnchor;
 			if (accept(rec.emittedTokens)) return res;
 			anchor = rec.nextAnchor;
+			if (burstTokens > 0) {
+				burstState.count += rec.emittedTokens.length;
+				if (burstState.count >= burstTokens) {
+					burstState.count = 0;
+					if (!(await waitBurstCooldown())) return res;
+				}
+			}
+		}
+	}
+
+	private async drainPacingQueues(signal?: AbortSignal): Promise<void> {
+		await waitQueueWorkDone(this.target.device?.queue, signal);
+		if (this.drafter.device && this.drafter.device !== this.target.device) {
+			await waitQueueWorkDone(this.drafter.device.queue, signal);
 		}
 	}
 
@@ -1674,10 +2053,14 @@ export class InklingSpecLoop {
 		anchor: number,
 		remaining: number,
 		stepOpts: SpecLoopStepOptions,
+		copyOpts: SpecLoopStepOptions,
 		accept: (tokens: readonly number[]) => boolean,
 		res: SpecLoopStreamResult,
 		addGpu: (ms: number | null) => void,
 		signal: AbortSignal | undefined,
+		burstTokens: number,
+		burstState: { count: number },
+		waitBurstCooldown: () => Promise<boolean>,
 	): Promise<{ stopped: boolean; nextAnchor: number; nextK?: number; streakBeforeNextK?: number }> {
 		if (this.target.currentPosition !== this.drafter.contextLength) {
 			throw new Error(`Target/drafter position desync before step: ${this.target.currentPosition} vs ${this.drafter.contextLength}`);
@@ -1718,6 +2101,11 @@ export class InklingSpecLoop {
 		// Each submit encodes the drafter's GPU tap commit synchronously, so the drafter needs room for it beforehand.
 		const drafterMax = this.drafter.maxGlobalPositions;
 		await this.drafter.ensureContextCapacity(Math.min(drafterMax, this.drafter.contextLength + Math.min(2, remaining)));
+		// Reserve the first row before submit so an abort during target growth can stop without feeding the anchor.
+		const needsGrowth = !signal?.aborted && target.currentPosition + 1 > target.globalPositionCapacity;
+		if (needsGrowth) {
+			await target.ensureGlobalPositions(target.currentPosition + 1);
+		}
 		if (signal?.aborted) {
 			res.stopReason = "aborted";
 			return { stopped: true, nextAnchor: anchor };
@@ -1725,40 +2113,84 @@ export class InklingSpecLoop {
 		let inflight = submit(anchor);
 		let fedAnchor = anchor;
 		let scheduled = 1;
-		// Set when a copied draft is available: let the step in flight finish, then hand back to `streamDecode`.
-		let draining = false;
+		// A growth step previously waited inside the verifier, so it had no queued successor. Keep that stop boundary.
+		let draining = needsGrowth;
 		for (;;) {
 			let following: ReturnType<typeof submit> | undefined;
 			let nextK: number | undefined;
 			const streakBeforeLookahead = this.dynamicK1Streak;
-			if (!draining && inflight.submitted && scheduled < remaining && !signal?.aborted && target.currentPosition < target.globalPositionCapacity) {
+			// At a battery-pacing burst boundary, omit the pipelined successor so the GPU queue drains cleanly before sleeping.
+			const atBurstEnd = burstTokens > 0 && burstState.count + 1 >= burstTokens;
+			if (!draining && !atBurstEnd && inflight.submitted && scheduled < remaining && !signal?.aborted && target.currentPosition < target.globalPositionCapacity) {
 				const posCap = Math.min(target.maxGlobalPositions, this.drafter.maxGlobalPositions) - target.currentPosition;
 				if (posCap >= 1) {
-					nextK = this.chooseVerifyK({ ...stepOpts, maxVerifyK: Math.min(stepOpts.maxVerifyK ?? this.maxVerifyKCap, remaining - scheduled) }, posCap);
-					// Without room for the next commit, end the run; the next run grows the drafter first.
-					if (nextK === 1 && this.drafter.contextLength + 1 <= this.drafter.globalPositionCapacity) {
-						following = submit(null);
-						scheduled++;
-						nextK = undefined;
+					try {
+						nextK = this.chooseVerifyK({ ...stepOpts, maxVerifyK: Math.min(stepOpts.maxVerifyK ?? this.maxVerifyKCap, remaining - scheduled) }, posCap);
+						// Without room for the next commit, end the run; the next run grows the drafter first.
+						if (nextK === 1 && this.drafter.contextLength + 1 <= this.drafter.globalPositionCapacity) {
+							following = submit(null);
+							scheduled++;
+							nextK = undefined;
+						}
+					} catch (error) {
+						// Always drain the already-submitted in-flight verify before exiting and resetting caches.
+						const inflightRes = await inflight.result;
+						if ("error" in inflightRes) {
+							this.resetAfterFailure(
+								new AggregateError(
+									[error, inflightRes.error],
+									"InklingSpecLoop pipelined lookahead and in-flight verification both failed",
+								),
+							);
+						}
+						this.resetAfterFailure(error);
 					}
 				}
 			}
 			const r = await inflight.result;
 			if ("error" in r) {
-				await following?.result;
+				const extra = await following?.result;
+				if (extra && "error" in extra) {
+					this.resetAfterFailure(
+						new AggregateError(
+							[r.error, extra.error],
+							"InklingSpecLoop pipelined verification and queued follow-up both failed",
+						),
+					);
+				}
 				this.resetAfterFailure(r.error);
 			}
-			observe(r.v);
-			if (inflight.gpuAnchor) res.pipelinedSteps++;
-			res.fedTokens.push(fedAnchor);
-			this.appendTokenHistory([fedAnchor]);
-			historyPosition++;
-			const token = r.v.nextAnchor;
+			let token: number;
+			try {
+				observe(r.v);
+				if (inflight.gpuAnchor) res.pipelinedSteps++;
+				res.fedTokens.push(fedAnchor);
+				this.appendTokenHistory([fedAnchor]);
+				historyPosition++;
+				token = r.v.nextAnchor;
+			} catch (error) {
+				const extra = await following?.result;
+				if (extra && "error" in extra) {
+					this.resetAfterFailure(
+						new AggregateError(
+							[error, extra.error],
+							"InklingSpecLoop pipelined step observation and queued verification both failed",
+						),
+					);
+				}
+				this.resetAfterFailure(error);
+			}
 			let stop: boolean;
 			try {
 				stop = accept([token]);
 			} catch (error) {
-				await following?.result;
+				const extra = await following?.result;
+				if (extra && "error" in extra) {
+					this.resetAfterFailure(new AggregateError(
+						[error, extra.error],
+						"InklingSpecLoop output callback and queued verification both failed",
+					));
+				}
 				discardHistoryIfAdvanced();
 				throw error;
 			}
@@ -1777,7 +2209,15 @@ export class InklingSpecLoop {
 				this.appendTokenHistory([token]);
 				return { stopped: true, nextAnchor: extra.v.nextAnchor };
 			}
-			draining ||= !stepOpts.draftOverride && this.copyDraft(token, stepOpts, remaining - scheduled).length > 0;
+			if (burstTokens > 0) {
+				if (atBurstEnd) {
+					burstState.count = 0;
+					if (!(await waitBurstCooldown())) return { stopped: true, nextAnchor: token };
+				} else {
+					burstState.count++;
+				}
+			}
+			draining ||= !copyOpts.draftOverride && this.copyDraft(token, copyOpts, remaining - scheduled).length > 0;
 			if (!following) return { stopped: false, nextAnchor: token, ...(nextK !== undefined ? { nextK, streakBeforeNextK: streakBeforeLookahead } : {}) };
 			inflight = following;
 			fedAnchor = token;
@@ -1860,9 +2300,15 @@ export class InklingSpecLoop {
 		return chosenK;
 	}
 
-	/** `observe: false` keeps a step the drafter did not draft out of the width controller's statistics. */
-	private async stepInternal(anchorToken: number, opts: SpecLoopStepOptions = {}, presetK?: number, observe = true): Promise<SpecLoopStepRecord> {
+	/**
+	 * Return null if cancelled before verification. Once submitted, settle the step so both caches and the
+	 * stream's fed tokens reflect what ran. `observe: false` keeps copied steps out of the width controller.
+	 */
+	private async stepInternal(
+		anchorToken: number, opts: SpecLoopStepOptions = {}, presetK?: number, observe = true, signal?: AbortSignal,
+	): Promise<SpecLoopStepRecord | null> {
 		this.checkStepOptions(opts);
+		if (this.sampling && this.useDraftTree) throw new Error("Sampling needs linear speculative decoding (useDraftTree is on)");
 		if (this.target.currentPosition !== this.drafter.contextLength) {
 			throw new Error(
 				`Target/drafter position desync before step: ${this.target.currentPosition} vs ${this.drafter.contextLength}`,
@@ -1878,6 +2324,7 @@ export class InklingSpecLoop {
 		// The GPU tap commit is encoded synchronously inside the verify, so the drafter needs room for it first.
 		if (this.drafter.contextLength + chosenK > this.drafter.globalPositionCapacity) {
 			await this.drafter.ensureContextCapacity(this.drafter.contextLength + chosenK);
+			if (signal?.aborted) return null;
 		}
 
 		const stepStart = performance.now();
@@ -1893,6 +2340,7 @@ export class InklingSpecLoop {
 				Math.min(chosenK, this.confidenceMaxK) - 1,
 				readGpuMs ? { readGpuMs: true } : undefined,
 			);
+			if (signal?.aborted) return null;
 			chosenK = this.confidentVerifyK(d.acceptProbs);
 			confidentDraft = d.draftTokens.slice(0, chosenK - 1);
 			confidentDraftGpuMs = readGpuMs ? (d.gpuMs ?? null) : null;
@@ -1903,6 +2351,12 @@ export class InklingSpecLoop {
 		// "hybrid": K=1 steps are scored at their GPU span (what they cost once pipelined), wider steps at wall time.
 		const wallClock = this.clock === "hybrid" && chosenK > 1;
 		const skipTiming = this.skipUnusedGpuTiming && (wallClock || (opts.mode ?? this.defaultMode) === "fixed");
+
+		// Target growth is the only await between validation and encoding. Avoid
+		// allocating a guard on steps that already fit (including streaming).
+		const verifySignal = signal && basePos + chosenK > this.target.globalPositionCapacity
+			? { throwIfAborted() { if (signal.aborted) throw STOP_BEFORE_VERIFY; } }
+			: undefined;
 
 		if (this.useDraftTree && chosenK >= 2 && !opts.draftOverride) {
 			const hasEncodeDraftTree = typeof this.drafter.encodeDraftTree === "function";
@@ -1922,6 +2376,7 @@ export class InklingSpecLoop {
 				try {
 					const matched = matchPromptCopySuffix(this.tokenHistory, {
 						maxCopyLen: chosenK - 1,
+						scanWindow: this.treePromptCopyScanWindow,
 						vocab: this.target.config.unpaddedVocabSize,
 					});
 					if (matched.length > 0) copyIds = matched;
@@ -1936,43 +2391,76 @@ export class InklingSpecLoop {
 			if (treeOpts.numDraft !== undefined) {
 				treeOpts.numDraft = Math.min(treeOpts.numDraft, chosenK - 1);
 			}
+			const adaptive = treeOpts.adaptive;
+			const min = adaptive?.minAdaptiveWidth;
+			if (adaptive && typeof adaptive === "object" && !Array.isArray(adaptive) && min !== undefined && min > chosenK) {
+				const requested = (opts.mode ?? this.defaultMode) === "fixed"
+					? opts.verifyK ?? this.defaultVerifyK
+					: this.maxVerifyKCap;
+				if (min <= requested) {
+					// A short final step may have no eligible width. Validate the floor before disabling
+					// truncation for this step only. Costs below the floor can legitimately be zero.
+					const { costMs, probBeta, probAlpha } = adaptive;
+					dflashTreeAdaptiveBuildParams({ width: min, minAdaptiveWidth: min, costMs, anchor: anchorToken, numDraft: 0 });
+					treeOpts.adaptive = { minAdaptiveWidth: 0, costMs, probBeta, probAlpha };
+				}
+			}
+			const effMinAdaptive = treeOpts.adaptive?.minAdaptiveWidth ?? 0;
+			const adaptiveTruncationActive = effMinAdaptive >= 1 && effMinAdaptive < chosenK;
+			const targetSupportsAdaptive =
+				(this.target as unknown as { supportsAdaptiveVerifyTree?: boolean }).supportsAdaptiveVerifyTree === true;
 			let treeBuffers: DFlash2DraftTreeBuffers;
+			let verifyWidth = chosenK;
 			let preCommandBuffers: readonly GPUCommandBuffer[] | undefined;
 			let draftWallMsTree: number;
-			if (hasEncodeDraftTree) {
+			if (hasEncodeDraftTree && (!adaptiveTruncationActive || targetSupportsAdaptive || typeof this.drafter.draftTree !== "function")) {
 				const d0 = performance.now();
 				const draftEnc = this.drafter.device.createCommandEncoder({ label: "df2_draft_tree" });
 				treeBuffers = this.drafter.encodeDraftTree!(draftEnc, anchorToken, chosenK, treeOpts);
 				preCommandBuffers = [draftEnc.finish()];
 				draftWallMsTree = performance.now() - d0;
+			} else if (adaptiveTruncationActive && !targetSupportsAdaptive) {
+				const dRes = await this.drafter.draftTree!(anchorToken, chosenK, { ...treeOpts, gpuOnly: false });
+				treeBuffers = dRes.buffers;
+				draftWallMsTree = dRes.wallMs;
+				if (dRes.width >= 1 && dRes.width <= chosenK) {
+					verifyWidth = dRes.width;
+				}
 			} else {
 				const dRes = await this.drafter.draftTree!(anchorToken, chosenK, { ...treeOpts, gpuOnly: true });
 				treeBuffers = dRes.buffers;
 				draftWallMsTree = dRes.wallMs;
 			}
+			if (signal?.aborted) return null;
 			let vRes: InklingVerifyTreeResult;
 			try {
+				const verifyOpts = {
+					readTaps: false,
+					readGpuMs: !skipTiming,
+					signal: verifySignal,
+					gpuTreeTapCommit: this.drafter as GpuTreeTapCommit,
+					...(preCommandBuffers ? { preCommandBuffers } : {}),
+					...(adaptiveTruncationActive && targetSupportsAdaptive ? { acceptAdaptiveWidth: true } : {}),
+				};
 				vRes = await this.target.forwardVerifyTree(
-					{ width: chosenK, ...treeBuffers },
-					{
-						readTaps: false,
-						readGpuMs: !skipTiming,
-						gpuTreeTapCommit: this.drafter as GpuTreeTapCommit,
-						...(preCommandBuffers ? { preCommandBuffers } : {}),
-					},
+					{ width: verifyWidth, ...treeBuffers },
+					verifyOpts,
 				);
 			} catch (err) {
+				if (err === STOP_BEFORE_VERIFY) return null;
 				// A rejected readback after GPU tree tap commit may leave both GPU caches ahead of host cursors
 				// and leave the drafter's pending GPU commit unadvanced.
 				this.resetAfterFailure(err);
 			}
 			if (!vRes.completed) {
 				if (vRes.committed !== 0 || this.target.currentPosition !== basePos || this.drafter.contextLength !== basePos) {
-					throw new Error(`Rejected GPU draft tree changed state at position ${basePos}`);
+					this.resetAfterFailure(new Error(`Rejected GPU draft tree changed state at position ${basePos}`));
 				}
 				// The draft builder can produce fewer rows than requested. The verifier rejects that
 				// tree without writes, so continue from the same anchor using the serial path.
-				const fallback = await this.stepInternal(anchorToken, opts, 1);
+				if (signal?.aborted) return null;
+				const fallback = await this.stepInternal(anchorToken, opts, 1, observe, signal);
+				if (fallback === null) return null;
 				return {
 					...fallback,
 					draftWallMs: draftWallMsTree,
@@ -1983,19 +2471,23 @@ export class InklingSpecLoop {
 				};
 			}
 			if (this.target.currentPosition !== this.drafter.contextLength) {
-				throw new Error(
-					`Target/drafter position desync after tree step ${stepIndex}: ${this.target.currentPosition} vs ${this.drafter.contextLength}`,
+				this.resetAfterFailure(
+					new Error(
+						`Target/drafter position desync after tree step ${stepIndex}: ${this.target.currentPosition} vs ${this.drafter.contextLength}`,
+					),
 				);
 			}
-			const numDraftedTree = chosenK - 1;
+			const verifiedW = vRes.width >= 1 && vRes.width <= chosenK ? vRes.width : verifyWidth;
+			const numDraftedTree = Math.max(0, verifiedW - 1);
 			const draftedTokensTree = vRes.emittedTokens.slice(0, vRes.accepted);
 			this.appendTokenHistory([anchorToken, ...vRes.emittedTokens.slice(0, -1)]);
 			this.tracker.observe(numDraftedTree, vRes.accepted);
-			const verifyMsObs = Math.max(1e-3, wallClock ? performance.now() - stepStart : vRes.gpuMs ?? vRes.wallMs);
+			const stepWallMsTree = performance.now() - stepStart;
+			const verifyMsObs = Math.max(1e-3, wallClock ? stepWallMsTree : vRes.gpuMs ?? vRes.wallMs);
 			const draftMsObs = !wallClock ? Math.max(0, draftWallMsTree) : 0;
 			if (wallClock || !skipTiming) {
 				this.controller.observe({
-					K: chosenK,
+					K: verifiedW,
 					accepted: vRes.accepted,
 					verifyMs: verifyMsObs,
 					draftMs: draftMsObs,
@@ -2005,7 +2497,7 @@ export class InklingSpecLoop {
 			return {
 				stepIndex,
 				basePos,
-				chosenK,
+				chosenK: verifiedW,
 				anchorToken,
 				draftedTokens: draftedTokensTree,
 				numDrafted: numDraftedTree,
@@ -2020,7 +2512,7 @@ export class InklingSpecLoop {
 				verifyWallMs: vRes.wallMs,
 				verifyGpuMs: vRes.gpuMs,
 				commitWallMs: 0,
-				stepWallMs: performance.now() - stepStart,
+				stepWallMs: stepWallMsTree,
 			};
 		}
 
@@ -2070,6 +2562,7 @@ export class InklingSpecLoop {
 				draftGpuMs = dRes.gpuMs;
 			}
 		}
+		if (signal?.aborted) return null;
 		numDrafted = gpuDraftIds ? numDraft : draftedTokens.length;
 
 		const gpuTapCommit = this.gpuTapCommit && chosenK <= maxCommitRows && this.target.device === this.drafter.device
@@ -2079,21 +2572,26 @@ export class InklingSpecLoop {
 			? [anchorToken, ...new Array<number>(numDraft).fill(0)]
 			: [anchorToken, ...draftedTokens];
 		const combineGpuTapCommit = preCommandBuffers !== undefined && gpuTapCommit instanceof InklingDFlareDrafter;
+		const submitPreCommandsEarly = this.earlyDraftSubmit && preCommandBuffers !== undefined;
 		let vRes: InklingVerifyBatchResult;
 		try {
 			vRes = await this.target.forwardVerifyBatch(verifyTokens, {
 				mode: "speculative",
+				signal: verifySignal,
 				readTaps: !gpuTapCommit,
 				readGpuMs: !skipTiming,
 				gpuTapCommit,
 				tokenIdsSource: gpuDraftIds,
+				submitPreCommandsEarly,
 				...(preCommandBuffers ? { preCommandBuffers } : {}),
 				combineGpuTapCommit,
 			});
 		} catch (error) {
-			// A rejected readback after GPU tap commit (combined or split) may leave both GPU caches ahead of
-			// their host cursors and leave the drafter's pending GPU commit unadvanced.
-			if (gpuTapCommit) this.resetAfterFailure(error);
+			if (error === STOP_BEFORE_VERIFY) return null;
+			// GPU tap commit, an early draft submission, or a partial forward/readback failure can leave GPU state ahead of host cursors.
+			if (gpuTapCommit || submitPreCommandsEarly || this.target.currentPosition !== this.drafter.contextLength) {
+				this.resetAfterFailure(error);
+			}
 			throw error;
 		}
 		// With GPU-held drafts only the accepted prefix is known on the CPU (it equals the emitted tokens).
@@ -2119,8 +2617,10 @@ export class InklingSpecLoop {
 		}
 
 		if (this.target.currentPosition !== this.drafter.contextLength) {
-			throw new Error(
-				`Target/drafter position desync after step ${stepIndex}: ${this.target.currentPosition} vs ${this.drafter.contextLength}`,
+			this.resetAfterFailure(
+				new Error(
+					`Target/drafter position desync after step ${stepIndex}: ${this.target.currentPosition} vs ${this.drafter.contextLength}`,
+				),
 			);
 		}
 		this.appendTokenHistory([anchorToken, ...vRes.emittedTokens.slice(0, -1)]);
@@ -2180,6 +2680,7 @@ export class InklingSpecLoop {
 			throw new RangeError(`maxNewTokens (${maxNewTokens}) must be a positive integer`);
 		}
 		this.assertIdle();
+		if (this.sampling && this.useDraftTree) throw new Error("Sampling needs linear speculative decoding (useDraftTree is on)");
 		this.checkStepOptions(opts);
 		const tokens = this.checkedPrompt(promptTokens);
 		if (tokens.length > Math.min(this.target.maxGlobalPositions, this.drafter.maxGlobalPositions)) throw new RangeError("Prompt exceeds context capacity");
@@ -2189,11 +2690,16 @@ export class InklingSpecLoop {
 		const stopOnEos = opts.stopOnEos ?? false;
 		const recordTrace = opts.recordStepTrace ?? false;
 		const maxVerifyK = Math.min(opts.maxVerifyK ?? this.maxVerifyKCap, this.maxVerifyKCap);
+		opts.signal?.throwIfAborted();
 
 		this.busy = true;
 		try {
 			this.resetInternal();
-			const pf = await this.prefillInternal(tokens, { chunkSize });
+			const pf = await this.prefillInternal(tokens, {
+				chunkSize,
+				...(opts.signal ? { signal: opts.signal } : {}),
+			});
+			opts.signal?.throwIfAborted();
 
 			const generated: number[] = [pf.anchorToken];
 			const kHistogram = new Array<number>(this.maxVerifyKCap + 1).fill(0);
@@ -2245,6 +2751,8 @@ export class InklingSpecLoop {
 			let hitEos = false;
 
 			while (generated.length < maxNewTokens && !hitEos) {
+				const signal = opts.signal;
+				signal?.throwIfAborted();
 				const remaining = maxNewTokens - generated.length;
 				const stepUpperK = Math.min(maxVerifyK, remaining);
 				const rec = await this.stepInternal(anchor, {
@@ -2252,7 +2760,8 @@ export class InklingSpecLoop {
 					verifyK: opts.verifyK,
 					maxVerifyK: stepUpperK,
 					draftOverride: opts.draftOverride,
-				});
+				}, undefined, true, signal);
+				if (rec === null || signal?.aborted) throw signal!.reason;
 
 				steps++;
 				kHistogram[rec.chosenK] = (kHistogram[rec.chosenK] ?? 0) + 1;
@@ -2260,7 +2769,7 @@ export class InklingSpecLoop {
 				totalAccepted += rec.accepted;
 				decodeDraftWallMs += rec.draftWallMs;
 				if (rec.draftGpuMs !== null) decodeDraftGpuSum += rec.draftGpuMs;
-				else if (rec.numDrafted > 0) hasDraftGpu = false;
+				else hasDraftGpu = false;
 				decodeVerifyWallMs += rec.verifyWallMs;
 				if (rec.verifyGpuMs !== null) decodeVerifyGpuSum += rec.verifyGpuMs;
 				else hasVerifyGpu = false;
@@ -2272,6 +2781,7 @@ export class InklingSpecLoop {
 					generated.push(tok);
 					totalCommittedDecode++;
 					opts.onToken?.(tok, rec);
+					opts.signal?.throwIfAborted();
 					if (stopOnEos && tok === this.target.config.eosTokenId) {
 						hitEos = true;
 						break;
@@ -2317,13 +2827,14 @@ export class InklingSpecLoop {
 		if (this.destroyed) return;
 		if (this.busy) throw new Error("Cannot destroy InklingSpecLoop during an operation");
 		this.destroyed = true;
-		if (this.wideCommitStage) {
-			for (const b of this.wideCommitStage.taps.values()) b.destroy();
-			this.wideCommitStage.counts.destroy();
-			this.wideCommitStage = null;
+		const stage = this.wideCommitStage;
+		this.wideCommitStage = null;
+		if (stage) {
+			for (const b of stage.taps.values()) destroyResourceSafely(b);
+			destroyResourceSafely(stage.counts);
 		}
-		this.drafter.destroy();
-		this.target.destroy();
+		destroyResourceSafely(this.drafter);
+		destroyResourceSafely(this.target);
 	}
 }
 
@@ -2444,18 +2955,26 @@ export class InklingSpecLoopCpuReference {
 
 export interface InklingSpecLoopLike {
 	reset(): void;
-	prefill(promptTokens: number[], opts?: { chunkSize?: number; signal?: AbortSignal; interior?: boolean }): Promise<SpecLoopPrefillResult>;
-	step(anchorToken: number, opts?: SpecLoopStepOptions): Promise<SpecLoopStepRecord>;
+	prefill(
+		promptTokens: number[],
+		opts?: { chunkSize?: number; signal?: AbortSignal; interior?: boolean; pacing?: InklingGpuPacing },
+	): Promise<SpecLoopPrefillResult>;
+	step: InklingSpecLoop["step"];
 	/** Present on `InklingSpecLoop`; needed for `streamDecode` in the backend. */
 	streamDecode?(anchorToken: number, maxEmit: number, opts?: SpecLoopStreamOptions): Promise<SpecLoopStreamResult>;
+	/** Present on `InklingSpecLoop`; overlaps consecutive K=1 steps when enabled. */
+	pipelineK1?: boolean;
 	readonly copiesText?: boolean;
+	readonly minCopyWidth?: number;
 	/** Present on `InklingSpecLoop`; needed for request `temperature`. */
 	setSampling?(s: InklingSampling | null): Promise<void>;
 	/** Present on `InklingSpecLoop`; needed for `checkpoints`. */
 	readonly currentPosition?: number;
 	captureState?(): InklingStateSnapshot;
 	restoreState?(snapshot: InklingStateSnapshot): void;
-	exportState?(snapshot: InklingStateSnapshot): Promise<InklingExportedState>;
+	exportSnapshotBytes?(snapshot: InklingStateSnapshot): number | undefined;
+	exportCurrentBytes?(): number | undefined;
+	exportState?(snapshot: InklingStateSnapshot, maxStateBytes?: number): Promise<InklingExportedState>;
 	importState?(state: InklingExportedState, prefixTokens?: readonly number[], preserveSnapshotsThrough?: number): void | Promise<void>;
 	getPrefixMark?(): InklingStatePrefixMark | undefined;
 	isPrefixIntact?(mark: InklingStatePrefixMark, position: number): boolean;
@@ -2479,7 +2998,10 @@ export interface SpecLoopBackendOptions {
 	mode?: "fixed" | "dynamic";
 	/** Fixed verify width `1..8` when `mode === "fixed"`. */
 	verifyK?: number;
-	/** Upper verify width cap `1..8` per step (always clamped by `maxEmit`). */
+	/**
+	 * Upper verify width cap `1..8` per step (always clamped by `maxEmit`). On turns without a `specWidth` it bounds the
+	 * plain dynamic schedule only: prompt copy and confidence use the loop's own `promptCopyMaxK` / `confidenceMaxK`.
+	 */
 	maxVerifyK?: number;
 	/**
 	 * Keep KV checkpoints (target + drafter) so a prompt that diverges from the cached one resumes from the latest
@@ -2526,56 +3048,114 @@ export function createSpecLoopBackend(
 		checkpoints && opts.prefixStore ? new InklingKvPersistence(loop as InklingPersistable, checkpoints, opts.prefixStore, true) : null;
 	if (opts.streamDecode && typeof loop.streamDecode !== "function") throw new Error("streamDecode needs a loop with streamDecode");
 	const streamDecode = opts.streamDecode ? loop.streamDecode!.bind(loop) : null;
+	const defaultSpecMode: "fixed" | "dynamic" = opts.mode === "fixed" ? "fixed" : "dynamic";
+	const defaultSpecWidth = defaultSpecMode === "fixed" ? (opts.verifyK ?? maxVerifyKCap) : maxVerifyKCap;
+	// Only the K=1 default is a hard limit on dynamic copy drafts.
+	const canWiden = maxVerifyKCap > 1;
+	const resolveTurnSpecOpts = (specWidth?: number): { mode: "fixed" | "dynamic" | undefined; verifyK: number | undefined; maxVerifyK: number } => {
+		if (specWidth === undefined) {
+			return { mode: opts.mode, verifyK: opts.verifyK, maxVerifyK: maxVerifyKCap };
+		}
+		const validated = validateSpecChunkSize(specWidth, "specWidth");
+		if (validated > maxVerifyKCap) {
+			throw new RangeError(`specWidth (${validated}) exceeds backend maxSpecWidth (${maxVerifyKCap})`);
+		}
+		// Fixed mode with verifyK === maxVerifyK === validated guarantees exact K=1 (zero drafting, zero copy-draft, zero confidence widening) when validated === 1.
+		return { mode: "fixed", verifyK: validated, maxVerifyK: validated };
+	};
 	return {
 		mode: "speculative",
+		defaultSpecMode,
+		defaultSpecWidth,
+		maxSpecWidth: maxVerifyKCap,
+		defaultPipelined: streamDecode !== null && loop.pipelineK1 === true,
+		canPipelineDecode: () => streamDecode !== null && typeof loop.pipelineK1 === "boolean",
 		...(typeof loop.currentPosition === "number" ? { currentPosition: () => loop.currentPosition! } : {}),
 		...(typeof loop.setSampling === "function" ? { setSampling: loop.setSampling.bind(loop) } : {}),
 		get copiesText() {
-			return streamDecode !== null && loop.copiesText === true;
+			return streamDecode !== null && loop.copiesText === true && (canWiden || (loop.minCopyWidth ?? 1) <= maxVerifyKCap);
 		},
+		...(loop.minCopyWidth !== undefined ? { minCopyWidth: loop.minCopyWidth } : {}),
 		...(streamDecode
 			? {
 					async streamFromAnchor(anchorToken: number, maxEmit: number, o: InklingStreamDecodeOptions): Promise<InklingStreamDecodeResult> {
-						const r = await streamDecode(anchorToken, maxEmit, {
-							mode: opts.mode,
-							verifyK: opts.verifyK,
-							maxVerifyK: maxVerifyKCap,
-							stopTokenIds: o.stopTokenIds,
-							...(o.turnEndTokenId !== undefined ? { turnEndTokenId: o.turnEndTokenId } : {}),
-							...(o.copySource ? { copySource: o.copySource } : {}),
-							...(o.signal ? { signal: o.signal } : {}),
-							...(o.timeDraftGpu ? { timeDraftGpu: true } : {}),
-							onToken: (tokenId) => o.onToken(tokenId),
-						});
-						return {
-							emittedTokens: r.emittedTokens,
-							fedTokens: r.fedTokens,
-							stopReason: r.stopReason,
-							gpuMs: r.gpuMs,
-							steps: r.steps,
-							drafted: r.drafted,
-							accepted: r.accepted,
-						};
+						const turnSpec = resolveTurnSpecOpts(o.specWidth);
+						const hasPipelineToggle = typeof loop.pipelineK1 === "boolean";
+						const prevPipelineK1 = hasPipelineToggle ? loop.pipelineK1 : undefined;
+						if (o.pipelined !== undefined && hasPipelineToggle) {
+							loop.pipelineK1 = o.pipelined;
+						}
+						const effectivePipelined = hasPipelineToggle ? loop.pipelineK1 === true : false;
+						try {
+							const r = await streamDecode(anchorToken, maxEmit, {
+								mode: turnSpec.mode,
+								verifyK: turnSpec.verifyK,
+								maxVerifyK: turnSpec.maxVerifyK,
+								// A cap of 1 stays exact K=1; wider defaults let confidence and prompt copy use their own caps.
+								...(o.specWidth === undefined && canWiden ? { maxVerifyKIsDefault: true } : {}),
+								stopTokenIds: o.stopTokenIds,
+								...(o.turnEndTokenId !== undefined ? { turnEndTokenId: o.turnEndTokenId } : {}),
+								...(o.copySource ? { copySource: o.copySource } : {}),
+								...(o.signal ? { signal: o.signal } : {}),
+								...(o.pacing ? { pacing: o.pacing } : {}),
+								...(o.timeDraftGpu ? { timeDraftGpu: true } : {}),
+								onToken: (tokenId) => o.onToken(tokenId),
+							});
+							return {
+								emittedTokens: r.emittedTokens,
+								fedTokens: r.fedTokens,
+								stopReason: r.stopReason,
+								gpuMs: r.gpuMs,
+								steps: r.steps,
+								drafted: r.drafted,
+								accepted: r.accepted,
+								pipelined: r.pipelinedSteps > 0 || effectivePipelined,
+							};
+						} finally {
+							if (o.pipelined !== undefined && hasPipelineToggle && prevPipelineK1 !== undefined) {
+								loop.pipelineK1 = prevPipelineK1;
+							}
+						}
 					},
 				}
 			: {}),
 		reset() {
-			loop.reset();
-			checkpoints?.clear();
-			persistence?.onReset();
+			const errors: unknown[] = [];
+			try {
+				loop.reset();
+			} catch (err) {
+				errors.push(err);
+			}
+			try {
+				checkpoints?.clear();
+			} catch (err) {
+				errors.push(err);
+			}
+			try {
+				persistence?.onReset();
+			} catch (err) {
+				errors.push(err);
+			}
+			if (errors.length === 1) throw errors[0];
+			if (errors.length > 1) {
+				throw new AggregateError(errors, "createSpecLoopBackend.reset encountered multiple cleanup errors");
+			}
 		},
 		async prefillDelta(tokenIds: readonly number[], o?: Parameters<InklingDecodeBackend["prefillDelta"]>[1]) {
 			if (tokenIds.length === 0) {
 				throw new RangeError("prefillDelta requires at least 1 token");
 			}
+			o?.signal?.throwIfAborted();
 			const signalOpt = o?.signal ? { signal: o.signal } : {};
+			const pacingOpt = o?.pacing ? { pacing: o.pacing } : {};
 			const end = (loop.currentPosition ?? 0) + tokenIds.length;
 			const results = await prefillWithCheckpoints(checkpoints, loop.currentPosition ?? 0, tokenIds, o?.checkpointAt, (seg) =>
-				loop.prefill([...seg], { chunkSize: prefillChunkSize, ...signalOpt, interior: (loop.currentPosition ?? 0) + seg.length < end }),
+				loop.prefill([...seg], { chunkSize: prefillChunkSize, ...signalOpt, ...pacingOpt, interior: (loop.currentPosition ?? 0) + seg.length < end }),
 				o?.checkpoint,
 				o?.onProgress,
 			);
 			persistence?.onPrefill();
+			o?.signal?.throwIfAborted();
 			const gpu = results.every((r) => r.targetGpuMs !== null) ? results.reduce((sum, r) => sum + r.targetGpuMs!, 0) : null;
 			return { nextToken: results[results.length - 1]!.anchorToken, gpuMs: gpu };
 		},
@@ -2590,13 +3170,35 @@ export function createSpecLoopBackend(
 			: {}),
 		...(persistable
 			? {
+					...(checkpoints && typeof loop.exportSnapshotBytes === "function"
+						? {
+								saveChatBytes: () => {
+									const current = loop.exportCurrentBytes?.();
+									if (current !== undefined) return current;
+									const latest = checkpoints.list().at(-1);
+									if (!latest || (typeof loop.currentPosition === "number" && latest.position > loop.currentPosition)) {
+										return 0;
+									}
+									return loop.exportSnapshotBytes!(latest.snapshot) ?? 0;
+								},
+							}
+						: {}),
+					// Saved chats get the GPU checkpoint budget, so the 16 GB profile keeps them to 256 MiB of RAM.
+					...(opts.checkpoints?.maxBytes !== undefined ? { maxSavedChatBytes: opts.checkpoints.maxBytes } : {}),
 					async saveChat() {
 						const snapshot = loop.captureState!();
+						let failed = false;
 						try {
 							await snapshot.ready;
-							return await loop.exportState!(snapshot);
+							return opts.checkpoints?.maxBytes !== undefined
+								? await loop.exportState!(snapshot, opts.checkpoints.maxBytes)
+								: await loop.exportState!(snapshot);
+						} catch (err) {
+							failed = true;
+							throw err;
 						} finally {
-							snapshot.destroy();
+							if (failed) destroyResourceSafely(snapshot);
+							else snapshot.destroy();
 						}
 					},
 					async loadChat(state: InklingExportedState, tokens: readonly number[], preservePrefixTokens?: number) {
@@ -2612,8 +3214,16 @@ export function createSpecLoopBackend(
 							await loop.importState!(state, tokens, keep);
 						} catch (err) {
 							if (posBefore === undefined || loop.currentPosition !== posBefore) {
-								checkpoints?.clear();
-								persistence?.onReset();
+								try {
+									checkpoints?.clear();
+								} catch {
+									// Preserve primary importState error while still resetting persistence metadata.
+								}
+								try {
+									persistence?.onReset();
+								} catch {
+									// Preserve primary importState error.
+								}
 							}
 							throw err;
 						}
@@ -2626,24 +3236,35 @@ export function createSpecLoopBackend(
 			: {}),
 		...(persistence
 			? {
-					restorePrefix: (promptTokens: readonly number[], signal?: AbortSignal, activeTokens?: readonly number[]) =>
-						persistence.restorePrefix(promptTokens, signal, activeTokens),
+					restorePrefix: (
+						promptTokens: readonly number[],
+						signal?: AbortSignal,
+						activeTokens?: readonly number[],
+						restoreOpts?: InklingKvRestoreOptions,
+					) => persistence.restorePrefix(promptTokens, signal, activeTokens, restoreOpts),
 					savedChats: () => persistence.store.chats(),
 					sharedStoredPrefix: (promptTokens: readonly number[]) => persistence.sharedStoredPrefix(promptTokens),
 					storedPrefixLength: (promptTokens: readonly number[]) => persistence.storedPrefixLength(promptTokens),
 					persistPrefixes: (tokens: readonly number[], retainedCheckpoint?: boolean, persistOpts?: InklingKvPersistOptions) => persistence.persist(tokens, retainedCheckpoint, persistOpts),
 				}
 			: {}),
-		async stepFromAnchor(anchorToken: number, maxEmit: number): Promise<InklingBurstStepResult> {
+		async stepFromAnchor(
+			anchorToken: number, maxEmit: number, stepOpts?: Parameters<InklingDecodeBackend["stepFromAnchor"]>[2],
+		): Promise<InklingBurstStepResult> {
 			if (!Number.isFinite(maxEmit) || maxEmit < 1) {
 				throw new RangeError(`maxEmit (${maxEmit}) must be >= 1`);
 			}
-			const clampedK = Math.min(maxVerifyKCap, Math.floor(maxEmit));
+			const turnSpec = resolveTurnSpecOpts(stepOpts?.specWidth);
+			const clampedK = Math.min(turnSpec.maxVerifyK, Math.floor(maxEmit));
 			const rec = await loop.step(anchorToken, {
-				mode: opts.mode,
-				verifyK: opts.verifyK,
+				mode: turnSpec.mode,
+				verifyK: turnSpec.verifyK,
 				maxVerifyK: clampedK,
-			});
+			}, stepOpts?.signal);
+			if (rec === null) {
+				if (!stepOpts?.signal?.aborted) throw new Error("Missing speculative step without cancellation");
+				return { abortedBeforeCommit: true, emittedTokens: [], nextAnchor: anchorToken, drafted: 0, accepted: 0, gpuMs: null };
+			}
 			return {
 				emittedTokens: rec.emittedTokens,
 				nextAnchor: rec.nextAnchor,
@@ -2660,16 +3281,17 @@ export interface InklingSpecTargetLike {
 	readonly maxGlobalPositions: number;
 	readonly currentPosition: number;
 	reset(): void;
+	setSampling?(s: InklingSampling | null): Promise<void>;
 	forwardVerifyBatch(
 		tokens: readonly number[],
-		opts?: { mode?: "speculative" | "prefill"; readTaps?: boolean },
+		opts?: { mode?: "speculative" | "prefill"; readTaps?: boolean; signal?: AbortSignal },
 	): Promise<{ nextAnchor: number; gpuMs: number | null }>;
 }
 
 /**
  * Wrap a standalone `InklingSpecEngine` (without a drafter) as an `InklingDecodeBackend` with
  * batched `K <= 8` multi-token prompt prefill (`mode: "prefill"`, `readTaps: false`) and single-step
- * greedy decode.
+ * decode with optional sampling.
  */
 export function createSpecTargetBackend(
 	target: InklingSpecTargetLike,
@@ -2678,11 +3300,15 @@ export function createSpecTargetBackend(
 	const prefillChunkSize = validateSpecChunkSize(opts.prefillChunkSize ?? INKLING_MAX_SPEC_K, "prefillChunkSize");
 	return {
 		mode: "single",
+		defaultSpecMode: "single",
+		defaultSpecWidth: 1,
+		maxSpecWidth: 1,
 		currentPosition: () => target.currentPosition,
+		...(typeof target.setSampling === "function" ? { setSampling: target.setSampling.bind(target) } : {}),
 		reset() {
 			target.reset();
 		},
-		async prefillDelta(tokenIds: readonly number[], o?: { signal?: AbortSignal }) {
+		async prefillDelta(tokenIds: readonly number[], o?: { signal?: AbortSignal; pacing?: InklingGpuPacing }) {
 			if (tokenIds.length === 0) {
 				throw new RangeError("prefillDelta requires at least 1 token");
 			}
@@ -2697,16 +3323,36 @@ export function createSpecTargetBackend(
 					throw new RangeError(`Prompt token at index ${i} outside target vocabulary`);
 				}
 			}
+			const pacing = o?.pacing;
+			const signalOpt = o?.signal ? { signal: o.signal } : {};
+			const maxPrefillCap =
+				pacing &&
+				pacing.maxPrefillChunkTokens !== null &&
+				Number.isFinite(pacing.maxPrefillChunkTokens) &&
+				pacing.maxPrefillChunkTokens >= 1
+					? Math.floor(pacing.maxPrefillChunkTokens)
+					: null;
+			const effectiveChunkSize =
+				maxPrefillCap !== null ? Math.max(1, Math.min(prefillChunkSize, maxPrefillCap)) : prefillChunkSize;
+			const prefillGapMs =
+				pacing && Number.isFinite(pacing.prefillChunkGapMs) && pacing.prefillChunkGapMs > 0
+					? pacing.prefillChunkGapMs
+					: 0;
+			const prefillSleep = pacing?.sleep ?? sleepAbortable;
 			let nextToken = 0;
 			let gpuSum = 0;
 			let hasGpu = true;
-			for (let i = 0; i < tokenIds.length; i += prefillChunkSize) {
+			for (let i = 0; i < tokenIds.length; i += effectiveChunkSize) {
 				o?.signal?.throwIfAborted();
-				const chunk = tokenIds.slice(i, i + prefillChunkSize);
-				const res = await target.forwardVerifyBatch(chunk, { mode: "prefill", readTaps: false });
+				const chunk = tokenIds.slice(i, i + effectiveChunkSize);
+				const res = await target.forwardVerifyBatch(chunk, { mode: "prefill", readTaps: false, ...signalOpt });
 				if (res.gpuMs !== null) gpuSum += res.gpuMs;
 				else hasGpu = false;
 				nextToken = res.nextAnchor;
+				if (prefillGapMs > 0 && i + chunk.length < tokenIds.length) {
+					o?.signal?.throwIfAborted();
+					await prefillSleep(prefillGapMs, o?.signal);
+				}
 			}
 			o?.signal?.throwIfAborted();
 			return { nextToken, gpuMs: hasGpu ? gpuSum : null };
@@ -2721,6 +3367,105 @@ export function createSpecTargetBackend(
 				gpuMs: res.gpuMs,
 			};
 		},
+	};
+}
+
+export interface SpecHostConfigContext {
+	drafter: "dspark" | "dflash2";
+	search?: string;
+	deviceLostCount?: number;
+	contextWindow: number;
+}
+
+export interface SpecHostConfig {
+	loopOptions?: InklingSpecLoopOptions;
+	gpuChained: boolean;
+	verifySubmitChunks: number;
+	widePrefillTokens: number;
+	pipelineK1: boolean;
+	mode: "fixed" | "dynamic";
+	verifyK?: number;
+	maxVerifyK: number;
+}
+
+/**
+ * Research-owned host tuning policy for the speculative decode loop (DSpark & DFlash 2).
+ * Lives in the open-source `inference/` tree so researchers can evolve opt-in URL flags,
+ * prompt-copy / early-draft / tree controls, verify chunking, and width caps without
+ * modifying host shell code.
+ */
+export function resolveSpecHostConfig(ctx: SpecHostConfigContext): SpecHostConfig {
+	const params = (() => {
+		try {
+			return ctx.search ? new URLSearchParams(ctx.search) : null;
+		} catch {
+			return null;
+		}
+	})();
+	const parsePositiveInt = (key: string, min: number, max: number): number | undefined => {
+		const raw = params?.get(key);
+		if (!raw || !/^\d+$/.test(raw.trim())) return undefined;
+		const n = Number(raw.trim());
+		return Number.isInteger(n) && n >= min && n <= max ? n : undefined;
+	};
+	const parseBool = (key: string): boolean | undefined => {
+		const raw = params?.get(key)?.trim().toLowerCase();
+		if (raw === "1" || raw === "true") return true;
+		if (raw === "0" || raw === "false") return false;
+		return undefined;
+	};
+
+	const loopOptions: InklingSpecLoopOptions =
+		ctx.drafter === "dspark"
+			? { promptCopyMinMatch: 16, promptCopyMaxK: 8, confidenceMaxK: 8 }
+			: {};
+
+	const promptCopyMinMatch = parsePositiveInt("inkling_prompt_copy_min_match", 1, 512);
+	const promptCopyMaxK = parsePositiveInt("inkling_prompt_copy_max_k", 0, INKLING_MAX_SPEC_K);
+	const confidenceMaxK = parsePositiveInt("inkling_confidence_max_k", 1, INKLING_MAX_SPEC_K);
+	const earlyDraftSubmit = parseBool("inkling_early_draft_submit");
+	if (promptCopyMinMatch !== undefined) loopOptions.promptCopyMinMatch = promptCopyMinMatch;
+	if (promptCopyMaxK !== undefined) loopOptions.promptCopyMaxK = promptCopyMaxK;
+	if (confidenceMaxK !== undefined) loopOptions.confidenceMaxK = confidenceMaxK;
+	if (earlyDraftSubmit !== undefined && "earlyDraftSubmit" in loopOptions || earlyDraftSubmit !== undefined) {
+		(loopOptions as Record<string, unknown>).earlyDraftSubmit = earlyDraftSubmit;
+	}
+	// Decode commits stay on the GPU unless the page turns them off. Prefill still follows gpuChained.
+	if (ctx.drafter === "dspark") {
+		loopOptions.gpuTapCommit = parseBool("inkling_gpu_tap_commit") ?? true;
+	}
+
+	const rawMode = params?.get("inkling_spec_mode")?.trim().toLowerCase();
+	const mode: "fixed" | "dynamic" = rawMode === "fixed" ? "fixed" : "dynamic";
+	const verifyK = parsePositiveInt("inkling_verify_k", 1, INKLING_MAX_SPEC_K);
+	const explicitMaxVerifyK = parsePositiveInt("inkling_max_verify_k", 1, INKLING_MAX_SPEC_K);
+	const maxVerifyK = explicitMaxVerifyK ?? 4;
+	// The default 4 bounds only the plain dynamic schedule. An explicit cap bounds every width, so it also lowers the
+	// loop's own prompt-copy and confidence caps (which turns without a request width otherwise use).
+	if (explicitMaxVerifyK !== undefined) {
+		if (loopOptions.promptCopyMaxK !== undefined) loopOptions.promptCopyMaxK = Math.min(loopOptions.promptCopyMaxK, explicitMaxVerifyK);
+		if (loopOptions.confidenceMaxK !== undefined) loopOptions.confidenceMaxK = Math.min(loopOptions.confidenceMaxK, explicitMaxVerifyK);
+	}
+	const defaultWidePrefill = (ctx.deviceLostCount ?? 0) > 0 ? 128 : 512;
+	const requestedWidePrefill = parsePositiveInt("inkling_wide_prefill", 32, InklingSpecEngine.MAX_WIDE_PREFILL_TOKENS);
+	const widePrefillTokens = requestedWidePrefill !== undefined && requestedWidePrefill % 8 === 0
+		? requestedWidePrefill
+		: defaultWidePrefill;
+	const verifySubmitChunks = parsePositiveInt(
+		"inkling_verify_submit_chunks", 1, InklingSpecEngine.MAX_VERIFY_SUBMIT_CHUNKS,
+	) ?? 8;
+	const gpuChained = parseBool("inkling_gpu_chained") ?? true;
+	const pipelineK1 = parseBool("inkling_pipeline_k1") ?? true;
+
+	return {
+		...(Object.keys(loopOptions).length > 0 ? { loopOptions } : {}),
+		gpuChained,
+		verifySubmitChunks,
+		widePrefillTokens,
+		pipelineK1,
+		mode,
+		...(verifyK !== undefined ? { verifyK } : {}),
+		maxVerifyK,
 	};
 }
 

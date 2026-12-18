@@ -29,7 +29,7 @@ bun open-yap.ts fetch   # 1.31 GiB into ~/.cache/live-voice/open-yap-sample (--o
 bun open-yap.ts check   # FLAC headers vs metadata, word timings; speech and overlap per conversation
 ```
 
-`fetch` reads the tar's headers with HTTP range requests and downloads only the two FLACs and the JSON for each conversation, skipping the MP3 previews. The dataset revision is pinned, so the bytes cannot change. The dataset card's example looks for `shard-*.tar`, but the repo holds a single `open-yap-1k-sample.tar`.
+`fetch` uses the member sizes from the pinned archive to request only missing bytes. It skips MP3 previews by default. When every requested file has the expected size, a repeat fetch works offline. The dataset card's example looks for `shard-*.tar`, but the repo holds a single `open-yap-1k-sample.tar`.
 
 On 2026-12-10 `check` passed all 16 conversations: both sides 48 kHz mono 16-bit with identical sample counts, matching `duration_seconds`. Overlap measured from word timings is 2,281 s (38 min) in total. Per conversation it ranges from 2.2% to 18.2% of speech. Laughter is not transcribed, and pauses inside a turn do not count as speech, so these figures undercount overlap.
 
@@ -41,7 +41,7 @@ The 16-conversation sample has 2,731 estimated transfers. The median signed offs
 
 ## Separation benchmark and training shards
 
-Both scripts read the `fetch` output and need only Bun (about 0.7 GB of RAM: they hold both sides of one conversation in memory). `flac.ts` is a small FLAC decoder; `bun flac.ts FILE...` checks each file against the MD5 stored in its header, and all 32 Open Yap tracks match.
+Both scripts read the `fetch` output and need only Bun. `flac.ts` is a small streaming FLAC decoder (`openFlacStream` / `decodeFlac`); `bun flac.ts FILE...` streams each file and checks it against the MD5 stored in its header, and all 32 Open Yap tracks match. Both `shards.ts` (65-tap / half-width 32 2:1 overlap) and `sep-bench.ts build` (windowed Blackman-sinc overlap + single-pass 20 ms crosstalk) stream both channels via `openFlacStream` so even 60–74 min conversations run cleanly inside a 2 GiB guest without holding full 48 kHz tracks in RAM.
 
 ```
 bun sep-bench.ts build                     # overlap clips at 16 kHz (--rate) into ~/.cache/live-voice/sep-bench

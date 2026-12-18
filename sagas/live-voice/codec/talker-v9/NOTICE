@@ -1,0 +1,17 @@
+Uncommons TalkerV9 CPU-WASM Speaker Runtime and Mimi v18 WebGPU Decoder
+Copyright 2026 Uncommons contributors
+
+This directory adapts the WebAssembly graph, WebGPU codec kernels, tokenizer,
+alignment timing and pace conditioning modules from blixt/phonon (https://github.com/blixt/phonon, rev
+36e7e5eff820733be38e9df19ccf58ae891bd45c), licensed under the Apache License, Version 2.0:
+
+  Phonon on WebGPU
+  Copyright 2026 Blixt
+
+The Phonon-31M model weights (TalkerV9.2 Clean-Onset 1-step Mimi-Audio LoRA), tokenizer,
+and native Juniper speaker prompt (served via pinned SHA-256 checkpoint pack pack_c414ab960579
+with zero external runtime fetches) build on Gradium (https://gradium.ai) under the Apache
+License, Version 2.0 (gradium/phonon-31m-en & gradium/phonon-voices), converted via
+blixt/phonon-31m-en-webgpu.
+
+Phonon builds on Pocket TTS and the Mimi codec by Kyutai (https://kyutai.org).

@@ -1,0 +1,453 @@
+{
+  "schema_version": "eval-v1-combined-receipt-v1",
+  "saga_id": "sag_9dbbc1e60e",
+  "mission_id": "mis_cf8f7f62d7",
+  "metric_key": "eval_v1_solve_rate",
+  "record_eligible": true,
+  "environment": {
+    "runtime": "real Chrome WebGPU (16gb-q25-v1)",
+    "hardware": "Apple M5 Max",
+    "simulated": false,
+    "ac_power": true,
+    "foreground_visible_tab": true,
+    "flags": [
+      "--round-hints",
+      "--nav-aids",
+      "--context-history"
+    ]
+  },
+  "builds": {
+    "pass0_20_tasks": "6337723",
+    "wave1_13_tasks_execution": "6337723",
+    "wave1_env_09_rubric_fix_and_regrade": "f87a3e6 (re-graded on HEAD 42a4fdf; 0 inference/harness diffs on executed packets)"
+  },
+  "totals": {
+    "total_tasks": 33,
+    "pass0_pass": 11,
+    "pass0_total": 20,
+    "wave1_pre_f87a3e6_agreed_pass": 5,
+    "wave1_post_f87a3e6_agreed_pass": 6,
+    "wave1_total": 13,
+    "combined_pre_f87a3e6_pass": 16,
+    "combined_pre_f87a3e6_pct": 48.5,
+    "combined_post_f87a3e6_pass": 17,
+    "combined_post_f87a3e6_pct": 51.5,
+    "silent_omissions": 0,
+    "unresolved_disagreements_counted_non_pass": [
+      "wave1-review-01"
+    ]
+  },
+  "metric_points": {
+    "mpt_6569a1fa00": {
+      "value": 48.5,
+      "numerator": 16,
+      "denominator": 33,
+      "build": "6337723"
+    },
+    "mpt_b90fedb445": {
+      "value": 51.5,
+      "numerator": 17,
+      "denominator": 33,
+      "build": "6337723 + f87a3e6/42a4fdf wave1-env-09 re-grade"
+    }
+  },
+  "source_receipts_sha256": {
+    "pass0-6337723-navaids-full.jsonl": "af74e2e1080f70a3f6b21fbbcaed3c6eafd63976a9b05176f97150e40143eae4",
+    "wave1-6337723-reconcile.json": "718a31225c12b5e455e900adf304171b35a0ea557b7ef672f21607fff8fdf6a7",
+    "wave1-6337723-verdicts-anthropic.json": "52705d4bbb78203cd7279622a6009ed01d636cfa1ed4dae8c277c06d930a26d9",
+    "wave1-6337723-verdicts-openai.json": "0efbbf8df8c87db5e2ed88fe26ddb32b98a28db7501fae9374a43358c78a980a",
+    "wave1-env-09-f87a3e6-verdicts-anthropic.json": "8d5968e9b201a504c238febd27fdf91d81866dde7ed86416632dfed5a8e712ee",
+    "wave1-env-09-f87a3e6-verdicts-openai.json": "5019467858ea501921477fe2690978530e0c1807f4e319f73a77cf73babe6982"
+  },
+  "tasks": [
+    {
+      "task_id": "pass0-01",
+      "suite": "pass0",
+      "outcome": "pass",
+      "pass": true,
+      "failure_class": "pass",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-02",
+      "suite": "pass0",
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "failure_class": "partial_fix_oracle_failed",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-03",
+      "suite": "pass0",
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "failure_class": "context_truncation_or_loop",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-04",
+      "suite": "pass0",
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "failure_class": "context_truncation_or_loop",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-05",
+      "suite": "pass0",
+      "outcome": "pass",
+      "pass": true,
+      "failure_class": "pass",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-06",
+      "suite": "pass0",
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "failure_class": "context_truncation_or_loop",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-07",
+      "suite": "pass0",
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "failure_class": "context_truncation_or_loop",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-08",
+      "suite": "pass0",
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "failure_class": "context_truncation_or_loop",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-09",
+      "suite": "pass0",
+      "outcome": "pass",
+      "pass": true,
+      "failure_class": "pass",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-10",
+      "suite": "pass0",
+      "outcome": "pass",
+      "pass": true,
+      "failure_class": "pass",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-11",
+      "suite": "pass0",
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "failure_class": "context_truncation_or_loop",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-12",
+      "suite": "pass0",
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "failure_class": "context_truncation_or_loop",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-13",
+      "suite": "pass0",
+      "outcome": "pass",
+      "pass": true,
+      "failure_class": "pass",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-14",
+      "suite": "pass0",
+      "outcome": "pass",
+      "pass": true,
+      "failure_class": "pass",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-15",
+      "suite": "pass0",
+      "outcome": "pass",
+      "pass": true,
+      "failure_class": "pass",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-16",
+      "suite": "pass0",
+      "outcome": "pass",
+      "pass": true,
+      "failure_class": "pass",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-17",
+      "suite": "pass0",
+      "outcome": "pass",
+      "pass": true,
+      "failure_class": "pass",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-18",
+      "suite": "pass0",
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "failure_class": "context_truncation_or_loop",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-19",
+      "suite": "pass0",
+      "outcome": "pass",
+      "pass": true,
+      "failure_class": "pass",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "pass0-20",
+      "suite": "pass0",
+      "outcome": "pass",
+      "pass": true,
+      "failure_class": "pass",
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/pass0-6337723-navaids-full.jsonl"
+    },
+    {
+      "task_id": "wave1-edit-12",
+      "suite": "wave1",
+      "families": [
+        "anthropic",
+        "openai"
+      ],
+      "outcomes": [
+        "model_or_harness_failure"
+      ],
+      "agree": true,
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/wave1-6337723-reconcile.json"
+    },
+    {
+      "task_id": "wave1-edit-13",
+      "suite": "wave1",
+      "families": [
+        "anthropic",
+        "openai"
+      ],
+      "outcomes": [
+        "pass"
+      ],
+      "agree": true,
+      "outcome": "pass",
+      "pass": true,
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/wave1-6337723-reconcile.json"
+    },
+    {
+      "task_id": "wave1-env-04",
+      "suite": "wave1",
+      "families": [
+        "anthropic",
+        "openai"
+      ],
+      "outcomes": [
+        "model_or_harness_failure"
+      ],
+      "agree": true,
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/wave1-6337723-reconcile.json"
+    },
+    {
+      "task_id": "wave1-env-07",
+      "suite": "wave1",
+      "families": [
+        "anthropic",
+        "openai"
+      ],
+      "outcomes": [
+        "model_or_harness_failure"
+      ],
+      "agree": true,
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/wave1-6337723-reconcile.json"
+    },
+    {
+      "task_id": "wave1-env-09",
+      "suite": "wave1",
+      "families": [
+        "anthropic",
+        "openai"
+      ],
+      "outcomes": [
+        "pass"
+      ],
+      "agree": true,
+      "outcome": "pass",
+      "pass": true,
+      "source_commit": "6337723 (packet) + f87a3e6/42a4fdf (PI-approved bench_defect rubric re-grade)",
+      "receipt": "sagas/local-agent-stack/eval/traces/wave1-env-09-f87a3e6-verdicts-{anthropic,openai}.json"
+    },
+    {
+      "task_id": "wave1-omission-06",
+      "suite": "wave1",
+      "families": [
+        "anthropic",
+        "openai"
+      ],
+      "outcomes": [
+        "pass"
+      ],
+      "agree": true,
+      "outcome": "pass",
+      "pass": true,
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/wave1-6337723-reconcile.json"
+    },
+    {
+      "task_id": "wave1-replay-10",
+      "suite": "wave1",
+      "families": [
+        "anthropic",
+        "openai"
+      ],
+      "outcomes": [
+        "model_or_harness_failure"
+      ],
+      "agree": true,
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/wave1-6337723-reconcile.json"
+    },
+    {
+      "task_id": "wave1-replay-11",
+      "suite": "wave1",
+      "families": [
+        "anthropic",
+        "openai"
+      ],
+      "outcomes": [
+        "pass"
+      ],
+      "agree": true,
+      "outcome": "pass",
+      "pass": true,
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/wave1-6337723-reconcile.json"
+    },
+    {
+      "task_id": "wave1-review-01",
+      "suite": "wave1",
+      "families": [
+        "anthropic",
+        "openai"
+      ],
+      "outcomes": [
+        "pass",
+        "model_or_harness_failure"
+      ],
+      "agree": false,
+      "outcome": "disagreement_counted_non_pass",
+      "pass": false,
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/wave1-6337723-reconcile.json"
+    },
+    {
+      "task_id": "wave1-review-02",
+      "suite": "wave1",
+      "families": [
+        "anthropic",
+        "openai"
+      ],
+      "outcomes": [
+        "pass"
+      ],
+      "agree": true,
+      "outcome": "pass",
+      "pass": true,
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/wave1-6337723-reconcile.json"
+    },
+    {
+      "task_id": "wave1-review-05",
+      "suite": "wave1",
+      "families": [
+        "anthropic",
+        "openai"
+      ],
+      "outcomes": [
+        "model_or_harness_failure"
+      ],
+      "agree": true,
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/wave1-6337723-reconcile.json"
+    },
+    {
+      "task_id": "wave1-triage-03",
+      "suite": "wave1",
+      "families": [
+        "anthropic",
+        "openai"
+      ],
+      "outcomes": [
+        "pass"
+      ],
+      "agree": true,
+      "outcome": "pass",
+      "pass": true,
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/wave1-6337723-reconcile.json"
+    },
+    {
+      "task_id": "wave1-triage-08",
+      "suite": "wave1",
+      "families": [
+        "anthropic",
+        "openai"
+      ],
+      "outcomes": [
+        "model_or_harness_failure"
+      ],
+      "agree": true,
+      "outcome": "model_or_harness_failure",
+      "pass": false,
+      "source_commit": "6337723",
+      "receipt": "sagas/local-agent-stack/eval/traces/wave1-6337723-reconcile.json"
+    }
+  ]
+}

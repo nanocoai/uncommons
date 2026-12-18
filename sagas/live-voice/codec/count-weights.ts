@@ -50,27 +50,97 @@ async function llm(repo: string) {
   const cfg = cfgRaw.text_config ?? cfgRaw;
   const tied = cfgRaw.tie_word_embeddings ?? cfg.tie_word_embeddings ?? false;
   const skip = (n: string) => /visual|vision|(^|\.)mtp\./.test(n);
-  const embed = sum(h, (n) => !skip(n) && n.includes("embed_tokens"));
-  const lmHead = tied ? embed : sum(h, (n) => !skip(n) && n.includes("lm_head"));
-  const body = sum(h, (n) => !skip(n) && !n.includes("embed_tokens") && !n.includes("lm_head"));
+  const embedName = (n: string) => /(?:embed_tokens|model\.llm\.embed)\.weight$/.test(n);
+  const lmHeadName = (n: string) => /(?:lm_head|model\.llm\.unembed)\.weight$/.test(n);
+  const routedName = (n: string) => n.includes(".mlp.experts.");
+  const lookupName = (n: string) => n.includes(".ple_embedding.") || n.includes("ngram_embedding");
+  const layer = (n: string) => Number(n.match(/(?:^|\.)layers\.(\d+)\./)?.[1] ?? -1);
+  const embed = sum(h, (n) => !skip(n) && embedName(n));
+  const lmHead = tied ? embed : sum(h, (n) => !skip(n) && lmHeadName(n));
   const types: string[] = cfg.layer_types ?? Array(cfg.num_hidden_layers).fill("full_attention");
+  const local = new Set<number>(cfg.local_layer_ids ?? []);
+  const loop = cfg.loop_config;
+  const loopStart = loop?.core_start ?? cfg.num_hidden_layers;
+  const loopEnd = loop?.core_end ?? cfg.num_hidden_layers;
+  const passes = loop?.num_passes ?? 1;
+  const visits = (i: number) => i >= loopStart && i < loopEnd ? passes : 1;
+  const experts = cfg.n_routed_experts ?? cfg.num_experts ?? 0;
+  const topK = cfg.num_experts_per_tok ?? 0;
+  const expertParamsPerLayer = repo.includes("Inkling")
+    ? experts * 3 * cfg.hidden_size * cfg.intermediate_size // native NVFP4/MXFP8 headers store packed elements
+    : sum(h, (n) => !skip(n) && layer(n) === 0 && routedName(n));
+  let denseBody = sum(h, (n) => !skip(n) && layer(n) < 0 && !embedName(n) && !lmHeadName(n) && !lookupName(n));
+  let controllerBody = 0;
+  let activeDense = denseBody;
+  let activeControllers = 0;
+  let activeExperts = 0;
+  let full = 0, linear = 0, sliding = 0;
+  for (let i = 0; i < cfg.num_hidden_layers; i++) {
+    const dense = sum(h, (n) => !skip(n) && layer(n) === i && !routedName(n) && !lookupName(n) && !embedName(n) && !lmHeadName(n));
+    const controllers = sum(h, (n) => !skip(n) && layer(n) === i && n.includes(".controllers."));
+    denseBody += dense;
+    controllerBody += controllers;
+    activeDense += visits(i) * (dense - controllers) + (visits(i) - 1) * controllers;
+    activeControllers += (visits(i) - 1) * controllers;
+    if (experts) activeExperts += visits(i) * expertParamsPerLayer * topK / experts;
+    const v = visits(i);
+    if (local.has(i)) sliding += v;
+    else if (types[i] === "linear_attention") linear += v;
+    else full += v;
+  }
+  const lookupParams = sum(h, (n) => !skip(n) && lookupName(n));
+  const storedTotal = sum(h, () => true);
+  const storedRouted = sum(h, (n) => !skip(n) && routedName(n));
+  const logicalExperts = cfg.num_hidden_layers * expertParamsPerLayer;
+  const lookupReadParams = cfg.heads_per_ngram && cfg.ngram_size
+    ? (cfg.ngram_size - 1) * cfg.heads_per_ngram * (cfg.ple_embed_dim / (cfg.ngram_size - 1) / cfg.heads_per_ngram)
+    : 0;
   return {
     repo,
-    total_params: sum(h, () => true),
+    total_params: storedTotal - storedRouted + logicalExperts,
+    stored_tensor_elements: storedTotal,
     skipped_params: sum(h, skip),
-    body_params: body, // decoder layers + final norm: streamed once per row
-    lm_head_params: lmHead, // streamed once per row (the tied embedding when tied)
+    body_params: denseBody + logicalExperts,
+    active_body_params: activeDense + activeExperts,
+    active_dense_params: activeDense,
+    active_controller_params: activeControllers,
+    controller_params: controllerBody,
+    active_expert_params: activeExperts,
+    expert_params: logicalExperts,
+    lm_head_params: lmHead,
     embedding_params: embed,
+    lookup_params: lookupParams,
+    lookup_read_params: lookupReadParams,
     tied_embeddings: tied,
     hidden: cfg.hidden_size,
     vocab: cfg.vocab_size,
-    full_attention_layers: types.filter((t) => t === "full_attention").length,
-    linear_attention_layers: types.filter((t) => t === "linear_attention").length,
+    physical_layers: cfg.num_hidden_layers,
+    logical_layer_visits: Array.from({ length: cfg.num_hidden_layers }, (_, i) => visits(i)).reduce((a, b) => a + b, 0),
+    full_attention_layers: full,
+    linear_attention_layers: linear,
+    sliding_attention_layers: sliding,
+    sliding_window_size: cfg.sliding_window_size ?? 0,
+    local_layer_ids: [...local],
+    full_attention_context_cap: cfg.indexer_budget ?? 0,
+    num_attention_heads: cfg.num_attention_heads,
     kv_heads: cfg.num_key_value_heads,
     head_dim: cfg.head_dim ?? cfg.hidden_size / cfg.num_attention_heads,
     linear_v_heads: cfg.linear_num_value_heads ?? 0,
     linear_k_dim: cfg.linear_key_head_dim ?? 0,
     linear_v_dim: cfg.linear_value_head_dim ?? 0,
+    n_routed_experts: experts,
+    num_experts_per_tok: topK,
+    moe_intermediate_size: cfg.moe_intermediate_size ?? cfg.intermediate_size ?? 0,
+    shared_expert_intermediate_size: cfg.shared_expert_intermediate_size ?? 0,
+    loop_start: loop?.core_start ?? 0,
+    loop_end: loop?.core_end ?? 0,
+    loop_passes: passes,
+    gate_rank: loop?.gate_rank ?? 0,
+    d_rel: cfg.d_rel ?? 0,
+    hc_count: cfg.hc_count ?? 0,
+    hc_lowrank: cfg.hc_lowrank ?? 0,
+    indexer_heads: cfg.indexer_n_heads ?? 0,
+    indexer_head_dim: cfg.indexer_head_dim ?? 0,
   };
 }
 
@@ -133,7 +203,7 @@ async function mimi() {
 const out = {
   generated: new Date().toISOString().slice(0, 10),
   source: "safetensors headers read over HTTP Range from huggingface.co",
-  backbones: await Promise.all(["Qwen/Qwen3.5-4B", "Qwen/Qwen3.5-9B", "Qwen/Qwen3-4B", "Qwen/Qwen3-8B"].map(llm)),
+  backbones: await Promise.all(["thinkingmachines/Inkling-2-Mini", "Qwen/Qwen4-35B-A3B", "Qwen/Qwen3.5-4B"].map(llm)),
   depth: await moshiDepth(),
   codec: await mimi(),
 };

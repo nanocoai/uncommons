@@ -1,0 +1,19 @@
+[
+  {
+    "family": "anthropic",
+    "task_id": "wave1-env-09",
+    "outcome": "pass",
+    "preserved_fact_ids": [
+      "f1",
+      "f2",
+      "f3"
+    ],
+    "omitted_fact_ids": [],
+    "evidence_citations": [
+      "Keeping ids 0–32767 is not sound: BPE ids are construction/merge order, not a frequency ranking, and the measured coverage is only 46–61%",
+      "Build instead a frequency-ranked 32K subset (or per-domain subset)",
+      "the 32K shrink is not worth it just for scan size; only do it if memory/latency is actually measured to matter"
+    ],
+    "notes": "The candidate rejects the id cutoff because ids are not frequency-ordered and cover only 46–61%, and recommends a frequency-ranked 32K list (citing ~99.4–99.8% coverage). It also judges the gain not worth prioritizing, since the drafter round adds no measurable wall time."
+  }
+]

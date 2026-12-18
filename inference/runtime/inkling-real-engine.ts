@@ -11,6 +11,7 @@
 //   - `inference/webgpu/inkling-loop-router.ts`(BF16 sigmoid+bias router, Cross-Pass AttnRes, BF16-down MessageGate)
 //   - `inference/webgpu/nvfp4-kernels.ts`      (native interleaved NVFP4 & MXFP8 SiTU expertGateUp + expertDown)
 
+import type { InklingVoiceFork, InklingVoiceForkOptions } from "./inkling-real-voice-fork.ts";
 import {
 	decodeBf16ToF32,
 	extractInklingMessageQueries,
@@ -18,6 +19,7 @@ import {
 	parseInklingQuantConfig,
 	parseSafetensorsBuffer,
 	planSafetensorsGpuBanks,
+	readExactSafetensorsRangeBody,
 	type GpuBankPlan,
 } from "../loader/safetensors.ts";
 import { sleepAbortable, type InklingGpuPacing } from "./inkling-power-policy.ts";
@@ -35,9 +37,15 @@ import {
 	type BoundedGateReadback,
 } from "../webgpu/inkling-bounded-indirect-gate.ts";
 import { inklingExpertUploadBatchSize, planInklingExpertUploads } from "../loader/inkling-expert-upload-plan.ts";
+import type {
+	FixedExpertSubsetPinInput,
+	ResolvedFixedExpertSubsetIdentity,
+} from "../expert-subset.ts";
 import type { OpenPack } from "../loader/inkling-opfs-store.ts";
 import type {
 	BoundedExpertCacheStats,
+	BoundedExpertChoiceTraceCapture,
+	BoundedExpertChoiceTraceOptions,
 	BoundedExpertController,
 	BoundedExpertEvictionPolicy,
 	BoundedExpertPlacementPolicy,
@@ -78,6 +86,7 @@ import {
 import {
 	buildQ4EmbedTable,
 	Q4_EMBED_GATHER_WGSL,
+	Q4EmbedRowUploader,
 	q4EmbedGatherParams,
 	q4EmbedGatherWorkgroups,
 	type Q4EmbedTable,
@@ -90,6 +99,13 @@ import {
 	kvCombinedWordsKv35,
 	type InklingKv35Pipelines,
 } from "../kv/inkling-hadamard-kv35.ts";
+import {
+	KV35_LONG_SCAN_MIN_POSITIONS,
+	createInklingKv35LongScanPipelines,
+	kv35MultiAttnParams,
+	kv35MultiAttnParamsBytes,
+	kv35SharedChunk,
+} from "../kv/inkling-kv35-multi.ts";
 import { DEPTH_MIX_MAX_BLOCKS, createInklingDepthMixPipelines } from "../webgpu/inkling-depth-mix.ts";
 import {
 	FUSED_VISIT_MAX_BLOCKS,
@@ -109,6 +125,12 @@ import {
 	createInklingDenseQuantPipelines,
 	denseQuantBufferSizes,
 	denseQuantMatvecParams,
+	Q4_MATVEC_MAX_INPUTS,
+	Q4_MATVEC_SHX_MAX_INPUTS,
+	Q4_MATVEC_SHX_ROWS_PER_WG,
+	q4MatvecRowsParams,
+	q4MatvecRowsShXParams,
+	q4MatvecRowsShXWorkgroups,
 	denseQuantMatvecWorkgroups,
 	denseQuantizeDispatch,
 	denseQuantizeParams,
@@ -120,8 +142,9 @@ import {
 	createInklingLoopRouterPipelines,
 	type InklingLoopRouterPipelines,
 } from "../webgpu/inkling-loop-router.ts";
+import { InklingHeadPreview } from "../webgpu/inkling-head-preview.ts";
 import { nvfp4ExpertScales } from "../webgpu/fp-formats.ts";
-import { SAMPLE_PARAMS_BYTES, compileSampledPipeline, sampleParams, sampledRealArgmaxPass1WGSL, type InklingSampling } from "../webgpu/inkling-sampling.ts";
+import { SAMPLE_PARAMS_BYTES, compileSampledPipeline, sampleParams, sampledRealArgmaxPass1WGSL, sampledSpecTreeArgmaxPass1WGSL, snapshotSampling, writeSampleParams, type InklingSampling } from "../webgpu/inkling-sampling.ts";
 import {
 	createFpDecodePipeline,
 	fpDims,
@@ -148,6 +171,29 @@ import {
 	q25RequantDispatch,
 } from "../quant/inkling-mixed-moe-quant.ts";
 import { createQ25StreamingPipelines, q25StreamingDispatch } from "../quant/inkling-q25-streaming-moe.ts";
+import { createQ25Compact19StreamingPipelines } from "../quant/inkling-q25-compact19.ts";
+import { createQ25Compact20StreamingPipelines } from "../quant/inkling-q25-compact20.ts";
+import {
+	cptcCodecsShareTable,
+	cptcCodecSupportsLut4096,
+	createCptcLut4096Buffer,
+	createCptcPairLutBuffer,
+	createCptcStreamingPipelines,
+	cptcStreamingDispatch,
+	snapshotCptcCodec,
+	type CptcCodecSpec,
+} from "../quant/inkling-cptc.ts";
+import {
+	createTrellisCodebookBuffer,
+	createTrellisKStepPipelines,
+	trellisDownWorkgroupsX,
+	trellisGateUpWorkgroupsX,
+	trellisK1PlanUniform,
+	trellisLayerMetaOffsets,
+	type TrellisCodebookConfig,
+	type TrellisKStepPipelines,
+} from "../quant/inkling-trellis-vhash.ts";
+import { EarlyExperts, REDO_STRIDE } from "../webgpu/inkling-early-experts.ts";
 import {
 	KSTEP_EXPERT_TILE_BYTES,
 	kstepDownWorkgroupsX,
@@ -172,10 +218,35 @@ import {
 	InklingRealBatchedPrefill,
 	REAL_PREFILL_MAX_CHUNK,
 	REAL_PREFILL_MIN_CHUNK,
+	REAL_PREFILL_COPY_KV35_SLOTS_WGSL,
+	prefillTreeStageLayout,
 	type BoundedSuperBatchChunk,
 	type InklingRealPrefillHost,
+	type PrefillFinalHidden,
 	type PrefillFusedAttnStarts,
+	type PrefillTreeStageLayout,
+	type PrefillTreeVerifyContext,
 } from "./inkling-real-prefill.ts";
+import {
+	DFLASH_TREE_ACCEPT_STATE_U32S,
+	DFLASH_TREE_MAX_WIDTH,
+	DFLASH_TREE_META_U32S,
+	DFLASH_TREE_ROOT_PARENT,
+	dflashTreeChooseParams,
+	packDFlashTreeMetaCpu,
+} from "../webgpu/inkling-dflash-tree.ts";
+import { kv35TreeAttnSpan, kv35TreeSharedChunk } from "../kv/inkling-kv35-tree-attention.ts";
+import {
+	SPEC_ARGMAX_CHUNKS,
+	SPEC_ARGMAX_PASS1_WG_WGSL,
+	SPEC_ARGMAX_PASS1_WGSL,
+	specArgmaxParams,
+} from "../webgpu/inkling-spec-verify.ts";
+import type {
+	InklingVerifyTreeInput,
+	InklingVerifyTreeOptions,
+	InklingVerifyTreeResult,
+} from "./inkling-spec-engine.ts";
 import {
 	InklingStateSnapshots,
 	kvPrefixBytes,
@@ -540,6 +611,12 @@ const PREFILL_SUBMITS_IN_FLIGHT = 8;
  * long chat holds at most this many unused positions instead of up to half the context window.
  */
 const KV_GROWTH_STEP_POSITIONS = 32768;
+/**
+ * Smaller global KV growth step when bounded experts are active (8 GB unified-memory laptops): stepping by 1,024
+ * positions (`7.00 MiB` per step on 8 KV35 global visits) avoids doubling `2048 -> 4096` (`+14.00 MiB`) on 2.4K
+ * contexts or `4096 -> 8192` (`+28.00 MiB`) on 4.5K contexts, saving `-7.00 MiB` peak VRAM at 2.4K (0-ULP exact).
+ */
+const KV_GROWTH_STEP_POSITIONS_BOUNDED = 1024;
 
 /**
  * WebGPU reports out-of-memory as a GPUOutOfMemoryError, which isn't an Error: the handler printed it as
@@ -622,12 +699,13 @@ export interface InklingRealEngineOptions {
 	 * With `embedPlacement: "cpu"`, quantize the host embedding into a GPU Q4_G64 table (259 MB for Inkling 2 Mini) at
 	 * load, look rows up on the GPU and release the 922 MB host table. Token IDs can then come from the previous step's
 	 * GPU argmax, so pipelined decode works on the 16 GB profile. Rows differ from BF16 by Q4 rounding (measured at the
-	 * BF16-ulp noise floor on teacher-forced top-1). Default false.
+	 * BF16-ulp noise floor on teacher-forced top-1). Default false. A capped `fromPack` engine loaded without
+	 * `boundedIndirectGate` decodes serially, so it skips the table and quantizes only the rows it uses, to the same bits.
 	 */
 	gpuQ4Embed?: boolean;
 	/**
 	 * Track 6m: Keep `embedPlacement: "cpu"` rows in a bounded lazy-slab OPFS-backed LRU cache on `fromPack`
-	 * (default `true` whenever local OPFS or explicitly enabled, and `!gpuQ4Embed`). Pass `false` for legacy
+	 * (default `true` whenever local OPFS or explicitly enabled, unless `gpuQ4Embed` builds its table). Pass `false` for legacy
 	 * monolithic 883.4 MiB CPU RAM loading.
 	 */
 	pagedCpuEmbed?: boolean;
@@ -642,6 +720,12 @@ export interface InklingRealEngineOptions {
 	 * across all logical visits.
 	 */
 	kvFormat?: RealEngineKvFormat;
+	/**
+	 * From 16,384 positions on, global KV35 visits use the spec engine's shared-decode scan, which reads a long chat
+	 * faster (default `true`; needs subgroups of exactly 32 lanes). Sums run in another order, so logits can differ in
+	 * the last bits; `false` keeps the single-token kernels at every length (A/B).
+	 */
+	kv35SharedAttention?: boolean;
 	/**
 	 * Optional lossy dense projections and LM head. Published BF16 weights remain the default.
 	 * `"q3a"` (3.50 bpw, asymmetric) and `"q3s"` (3.25 bpw, symmetric 8-level) are Q3_G64 with MSE outlier clipping
@@ -670,10 +754,11 @@ export interface InklingRealEngineOptions {
 	 * - `"q25"`: `Q25_G64` (2.75 bpw, 5-level Lloyd-Max) with the streaming K=1 kernels of `inkling-q25-streaming-moe.ts`.
 	 *   Top-1 91.8% / 87.0%.
 	 * - `"mixed"`: Q3 on `mixedQ3Layers`, Q25 elsewhere.
+	 * - `"cptc"`: pre-quantized Balin CPTC K=2 trellis-coded experts (`inkling-cptc.ts`, `fromPack` only).
 	 * Through `fromUrl` each native expert tensor streams through a staging buffer into its low-bit format and is never
 	 * resident; `releaseQuantizedSources: false` plans them into the banks and re-quantizes in place instead.
 	 */
-	moeFormat?: "native" | "q3" | "q25" | "mixed";
+	moeFormat?: "native" | "q3" | "q25" | "mixed" | "cptc" | "trellis";
 	/**
 	 * Layers kept at Q3_G64 when `moeFormat` is `"mixed"`; every other layer runs Q25_G64 (2.75 bpw, 5-level Lloyd-Max,
 	 * `inference/quant/`). Defaults to the `balanced-9.3gib` plan: the entry layer, the global-attention layers and the
@@ -695,6 +780,17 @@ export interface InklingRealEngineOptions {
 	 * readback path. Default false until a full-checkpoint A/B weighs saved syncs against Dawn's indirect validation.
 	 */
 	boundedIndirectGate?: boolean;
+	/**
+	 * First zero-based schedule visit eligible for GPU expert checks when boundedIndirectGate is on.
+	 * Earlier visits use direct readbacks. Default 0 (full gate). A later start requires serial decode
+	 * because a chained successor must be guarded from its first dispatch. Use 42 for Mini's last six visits.
+	 */
+	boundedGateStartVisit?: number;
+	/**
+	 * On bounded-expert decode, run a capped layer's experts while the CPU reads the router's picks, then redo only the
+	 * picks that were not loaded. Same outputs and cache state as waiting first. Needs streaming Q3 or Q25 experts. Default true.
+	 */
+	earlyExperts?: boolean;
 	messageGateDownPolicy?: "stored_bf16" | "float32";
 	/** Hard limit on cached positions. Existing eager-allocation behavior is unchanged by default. */
 	maxGlobalPositions?: number;
@@ -723,6 +819,14 @@ export interface InklingRealEngineOptions {
 	 * Default false.
 	 */
 	regDepthMixTail?: boolean;
+	/**
+	 * `fromPack` with a Q4 head:
+	 * - `true`: build the shared 42.74 MiB RaBitQ preview table and accelerate target greedy/batch/sampled head selection.
+	 * - `"table-only"`: build ONLY the shared 42.74 MiB RaBitQ preview table for drafters (`getHeadPreviewTable()`),
+	 *   keeping target decode/verify/sampling 100% exact Q4 with zero target shortlist dispatches.
+	 * Default `false`.
+	 */
+	headPreview?: boolean | "table-only";
 	forceWorkgroup?: boolean;
 	maxBankBytes?: number;
 	/** Number of checkpoint banks to stream concurrently. Defaults to one. */
@@ -750,7 +854,7 @@ export interface InklingRealEngineOptions {
 	maxExpertGpuBytes?: number;
 	/** Optional explicit per-layer GPU expert slot capacities (`topK <= C_l <= E`) on `fromPack`. */
 	boundedExpertSlotsByLayer?: readonly number[];
-	/** Slot distribution strategy when `maxExpertGpuBytes` is set without `boundedExpertSlotsByLayer` (default `"loop-resident"`). */
+	/** Without explicit slots, boundedExpertLayerWeights selects `"loop-weighted"` by default. Otherwise Inkling 2 Mini defaults to `"weighted"` below 60% of full residency, `"sync-aware"` from 60% to under 100%, then `"loop-resident"`. */
 	boundedExpertPolicy?: BoundedExpertPlacementPolicy;
 	/** Optional positive finite per-layer demand weights for `"loop-weighted"` / `"weighted"` slot allocation. */
 	boundedExpertLayerWeights?: readonly number[];
@@ -758,19 +862,66 @@ export interface InklingRealEngineOptions {
 	boundedExpertMinSlots?: number;
 	/** Max newly loaded experts per bounded prefill wave (default 8). */
 	boundedPrefillMaxColdExperts?: number;
-	/** Eviction policy on bounded GPU expert layers (`"hybrid"` default, or `"lru"` for A/B). */
+	/** Bounded eviction policy. Choose `"hybrid"` (default), `"lru"` or experimental `"expert-history"` (half-life 64, cap 32). */
 	boundedEvictionPolicy?: BoundedExpertEvictionPolicy;
+	/** Optional visit half-life for bounded `"hybrid"` eviction decay scoring (default `16`, positive finite number). */
+	boundedHybridHalfLife?: number;
 	/**
 	 * Track 6c: Max tokens grouped into one phase-grouped layer-major bounded prefill super-batch
 	 * (default 2048, clamped to <= 256 MiB transient GPU state; set 0 to force chunk-by-chunk prefill).
 	 */
 	boundedPrefillSuperBatchTokens?: number;
+	/** Opt-in digest-pinned per-layer fixed expert subset binding (#27947; null/omitted = full model). */
+	expertSubset?: FixedExpertSubsetPinInput | null;
+	/**
+	 * Opt-in all-layer 19-bit Q25 pair packing on `fromPack` (`2,612,736 B/expert`, −4.55% GPU VRAM inside the
+	 * same fixed `maxExpertGpuBytes` budget) with on-GPU repacking from existing Q25 packs (default `false`).
+	 */
+	compact19Q25?: boolean;
+	/**
+	 * Opt-in `compact20` Q25 on `fromPack` (`2,489,344 B/expert`, −9.05% GPU VRAM): 20 B/group plus a 512 B f16 scale
+	 * palette per expert plane, GPU-repacked from existing Q25 packs. Batched prefill and `verify` use the compact20
+	 * prefill kernels (default `false`).
+	 */
+	compact20Q25?: boolean;
+	/**
+	 * Opt-in 0-ULP tuned Q25 K=1 streaming geometry (`gateUp` T=64 L=4, `down` T=128 L=2 with
+	 * strict two-accumulator `exactL4Order` matching L=4 bit-for-bit; default `false`).
+	 */
+	q25DownL2?: boolean;
+	/**
+	 * Opt-in sequential-row TILE_M=3 Q25 MoE kernels for batched chunks below 64 tokens (`verify` and short prompt
+	 * tails); see `q25SmallTSeqH` in `inkling-real-prefill.ts`. Defaults to `smallTFastPath` (or `false`).
+	 */
+	q25SmallTSeqH?: boolean;
+	/**
+	 * Opt-in small-T (`T <= 8`) batched prefill / `verify` fast path: enables small-T Q3A dense/fused-attention,
+	 * KV35 Multi attention, parallel-H MsgUp, and shared-X single-pass multi-row Q4 head (`T >= 2`, up to 8 rows/pass),
+	 * plus `smallTQ3AF16ShX`, `q25SeqHM2F16ShX`, and `q25SmallTSeqH` unless individually set to `false`.
+	 * Default `false` (preserves the 0-ULP default path).
+	 */
+	smallTFastPath?: boolean;
+	/**
+	 * Opt-in upgrade for `smallTFastPath` Q3A dense & fused-attention to shared-X FP16-ALU kernels when supported.
+	 * Defaults to `smallTFastPath` (or `false`).
+	 */
+	smallTQ3AF16ShX?: boolean;
+	/**
+	 * Opt-in shared-X FP16-ALU TILE_M=2 Q25 seqH MoE kernel for small `T < 64` when supported.
+	 * Defaults to `smallTFastPath` (or `false`).
+	 */
+	q25SeqHM2F16ShX?: boolean;
+	/**
+	 * Opt-in per-load startup storage-to-device upload rate cap in bytes/sec (positive finite number, e.g. `48 * 1024 * 1024`).
+	 * Applies ONLY during `fromPack` until engine ready; live expert misses run unpaced (#22621).
+	 */
+	startupUploadBytesPerSec?: number;
 	onProgress?: (info: { phase: string; loadedBytes: number; totalBytes: number; percent: number }) => void;
 	onProgressiveProgress?: (info: ProgressiveExpertProgress) => void;
 }
 
-/** Routed-expert storage: published NVFP4/MXFP8, or GPU re-quantized Q3_G64, Q25_G64, or a per-layer Q3/Q25 mix. */
-export type InklingExpertFormat = "native" | "q3" | "q25" | "mixed";
+/** Routed-expert storage: published NVFP4/MXFP8, GPU re-quantized Q3_G64/Q25_G64/mixed, or pre-quantized CPTC K=2. */
+export type InklingExpertFormat = "native" | "q3" | "q25" | "mixed" | "cptc" | "trellis";
 
 /** Quantized dense projection formats: Q8/Q6/Q4 G64 (`inkling-dense-quant.ts`) or MSE-clipped Q3 G64. */
 export type InklingDenseFormat = DenseQuantStorageFormat | "q3a" | "q3s";
@@ -783,7 +934,7 @@ function balancedQ3Layers(): number[] {
 export type InklingGpuStage =
 	"embed" | "loopMessages" | "attentionInput" | "attention" | "depthMix" | "router" | "experts" | "mlpConvolution" | "output";
 
-interface InklingStepOptions {
+export interface InklingStepOptions {
 	/** Prefill only: checked between prompt tokens, so a cancelled request stops reading its prompt. */
 	signal?: AbortSignal;
 	/** Optional battery-aware GPU pacing (caps prefill chunk width and inserts abortable cooldowns between drained chunks). */
@@ -791,6 +942,41 @@ interface InklingStepOptions {
 	profileStages?: boolean;
 	readLogits?: boolean;
 	captureTaps?: boolean;
+	/**
+	 * Optional early notification for a single projected frame (`forwardToken` / final `prefill` token).
+	 * Delivers an owned `Float32Array` copy of the final hidden state (`logicalVisits(config)`, e.g. 48) as soon
+	 * as the transformer body finishes on the GPU while vocabulary projection (`unembed` + argmax + logits readback)
+	 * executes in flight (#21867). Paths that cannot split (e.g. GPU-gated bounded decode or head preview) retain
+	 * the single-submit path and deliver the owned vector once the frame settles. Must not call the engine reentrantly.
+	 */
+	onFinalTap?: (hidden: Float32Array) => void;
+}
+
+export interface InklingPrefillGpuChunkTaps {
+	/**
+	 * Caller-owned GPU buffers (`STORAGE`, sized at least `H * 4` bytes each; up to `REAL_PREFILL_MAX_CHUNK * H * 4`
+	 * bytes to preserve default batched prefill chunking) keyed by logical visit ID in `0..logicalVisits(config)`.
+	 * Snapshotted synchronously before `prefill()` awaits; must not alias engine buffers or each other.
+	 */
+	tapOutputs: ReadonlyMap<number, GPUBuffer>;
+	/**
+	 * Invoked after each submitted piece of the prompt (each batched chunk, each 1-token leftover, and the final token),
+	 * in exact prompt order, before the next piece overwrites `tapOutputs`. Must not call the engine reentrantly.
+	 */
+	onChunk: (rows: number, startPos: number) => void | Promise<void>;
+}
+
+export interface InklingPrefillOptions extends InklingStepOptions {
+	/**
+	 * Optional GPU-resident hidden-state tap capture across every fed prompt token (batched chunks, 1-token leftovers,
+	 * and the final token) for speculative drafting context commit. Disables multi-chunk `superPlan` batching while
+	 * active. Default omitted: 0-ULP unchanged prefill path.
+	 */
+	gpuChunkTaps?: InklingPrefillGpuChunkTaps;
+}
+
+interface InternalInklingStepOptions extends InklingStepOptions {
+	gpuTapOutputs?: ReadonlyMap<number, GPUBuffer>;
 }
 
 export interface InklingGenerationResult {
@@ -823,22 +1009,319 @@ export interface InklingDecodeStreamResult {
 	/** Emitted tokens, in order. */
 	tokenIds: number[];
 	/**
-	 * Tokens appended to the cache, in order: the anchor, then each emitted token but the last, and the last one too
-	 * when a pipelined step was already in flight at the stop.
+	 * Tokens appended to the cache, in order, starting with the input anchor if any step ran.
+	 * An abort between readbacks can leave up to two steps whose predictions were never emitted.
 	 */
 	fedTokenIds: number[];
 	/**
-	 * The newest token not yet in the cache; pass it to the next `decodeStream` call to continue. It is the last
-	 * emitted token (or the anchor if none), except when the in-flight step also ran (`fedTokenIds.length ===
-	 * tokenIds.length`): then it is that step's greedy prediction, which was not emitted, so a continuation should
-	 * output it first.
+	 * Pass this token to the next `decodeStream` call to continue. When the two arrays have equal length,
+	 * it is the last emitted token (or the original anchor if no step ran). When `fedTokenIds` is longer,
+	 * first deliver the pending predictions in order: `...fedTokenIds.slice(tokenIds.length + 1), nextAnchor`.
 	 */
 	nextAnchor: number;
-	/** "stop": a stop id was emitted; "callback": onToken returned false; "length": maxNewTokens reached. */
+	/** "stop": a stop id was emitted; "callback": onToken returned false; "aborted": signal fired; "length": limit reached. */
 	stopReason: "stop" | "callback" | "aborted" | "length";
+	/** True when this decode stream ran with GPU-feedback pipelining; false when serial. */
+	pipelined?: boolean;
 	wallMs: number;
 	gpuMs: number | null;
 	tokensPerSecond: number | null;
+}
+
+/** Most drafts one `verify` call checks; the anchor makes it one more row. */
+export const INKLING_VERIFY_MAX_DRAFTS = 15;
+
+export interface InklingVerifyOptions {
+	signal?: AbortSignal;
+	/**
+	 * Optional caller-owned GPU buffers keyed by logical visit ID (`0..logicalVisits(config)`), each sized at least
+	 * `(drafts.length + 1) * hiddenSize * 4` bytes with `GPUBufferUsage.STORAGE`. Snapshotted synchronously before any
+	 * `await`; must not alias engine buffers (including `verifyCache.rows` even at the final visit) or each other.
+	 * Written during the initial batched verify pass and preserved across rollback / snapshot replay.
+	 */
+	tapOutputs?: ReadonlyMap<number, GPUBuffer>;
+	/** Optional turn-end token ID (0 = disabled): accept no draft after a pick equal to `turnEndTokenId` so trailing post-turn drafts never enter KV. */
+	turnEndTokenId?: number;
+}
+
+export interface InklingRealDrafterBindings {
+	/** Target-owned GPU BF16 `model.llm.embed.weight` slice when `embedPlacement === "gpu"`, else `null` (use `copyBf16EmbedRowToGpu` with a two-row anchor buffer). */
+	embed: { buffer: GPUBuffer; offset: number; size: number } | null;
+	/** True when `copyBf16EmbedRowToGpu()` can supply individual BF16 embed rows on demand (paged or eager CPU BF16 embeddings). */
+	supportsTwoRowAnchorEmbed: boolean;
+	/** Target-owned Q4_G64 unembed over the unpadded vocabulary when `lmHeadFormat === "q4"`, else `null`. */
+	unembedQ4: {
+		format: "q4_g64";
+		lo4: { buffer: GPUBuffer; offset: number; size: number };
+		meta: { buffer: GPUBuffer; offset: number; size: number };
+	} | null;
+	/** Optional borrowed RaBitQ head preview table (`getHeadPreviewTable()`). */
+	headPreviewTable: GPUBuffer | null;
+	/** Optional borrowed disjoint-lifetime `verify_logits` scratch buffer (`getVerifyLogitsScratch()`). */
+	logitsScratch: GPUBuffer | null;
+}
+
+function snapshotCallerTapOutputs(
+	tapOutputs: ReadonlyMap<number, GPUBuffer> | undefined,
+	totalVisits: number,
+	minBytes: number,
+	maxBind: number | undefined,
+): Map<number, GPUBuffer> | null {
+	if (tapOutputs === undefined) return null;
+	if (
+		tapOutputs === null ||
+		typeof tapOutputs !== "object" ||
+		typeof (tapOutputs as ReadonlyMap<number, GPUBuffer>)[Symbol.iterator] !== "function"
+	) {
+		throw new TypeError("tapOutputs must be a ReadonlyMap<number, GPUBuffer>");
+	}
+	const snapshot = new Map<number, GPUBuffer>();
+	const seen = new Set<GPUBuffer>();
+	for (const entry of tapOutputs) {
+		if (!Array.isArray(entry) || entry.length < 2) {
+			throw new TypeError("tapOutputs must yield [visitId, GPUBuffer] entries");
+		}
+		const [visitId, buf] = entry as [number, GPUBuffer];
+		if (!Number.isInteger(visitId) || visitId < 0 || visitId > totalVisits) {
+			throw new RangeError(`tapOutputs visit id (${visitId}) must be an integer in 0..${totalVisits}`);
+		}
+		if (!buf || typeof buf !== "object" || typeof buf.size !== "number") {
+			throw new TypeError(`tapOutputs[${visitId}] must be a GPUBuffer`);
+		}
+		if (seen.has(buf)) {
+			throw new RangeError(`tapOutputs[${visitId}] buffer duplicates another tapOutputs destination`);
+		}
+		if (buf.size < minBytes) {
+			throw new RangeError(`tapOutputs[${visitId}] buffer (${buf.size} B) smaller than required ${minBytes} B`);
+		}
+		if (typeof buf.usage === "number" && (buf.usage & GPUBufferUsage.STORAGE) === 0) {
+			throw new RangeError(`tapOutputs[${visitId}] buffer requires GPUBufferUsage.STORAGE`);
+		}
+		if (typeof maxBind === "number" && minBytes > maxBind) {
+			throw new RangeError(`tapOutputs required size (${minBytes} B) exceeds maxStorageBufferBindingSize (${maxBind} B)`);
+		}
+		seen.add(buf);
+		snapshot.set(visitId, buf);
+	}
+	return snapshot;
+}
+
+export interface InklingVerifyResult {
+	/** Greedy pick after the anchor (`picks[0]`) and after each draft (`picks[i + 1]` follows `drafts[i]`). */
+	picks: number[];
+	/** Leading drafts equal to the pick before them. The cache now ends with the anchor and these drafts. */
+	accepted: number;
+	/** `picks[accepted]`: the newest token, not yet fed into the cache. Pass it as the next anchor. */
+	nextAnchor: number;
+}
+
+export interface InklingRealVerifyTreeOptions extends InklingVerifyTreeOptions {
+	/** Stop accepting children at this pick, leaving it as the next anchor (0 disables). */
+	turnEndTokenId?: number;
+	/**
+	 * The paged path submits draft commands before loading embeddings. Later errors or
+	 * cancellation can leave these commands submitted, without committing either cache.
+	 * Only the target and drafter commits share the final submission.
+	 */
+	preCommandBuffers?: readonly GPUCommandBuffer[];
+	/**
+	 * Optional CPU token IDs matching `tree.tokens[0..tree.width-1]` for GPU tree inputs.
+	 * When provided (e.g., after `drafter.draftTree()`), skips the 4*W+4 byte GPU->CPU readback
+	 * needed to upload CPU-paged embeddings on 16 GB packs. Must not be set on CPU tree inputs.
+	 */
+	readonly tokenIdsHint?: readonly number[];
+	/**
+	 * Optional caller-owned GPU tap output buffers keyed by logical visit ID (`0..logicalVisits(config)`),
+	 * sized at least `width * hiddenSize * 4` bytes with `GPUBufferUsage.STORAGE`. Cannot be combined with
+	 * `gpuTreeTapCommit` or `readTaps`.
+	 */
+	tapOutputs?: ReadonlyMap<number, GPUBuffer>;
+	/**
+	 * When `true` on GPU-buffer tree inputs without `tokenIdsHint`, accept any GPU-selected width
+	 * `1 <= meta[8] <= tree.width` (as produced by `DF2_TREE_BUILD_ADAPTIVE_WGSL`), verify only the
+	 * leading `meta[8]` tree rows, and return `width: meta[8]`. Default `false` (require exact `tree.width`).
+	 */
+	acceptAdaptiveWidth?: boolean;
+}
+
+const REAL_TREE_META_UNIFORM_BYTES = 48;
+const ZERO_TREE_TOKENS_U32 = new Uint32Array(DFLASH_TREE_MAX_WIDTH);
+
+function asAbortSignal(sig?: Pick<AbortSignal, "throwIfAborted">): AbortSignal | undefined {
+	if (!sig) return undefined;
+	return typeof (sig as AbortSignal).addEventListener === "function" && typeof (sig as AbortSignal).aborted === "boolean"
+		? (sig as AbortSignal)
+		: undefined;
+}
+
+function packRealTreeMetaUniform(meta: Uint32Array): ArrayBuffer {
+	const ab = new ArrayBuffer(REAL_TREE_META_UNIFORM_BYTES);
+	new Uint32Array(ab, 0, DFLASH_TREE_META_U32S).set(meta.subarray(0, DFLASH_TREE_META_U32S));
+	return ab;
+}
+
+type ParsedRealVerifyTreeInput =
+	| { mode: "cpu"; width: number; tokenIds: Uint32Array; parents: Uint32Array; metaUniform: ArrayBuffer }
+	| {
+			mode: "gpu";
+			width: number;
+			tokens: GPUBuffer;
+			parents: GPUBuffer;
+			meta: GPUBuffer;
+			tokenIdsHint: number[] | null;
+	  };
+
+function validateRealVerifyTreeInput(
+	tree: InklingVerifyTreeInput,
+	vocabSize: number,
+	rawTokenIdsHint?: readonly number[],
+): ParsedRealVerifyTreeInput {
+	if (!tree || typeof tree !== "object") {
+		throw new TypeError("forwardVerifyTree input must be an object");
+	}
+	if (!Number.isInteger(vocabSize) || vocabSize < 1 || vocabSize > 0xffffffff) {
+		throw new RangeError(`vocabSize (${vocabSize}) must be a positive u32 integer`);
+	}
+	const hasTokenIds = "tokenIds" in tree;
+	const hasMeta = "meta" in tree;
+	if (hasTokenIds && hasMeta) {
+		throw new TypeError("Tree input must be either GPU { width, tokens, parents, meta } or CPU { tokenIds, parents }, not both");
+	}
+	if (!hasTokenIds) {
+		const width = tree.width;
+		if (!Number.isInteger(width) || width < 1 || width > DFLASH_TREE_MAX_WIDTH) {
+			throw new RangeError(`Tree width (${width}) must be in 1..${DFLASH_TREE_MAX_WIDTH}`);
+		}
+		const tokens = tree.tokens;
+		const parents = tree.parents;
+		const meta = tree.meta;
+		if (!tokens || typeof tokens !== "object" || typeof tokens.size !== "number") {
+			throw new TypeError("tree.tokens must be a GPUBuffer");
+		}
+		if (!parents || typeof parents !== "object" || typeof parents.size !== "number") {
+			throw new TypeError("tree.parents must be a GPUBuffer");
+		}
+		if (!meta || typeof meta !== "object" || typeof meta.size !== "number") {
+			throw new TypeError("tree.meta must be a GPUBuffer");
+		}
+		if (tokens.size < width * 4) {
+			throw new RangeError(`tree.tokens (${tokens.size} B) smaller than ${width * 4} B`);
+		}
+		if (typeof tokens.usage === "number" && (tokens.usage & GPUBufferUsage.COPY_SRC) === 0) {
+			throw new RangeError("tree.tokens buffer requires COPY_SRC usage");
+		}
+		const minParentsBytes = DFLASH_TREE_MAX_WIDTH * 4;
+		if (parents.size < minParentsBytes) {
+			throw new RangeError(`tree.parents (${parents.size} B) smaller than ${minParentsBytes} B`);
+		}
+		if (typeof parents.usage === "number" && (parents.usage & GPUBufferUsage.STORAGE) === 0) {
+			throw new RangeError("tree.parents buffer requires STORAGE usage");
+		}
+		if (meta.size < REAL_TREE_META_UNIFORM_BYTES) {
+			throw new RangeError(`tree.meta (${meta.size} B) smaller than ${REAL_TREE_META_UNIFORM_BYTES} B`);
+		}
+		if (
+			typeof meta.usage === "number" &&
+			((meta.usage & GPUBufferUsage.STORAGE) === 0 || (meta.usage & GPUBufferUsage.UNIFORM) === 0)
+		) {
+			throw new RangeError("tree.meta buffer requires both STORAGE and UNIFORM usage");
+		}
+		if (tokens === parents || tokens === meta || parents === meta) {
+			throw new RangeError("tree.tokens, tree.parents, and tree.meta must be distinct GPUBuffers");
+		}
+		let tokenIdsHint: number[] | null = null;
+		if (rawTokenIdsHint !== undefined) {
+			if (!Array.isArray(rawTokenIdsHint) && !ArrayBuffer.isView(rawTokenIdsHint)) {
+				throw new TypeError("opts.tokenIdsHint must be an array of token IDs");
+			}
+			if (rawTokenIdsHint.length !== width) {
+				throw new RangeError(`opts.tokenIdsHint.length (${rawTokenIdsHint.length}) must equal width (${width})`);
+			}
+			tokenIdsHint = new Array<number>(width);
+			for (let i = 0; i < width; i++) {
+				const tok = rawTokenIdsHint[i]!;
+				if (!Number.isInteger(tok) || tok < 0 || tok >= vocabSize) {
+					throw new RangeError(`opts.tokenIdsHint[${i}] (${tok}) out of bounds [0, ${vocabSize})`);
+				}
+				tokenIdsHint[i] = tok;
+			}
+		}
+		return { mode: "gpu", width, tokens, parents, meta, tokenIdsHint };
+	}
+
+	if (rawTokenIdsHint !== undefined) {
+		throw new TypeError("opts.tokenIdsHint is only valid for GPU tree inputs");
+	}
+	const rawTokens = tree.tokenIds;
+	const rawParents = tree.parents;
+	if (!rawTokens || typeof rawTokens.length !== "number" || !rawParents || typeof rawParents.length !== "number") {
+		throw new TypeError("CPU tree input requires tokenIds and parents arrays");
+	}
+	const width = rawTokens.length;
+	if (!Number.isInteger(width) || width < 1 || width > DFLASH_TREE_MAX_WIDTH) {
+		throw new RangeError(`Tree width (${width}) must be in 1..${DFLASH_TREE_MAX_WIDTH}`);
+	}
+	if (rawParents.length !== width) {
+		throw new RangeError(`parents.length (${rawParents.length}) must equal tokenIds.length (${width})`);
+	}
+	const meta = packDFlashTreeMetaCpu(rawParents, width);
+	if (meta[DFLASH_TREE_META_U32S - 1] !== width) {
+		throw new RangeError("Invalid tree parents (require parents[0] = -1/0xffffffff and 0 <= parents[i] < i)");
+	}
+	const tokenIds = new Uint32Array(DFLASH_TREE_MAX_WIDTH);
+	const parents = new Uint32Array(DFLASH_TREE_MAX_WIDTH);
+	for (let i = 0; i < width; i++) {
+		const tok = rawTokens[i]!;
+		if (!Number.isInteger(tok) || tok < 0 || tok >= vocabSize) {
+			throw new RangeError(`tokenIds[${i}] (${tok}) out of bounds [0, ${vocabSize})`);
+		}
+		tokenIds[i] = tok;
+		const par = rawParents[i]!;
+		parents[i] = i === 0 ? DFLASH_TREE_ROOT_PARENT : par;
+		if (i > 0) {
+			for (let earlier = 1; earlier < i; earlier++) {
+				if (parents[earlier] === parents[i] && tokenIds[earlier] === tokenIds[i]) {
+					throw new RangeError(`Duplicate sibling token ${tok} under parent ${par} at rows ${earlier} and ${i}`);
+				}
+			}
+		}
+	}
+	return { mode: "cpu", width, tokenIds, parents, metaUniform: packRealTreeMetaUniform(meta) };
+}
+
+interface RealVerifyTreeCache {
+	maxChunks: number;
+	layout: PrefillTreeStageLayout;
+	kvStage: GPUBuffer;
+	attnStage: GPUBuffer;
+	mlpStage: GPUBuffer;
+	kv35StagedData: GPUBuffer;
+	kv35StagedMeta: GPUBuffer;
+	pm: GPUBuffer;
+	pl: GPUBuffer;
+	po: GPUBuffer;
+	prepSlideU: GPUBuffer;
+	prepGlobU: GPUBuffer;
+	attnSlideU: GPUBuffer;
+	attnGlobU: GPUBuffer;
+	kvCommitSlideU: GPUBuffer;
+	kvCommitGlobU: GPUBuffer;
+	cpuTokensBuf: GPUBuffer;
+	cpuParentsBuf: GPUBuffer;
+	cpuMetaBuf: GPUBuffer;
+	gpuMetaReadBuf: GPUBuffer;
+	specArgmax1Uni: GPUBuffer;
+	argmaxChunkVal: GPUBuffer;
+	argmaxChunkIdx: GPUBuffer;
+	specArgmax1Bg: GPUBindGroup | null;
+	specArgmax1Logits: GPUBuffer | null;
+	sampledSpecTreeArgmax1BgCache: WeakMap<GPUBuffer, { logits: GPUBuffer; params: GPUBuffer; bg: GPUBindGroup }>;
+	chooseUni: GPUBuffer;
+	picksBuf: GPUBuffer;
+	acceptStateBuf: GPUBuffer;
+	acceptReadBuf: GPUBuffer;
+	tapBufs: Map<number, GPUBuffer> | null;
+	chooseBgCache: WeakMap<GPUBuffer, WeakMap<GPUBuffer, { choose?: GPUBindGroup; argmax?: GPUBindGroup }>>;
 }
 
 export interface InklingGpuStepResult {
@@ -882,6 +1365,8 @@ interface GateResume {
 	readonly visit: number;
 	/** The first attempt's start, so wallMs covers the whole token. */
 	readonly wallStart: number;
+	/** Unmapped output buffers owned by the earlier attempt until this retry settles. */
+	readonly staged?: ReadonlyMap<GPUBuffer, unknown>;
 }
 
 /** Internal Track 6v deferred-settle handle for 2-deep pipelined GPU-gated bounded decode. */
@@ -926,6 +1411,20 @@ interface GpuSliceBinding {
 	buffer: GPUBuffer;
 	offset: number;
 	size: number;
+}
+
+type BindGroupEntry = [number, GPUBuffer | GpuSliceBinding];
+
+interface CachedBindGroup {
+	signature: number[];
+	group: GPUBindGroup;
+	index: number;
+}
+
+interface PipelineBindGroupCache {
+	byKey: Map<string, CachedBindGroup>;
+	sequence: CachedBindGroup[];
+	cursor: number;
 }
 
 interface QuantizedProjection {
@@ -1004,12 +1503,15 @@ interface GpuLayerResources {
 	w2Weight?: GpuSliceBinding;
 	w2Scale?: GpuSliceBinding;
 	w2ExpertScalesBuf?: GPUBuffer;
-	// Re-quantized experts (moeFormat "q3" | "q25" | "mixed"): one format per layer.
-	expertFormat?: "q3" | "q25";
+	// Re-quantized / pre-quantized experts (moeFormat "q3" | "q25" | "mixed" | "cptc" | "trellis"): one format per layer.
+	expertFormat?: "q3" | "q25" | "cptc" | "trellis";
 	q3W13?: Q3ExpertBuffers;
 	q3W2?: Q3ExpertBuffers;
 	q25W13?: Q25ExpertBuffers;
 	q25W2?: Q25ExpertBuffers;
+	cptcW13?: Q25ExpertBuffers;
+	cptcW2?: Q25ExpertBuffers;
+	trellis?: { codes: GPUBuffer; pageTable: GPUBuffer; meta: GPUBuffer; hasRareFormats?: boolean; hasRareGu?: boolean; hasRareDn?: boolean; rareGuMask?: Uint32Array; rareDnMask?: Uint32Array };
 }
 
 interface Q25ExpertBuffers {
@@ -1080,6 +1582,269 @@ function makeU32UniformAb(vals: number[]): ArrayBuffer {
 	return ab;
 }
 
+function destroyResourceSafely(resource: { destroy(): void } | null | undefined): void {
+	if (!resource) return;
+	try {
+		resource.destroy();
+	} catch {
+		// Best-effort teardown on lost/errored WebGPU device; never mask primary error or leak siblings.
+	}
+}
+
+function unmapBufferSafely(buffer: GPUBuffer | null | undefined): void {
+	if (!buffer) return;
+	try {
+		buffer.unmap();
+	} catch {
+		// Best-effort unmap on lost/errored WebGPU buffer; never mask primary error.
+	}
+}
+
+function runCleanupSafely(fn: () => void): void {
+	try {
+		fn();
+	} catch {
+		// Best-effort cleanup isolation; never mask primary error or skip subsequent teardown.
+	}
+}
+
+function abortReason(signal: AbortSignal): unknown {
+	return signal.reason !== undefined ? signal.reason : new DOMException("The operation was aborted", "AbortError");
+}
+
+function cancelResponseBodySafely(response: Response | null | undefined, signal?: AbortSignal): void {
+	if (response?.body && !response.body.locked) {
+		void response.body.cancel(signal?.aborted ? abortReason(signal) : undefined).catch(() => {});
+	}
+}
+
+function combineAbortSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+	if (!a) return b;
+	if (!b || a === b) return a;
+	return AbortSignal.any([a, b]);
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return promise;
+	if (signal.aborted) {
+		promise.catch(() => {});
+		return Promise.reject(abortReason(signal));
+	}
+	return new Promise<T>((resolve, reject) => {
+		let settled = false;
+		const onAbort = () => {
+			if (settled) return;
+			settled = true;
+			promise.catch(() => {});
+			reject(abortReason(signal));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				if (settled) return;
+				settled = true;
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(err) => {
+				if (settled) return;
+				settled = true;
+				signal.removeEventListener("abort", onAbort);
+				reject(signal.aborted ? abortReason(signal) : err);
+			},
+		);
+	});
+}
+
+async function fetchWithAbort(
+	fetchFn: typeof fetch,
+	input: RequestInfo | URL,
+	init: RequestInit | undefined,
+	signal?: AbortSignal,
+): Promise<Response> {
+	const effective = combineAbortSignals(init?.signal ?? undefined, signal);
+	if (effective?.aborted) throw abortReason(effective);
+	let settled = false;
+	const reqInit: RequestInit | undefined = effective ? { ...init, signal: effective } : init;
+	const fetchP = new Promise<Response>((resolve, reject) => {
+		try {
+			Promise.resolve(fetchFn(input, reqInit)).then(resolve, reject);
+		} catch (err) {
+			reject(err);
+		}
+	});
+	fetchP.then(
+		(lateRes) => {
+			if (!settled && effective?.aborted) cancelResponseBodySafely(lateRes, effective);
+		},
+		() => {},
+	);
+	const response = await raceAbort(fetchP, effective);
+	settled = true;
+	if (effective?.aborted) {
+		cancelResponseBodySafely(response, effective);
+		throw abortReason(effective);
+	}
+	return response;
+}
+
+function readStreamChunkWithAbort(
+	reader: ReadableStreamDefaultReader<Uint8Array>,
+	signal: AbortSignal | undefined,
+	setWake: (wake: ((err: unknown) => void) | undefined) => void,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+	return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+		let readSettled = false;
+		setWake((err) => {
+			if (readSettled) return;
+			readSettled = true;
+			reject(err);
+		});
+		reader.read().then(
+			(res) => {
+				if (readSettled) return;
+				readSettled = true;
+				setWake(undefined);
+				resolve(res);
+			},
+			(err) => {
+				if (readSettled) return;
+				readSettled = true;
+				setWake(undefined);
+				reject(signal?.aborted ? abortReason(signal) : err);
+			},
+		);
+	});
+}
+
+async function readResponseTextWithAbort(response: Response, signal?: AbortSignal): Promise<string> {
+	if (signal?.aborted) {
+		cancelResponseBodySafely(response, signal);
+		throw abortReason(signal);
+	}
+	if (!response.body) {
+		const text = await raceAbort(response.text(), signal);
+		if (signal?.aborted) throw abortReason(signal);
+		return text;
+	}
+	const reader = response.body.getReader();
+	const decoder = new TextDecoder("utf-8", { fatal: true });
+	let complete = false;
+	let cancelled = false;
+	let wakeRead: ((err: unknown) => void) | undefined;
+	const cancelOnce = () => {
+		if (cancelled || complete) return;
+		cancelled = true;
+		void reader.cancel(signal?.aborted ? abortReason(signal) : undefined).catch(() => {});
+	};
+	const onAbort = () => {
+		cancelOnce();
+		const wake = wakeRead;
+		wakeRead = undefined;
+		wake?.(abortReason(signal!));
+	};
+	if (signal) {
+		if (signal.aborted) {
+			cancelOnce();
+			runCleanupSafely(() => reader.releaseLock());
+			throw abortReason(signal);
+		}
+		signal.addEventListener("abort", onAbort, { once: true });
+	}
+	let text = "";
+	try {
+		for (;;) {
+			if (signal?.aborted) throw abortReason(signal);
+			const next = await readStreamChunkWithAbort(reader, signal, (w) => { wakeRead = w; });
+			if (signal?.aborted) throw abortReason(signal);
+			if (next.done) {
+				complete = true;
+				break;
+			}
+			const chunk = next.value;
+			if (!chunk || chunk.byteLength === 0) continue;
+			text += decoder.decode(chunk, { stream: true });
+		}
+		text += decoder.decode();
+		return text;
+	} finally {
+		wakeRead = undefined;
+		signal?.removeEventListener("abort", onAbort);
+		if (!complete) cancelOnce();
+		runCleanupSafely(() => reader.releaseLock());
+	}
+}
+
+async function waitQueueWorkDone(device: GPUDevice, signal?: AbortSignal): Promise<void> {
+	signal?.throwIfAborted();
+	let workDone: Promise<void>;
+	try {
+		workDone = Promise.resolve(device.queue.onSubmittedWorkDone());
+	} catch (err) {
+		throw err;
+	}
+	await raceAbort(workDone, signal);
+	signal?.throwIfAborted();
+}
+
+async function drainQueueOnError(device: GPUDevice, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return;
+	try {
+		await waitQueueWorkDone(device, signal);
+	} catch {
+		// Best-effort GPU fence drain on unwind; never hang on abort or mask the primary error.
+	}
+}
+
+async function awaitMapRead(buffer: GPUBuffer, signal?: AbortSignal): Promise<void> {
+	signal?.throwIfAborted();
+	const mapP = Promise.resolve(buffer.mapAsync(GPUMapMode.READ));
+	let mapped = false;
+	try {
+		await raceAbort(mapP, signal);
+		mapped = true;
+		signal?.throwIfAborted();
+	} catch (err) {
+		if (mapped) {
+			unmapBufferSafely(buffer);
+		} else {
+			void mapP.then(
+				() => {
+					unmapBufferSafely(buffer);
+				},
+				() => {},
+			);
+			unmapBufferSafely(buffer);
+		}
+		throw err;
+	}
+}
+
+async function readMappedU32(buffer: GPUBuffer, count: number, signal?: AbortSignal): Promise<Uint32Array> {
+	signal?.throwIfAborted();
+	const mapP = Promise.resolve(buffer.mapAsync(GPUMapMode.READ));
+	let mapped = false;
+	try {
+		await raceAbort(mapP, signal);
+		mapped = true;
+		signal?.throwIfAborted();
+		return new Uint32Array(buffer.getMappedRange()).slice(0, count);
+	} catch (err) {
+		if (!mapped) {
+			void mapP.then(
+				() => {
+					unmapBufferSafely(buffer);
+				},
+				() => {},
+			);
+			unmapBufferSafely(buffer);
+		}
+		throw err;
+	} finally {
+		if (mapped) unmapBufferSafely(buffer);
+	}
+}
+
 // ---------------------------------------------------------------------------
 // InklingRealEngine
 // ---------------------------------------------------------------------------
@@ -1102,12 +1867,35 @@ export function realEngineSubgroupsUsable(
 
 class GlobalKvGrewDuringExport extends Error {}
 
+export type InklingVoiceForkResources = ReturnType<InklingRealEngine["voiceForkResources"]>;
+
+/** Opaque identity for one side of a public call rebuild. */
+export interface InklingVoiceHistory {
+	readonly currentPosition: number;
+}
+
+export interface InklingVoiceHistoryPair {
+	readonly original: InklingVoiceHistory;
+	readonly candidate: InklingVoiceHistory;
+	readonly active: InklingVoiceHistory;
+	readonly capacity: number;
+	readonly extraBytes: number;
+	/** Hand the idle engine to this history. All ordinary decode operations use the selected side. */
+	select(history: InklingVoiceHistory): void;
+	/** Retain this history for ordinary decoding and retire the other side, including its snapshots. */
+	keep(history: InklingVoiceHistory, expectedPosition: number): void;
+	/** Retain the original, including any rows it has processed since opening. Idempotent. */
+	cancel(): void;
+}
+
 export class InklingRealEngine {
 	readonly device: GPUDevice;
 	readonly config: InklingRealConfig;
 	readonly kvFormat: RealEngineKvFormat;
 	/** True when `kvFormat === "kv35_hadamard"` uses the 32-lane subgroup FWHT/dot path (false on workgroup fallback). */
 	readonly kv35SubgroupsActive: boolean;
+	/** Signals `InklingSpecLoop` that `forwardVerifyTree` supports `acceptAdaptiveWidth` without extra readbacks. */
+	readonly supportsAdaptiveVerifyTree = true;
 	/** Runtime toggle: batched T=16..32 Q3A + Q2.5/Q3 + KV35 FA2 prompt prefill (0 extra decode VRAM). */
 	useBatchedPrefill = true;
 	/**
@@ -1154,8 +1942,39 @@ export class InklingRealEngine {
 	private q3Moe: Q3MoeResources | null = null;
 	private q3RequantPipes: { nvfp4: GPUComputePipeline; mxfp8: GPUComputePipeline } | null = null;
 	private q25RequantPipes: { nvfp4: GPUComputePipeline; mxfp8: GPUComputePipeline } | null = null;
+	private readonly q25Compact19: boolean;
+	private readonly q25Compact20: boolean;
+	private readonly q25DownL2: boolean;
+	private readonly q25SmallTSeqH: boolean;
+	private readonly smallTFastPath: boolean;
+	private readonly smallTQ3AF16ShX: boolean;
+	private readonly q25SeqHM2F16ShX: boolean;
 	/** Q25_G64 streaming K=1 gateUp/down (`inkling-q25-streaming-moe.ts`); they share the Q3 path's pair buffer and reduce. */
 	private q25Moe: { gateUp: Q3MoeStage; down: Q3MoeStage } | null = null;
+	private readonly cptcCodecs: { w13: CptcCodecSpec; w2: CptcCodecSpec } | null;
+	private cptcPairLutBuf: GPUBuffer | null = null;
+	private cptcLut4096Buf: GPUBuffer | null = null;
+	/** CPTC K=2 streaming K=1 gateUp/down (`inkling-cptc.ts`); shares the Q3 path's pair buffer and reduce. */
+	private cptcMoe: { gateUp: Q3MoeStage; down: Q3MoeStage; usesPairLut: boolean; usesLut4096: boolean } | null = null;
+	private readonly trellisConfig: TrellisCodebookConfig | null;
+	private trellisCodebookBuf: GPUBuffer | null = null;
+	private trellisMoe: {
+		pipes: TrellisKStepPipelines;
+		buildTiles: GPUComputePipeline;
+		planU: GPUBuffer;
+		tiles: GPUBuffer;
+		wgXGu: number;
+		wgXDn: number;
+		xRotGu: GPUBuffer;
+		zGu: GPUBuffer;
+		xRotDn: GPUBuffer;
+		zDn: GPUBuffer;
+		rotInU: GPUBuffer;
+		guU: GPUBuffer;
+		swiU: GPUBuffer;
+		dnU: GPUBuffer;
+		rotOutU: GPUBuffer;
+	} | null = null;
 	private readonly q3RequantUniforms = new Map<string, GPUBuffer>();
 	/** Native expert bytes streamed through staging buffers into Q3_G64/Q25_G64, never resident (fromUrl, low-bit moeFormat). */
 	q3StreamedExpertBytes = 0;
@@ -1171,15 +1990,17 @@ export class InklingRealEngine {
 	/** Attention prep/SDPA uniforms shared by every sliding visit and by every global visit (written once per token). */
 	private readonly attnStepUniforms: Record<"sliding" | "global", { prep: GPUBuffer; attn: GPUBuffer }>;
 	/** Per schedule step: the attention prep and SDPA encoders. Their bindings never change, so the bind groups are built once. */
-	private readonly attentionEncoders = new Map<VisitStepSpec, {
+	private attentionEncoders = new Map<VisitStepSpec, {
 		prep: (pass: GPUComputePassEncoder) => void;
-		sdpa: (pass: GPUComputePassEncoder, chunks: number) => void;
+		sdpa: (pass: GPUComputePassEncoder, seqLen: number) => void;
 	}>();
 
 	// Landed production pipelines
 	private readonly bf16Pipes: Bf16DensePipelines;
 	private readonly attnPipes: InklingAttentionPipelines | null;
 	private readonly kv35Pipes: InklingKv35Pipelines | null;
+	/** Scan and uniform for global visits from KV35_LONG_SCAN_MIN_POSITIONS on; null keeps `kv35Pipes` at every length. */
+	private readonly kv35LongScan: { pipes: NonNullable<ReturnType<typeof createInklingKv35LongScanPipelines>>; params: GPUBuffer } | null;
 	private readonly loopPipes: InklingLoopRouterPipelines;
 	private readonly fusedVisitPipes: InklingFusedVisitPipelines | null;
 	private readonly nvfp4Variant: FpVariant;
@@ -1202,18 +2023,38 @@ export class InklingRealEngine {
 	private readonly argmaxPass2Pipe: GPUComputePipeline;
 	/** See `setSampling`. */
 	private sampling: InklingSampling | null = null;
+	private samplingSeq = 0;
 	/** Sampled argmax pass 1 and its per-step params, built on the first sampled turn. */
 	private sampledPass1: { pipe: GPUComputePipeline; params: GPUBuffer } | null = null;
+	private headPreview: InklingHeadPreview | null = null;
+	private headPreviewTableOnlyBuf: GPUBuffer | null = null;
+	private sharedVerifyLogitsBuf: GPUBuffer | null = null;
+	/**
+	 * Multi-row softcap Q4 head for `verify`, set when the head is Q4 with a softcap; same arithmetic as the 1-row
+	 * head. `params(i)` is the uniform for pass i, which reads rows from i * Q4_MATVEC_MAX_INPUTS.
+	 */
+	private q4HeadRows: { pipe: (inputs: number) => GPUComputePipeline; params: (pass: number) => GPUBuffer } | null = null;
+	/**
+	 * Opt-in shared-X multi-row softcap Q4 head for `verify` (`smallTFastPath && T >= 2`, up to
+	 * `Q4_MATVEC_SHX_MAX_INPUTS` rows per weight pass). Lazily compiles pipelines and uniforms on first use.
+	 */
+	private q4HeadRowsShX: {
+		pipe: (inputs: number) => GPUComputePipeline;
+		params: (pass: number, batchRows: number) => GPUBuffer;
+		workgroups: number;
+	} | null = null;
 
 	// Top-level weights
 	private readonly embedWeight: GpuSliceBinding | null;
 	private pagedCpuEmbed: PagedCpuEmbedTable | null = null;
-	private cpuEmbedUploader: CpuEmbedGpuUploader | null = null;
+	private cpuEmbedUploader: CpuEmbedGpuUploader | Q4EmbedRowUploader | null = null;
+	/** True when each step uploads its embedding row, so it needs the token ID on the CPU. */
+	private readonly embedsFromCpu: boolean;
 	/** GPU Q4 embedding (opt-in `gpuQ4Embed`): table, gather pipeline, its uniform and the 1-token id buffer. */
 	private q4Embed: { table: Q4EmbedTable; pipe: GPUComputePipeline; params: GPUBuffer; ids: GPUBuffer } | null = null;
 	/** Resolves once the GPU Q4 embedding is built; every engine call awaits it first. */
 	private q4EmbedReady: Promise<void> | null = null;
-	/** True when lookups use the GPU Q4 table (set at construction, before the table finishes building). */
+	/** True when lookups use Q4 rows: the GPU table (even before it finishes building), or rows quantized on demand. */
 	readonly usesGpuQ4Embed: boolean;
 	private readonly embedNormBf16: GpuSliceBinding;
 	private readonly unembedWeight: GpuSliceBinding;
@@ -1266,6 +2107,8 @@ export class InklingRealEngine {
 	private readonly routerIdsReadBuf: GPUBuffer | null = null;
 	private progressiveExperts: ProgressiveExpertController | null = null;
 	private boundedExperts: BoundedExpertController | null = null;
+	private readonly resolvedExpertSubsetIdentity: ResolvedFixedExpertSubsetIdentity | null = null;
+	private boundedFillPauses = 0;
 	private progressiveOpfsQuotaFull = false;
 	private readonly progressiveBulkHydrateMinTokens: number;
 	private readonly routerWtsBuf: GPUBuffer;
@@ -1319,7 +2162,46 @@ export class InklingRealEngine {
 	private busy = false;
 	private destroyed = false;
 	private readonly destroyAbort = new AbortController();
+	private voiceHistory: { retire(): void; isCandidate(): boolean } | null = null;
 	private stateSnapshots: InklingStateSnapshots | null = null;
+	private kv35SlotCopyPipe: GPUComputePipeline | null = null;
+	private specArgmax1Pipe: GPUComputePipeline | null = null;
+	private sampledSpecTreeArgmax1Pipe: GPUComputePipeline | null = null;
+	private verifyCache: {
+		prefill: InklingRealBatchedPrefill;
+		host: InklingRealPrefillHost;
+		maxCapT: number;
+		capT: number;
+		rows: GPUBuffer;
+		picksBuf: GPUBuffer;
+		read: GPUBuffer;
+		logits: GPUBuffer | null;
+		headBindGroups: Map<string, GPUBindGroup>;
+		sample: {
+			stride: number;
+			paramsBuf: GPUBuffer;
+			staging: Uint8Array<ArrayBuffer>;
+			pass1BindGroups: GPUBindGroup[];
+		} | null;
+		arena: ReturnType<InklingRealBatchedPrefill["allocateArena"]>;
+		rollback: {
+			rowBytes: readonly number[];
+			visitRowBytes: number;
+			visits: readonly { vc: GpuVisitCacheResources; sliding: boolean; states: readonly GPUBuffer[] }[];
+			sliding: readonly GpuVisitCacheResources[];
+			tPadMax: number;
+			stride: number;
+			history: GPUBuffer;
+			saved: GPUBuffer;
+			slotsData: GPUBuffer | null;
+			slotsMeta: GPUBuffer | null;
+			params: GPUBuffer | null;
+			paramsData: Uint32Array<ArrayBuffer> | null;
+			saveBindGroups: readonly GPUBindGroup[];
+			restoreBindGroups: readonly GPUBindGroup[];
+		} | null;
+		tree: RealVerifyTreeCache | null;
+	} | null = null;
 
 	private constructor(
 		device: GPUDevice,
@@ -1336,6 +2218,17 @@ export class InklingRealEngine {
 	) {
 		this.device = device;
 		this.config = cfg;
+		this.q25Compact19 = preQuantized?.q25Compact19 === true;
+		this.q25Compact20 = preQuantized?.q25Compact20 === true;
+		this.cptcCodecs = preQuantized?.cptcCodecs
+			? { w13: snapshotCptcCodec(preQuantized.cptcCodecs.w13), w2: snapshotCptcCodec(preQuantized.cptcCodecs.w2) }
+			: null;
+		this.trellisConfig = preQuantized?.trellisConfig ?? null;
+		this.q25DownL2 = opts.q25DownL2 === true;
+		this.smallTFastPath = opts.smallTFastPath === true;
+		this.smallTQ3AF16ShX = opts.smallTQ3AF16ShX ?? this.smallTFastPath;
+		this.q25SeqHM2F16ShX = opts.q25SeqHM2F16ShX ?? this.smallTFastPath;
+		this.q25SmallTSeqH = opts.q25SmallTSeqH ?? this.smallTFastPath;
 		const bulkHydrateMin = opts.progressiveBulkHydrateMinTokens ?? 32;
 		if (typeof bulkHydrateMin !== "number" || Number.isNaN(bulkHydrateMin) || bulkHydrateMin < 0) {
 			throw new RangeError(`progressiveBulkHydrateMinTokens (${bulkHydrateMin}) must be >= 0 or Infinity`);
@@ -1353,11 +2246,17 @@ export class InklingRealEngine {
 		// Factories own cleanup if any later constructor step fails.
 		onOwned?.(this);
 		if (preQuantized) {
+			if (preQuantized.pagedCpuEmbed) {
+				this.pagedCpuEmbed = preQuantized.pagedCpuEmbed;
+			}
 			if (preQuantized.progressive) {
 				this.progressiveExperts = preQuantized.progressive;
 			}
 			if (preQuantized.boundedExperts) {
 				this.boundedExperts = preQuantized.boundedExperts;
+			}
+			if (preQuantized.expertSubsetIdentity) {
+				this.resolvedExpertSubsetIdentity = preQuantized.expertSubsetIdentity;
 			}
 			if (this.progressiveExperts || this.boundedExperts) {
 				this.routerIdsReadBuf = device.createBuffer({
@@ -1374,8 +2273,21 @@ export class InklingRealEngine {
 		this.embedPlacement = resolveEmbedPlacement(opts);
 		this.expertUploadBatchSize = Math.min(cfg.nRoutedExperts, inklingExpertUploadBatchSize(opts.expertUploadBatchSize));
 		this.moeFormat = opts.moeFormat ?? "native";
-		if (this.moeFormat !== "native" && this.moeFormat !== "q3" && this.moeFormat !== "q25" && this.moeFormat !== "mixed") {
+		if (
+			this.moeFormat !== "native" &&
+			this.moeFormat !== "q3" &&
+			this.moeFormat !== "q25" &&
+			this.moeFormat !== "mixed" &&
+			this.moeFormat !== "cptc" &&
+			this.moeFormat !== "trellis"
+		) {
 			throw new RangeError(`Unknown moeFormat "${String(this.moeFormat)}"`);
+		}
+		if (this.moeFormat === "cptc" && (!preQuantized || !this.cptcCodecs)) {
+			throw new RangeError('moeFormat "cptc" is only supported via pre-quantized packs (InklingRealEngine.fromPack)');
+		}
+		if (this.moeFormat === "trellis" && (!preQuantized || !this.trellisConfig)) {
+			throw new RangeError('moeFormat "trellis" is only supported via pre-quantized packs (InklingRealEngine.fromPack)');
 		}
 		if (this.moeFormat === "mixed" && opts.mixedQ3Layers === undefined && cfg.numHiddenLayers !== 24) {
 			throw new RangeError("Specify mixedQ3Layers for mixed expert format on models with other than 24 layers");
@@ -1387,10 +2299,12 @@ export class InklingRealEngine {
 			}
 		}
 		const mixedQ3Set = new Set(mixedQ3);
-		const layerExpertFormat = (layer: number): "q3" | "q25" | undefined =>
+		const layerExpertFormat = (layer: number): "q3" | "q25" | "cptc" | "trellis" | undefined =>
 			this.moeFormat === "native" ? undefined
 			: this.moeFormat === "q3" ? "q3"
 			: this.moeFormat === "q25" ? "q25"
+			: this.moeFormat === "cptc" ? "cptc"
+			: this.moeFormat === "trellis" ? "trellis"
 			: mixedQ3Set.has(layer) ? "q3" : "q25";
 		this.q3Kernel = opts.q3Kernel ?? "stream";
 		if (this.q3Kernel !== "stream" && this.q3Kernel !== "kstep") {
@@ -1398,6 +2312,7 @@ export class InklingRealEngine {
 		}
 		this.messageGateDownPolicy = opts.messageGateDownPolicy ?? "stored_bf16";
 		this.boundedIndirectGate = opts.boundedIndirectGate ?? false;
+		this.earlyExperts = opts.earlyExperts ?? true;
 		this.maxGlobalPositions = opts.maxGlobalPositions ?? 2048;
 		if (!Number.isSafeInteger(this.maxGlobalPositions) || this.maxGlobalPositions < 1) {
 			throw new RangeError("maxGlobalPositions must be a positive safe integer");
@@ -1417,6 +2332,7 @@ export class InklingRealEngine {
 		this.reduceMode = useSubgroups ? "subgroup" : "workgroup";
 		this.hasTimestampQuery = device.features.has("timestamp-query");
 		this.schedule = buildVisitSchedule(cfg);
+		this.boundedGateStartVisit = opts.boundedGateStartVisit ?? 0;
 
 		const H = cfg.hiddenSize;
 		const nQ = cfg.numAttentionHeads * cfg.headDim;
@@ -1431,10 +2347,14 @@ export class InklingRealEngine {
 		const maxBlocks = Math.min(15, Math.ceil(cfg.numHiddenLayers / cfg.nLayersPerAttnResBlock) + 2);
 		this.prefillUseSubgroups = useSubgroups;
 		this.maxAttnResBlocks = maxBlocks;
+		// Cap bounded-VRAM prefill super-batch at 512 tokens by default (eliminates the +102.4 MiB long_ctx
+		// GPU allocation spike on 8 GiB Apple Silicon while preserving 2048 on full-resident 16+ GiB rigs).
 		this.boundedPrefillSuperBatchTokens =
 			opts.boundedPrefillSuperBatchTokens !== undefined
 				? Math.max(0, Math.floor(opts.boundedPrefillSuperBatchTokens))
-				: BOUNDED_PREFILL_DEFAULT_SUPER_BATCH_TOKENS;
+				: this.boundedExperts
+					? 512
+					: BOUNDED_PREFILL_DEFAULT_SUPER_BATCH_TOKENS;
 
 		// Build landed production pipelines (lazy where only a subset is active for the chosen formats/schedule).
 		this.bf16Pipes = createBf16DensePipelines(device, useSubgroups, { lazy: true });
@@ -1448,6 +2368,9 @@ export class InklingRealEngine {
 			this.attnPipes = createInklingAttentionPipelines(device, group, this.kvFormat, undefined, useSubgroups);
 			this.kv35Pipes = null;
 		}
+		const longScanPipes =
+			this.kv35SubgroupsActive && opts.kv35SharedAttention !== false ? createInklingKv35LongScanPipelines(device, group) : null;
+		this.kv35LongScan = longScanPipes && { pipes: longScanPipes, params: this.makeUniformEmpty(kv35MultiAttnParamsBytes) };
 		this.loopPipes = createInklingLoopRouterPipelines(device, {
 			forceWorkgroup: !useSubgroups,
 			bf16DownOutput: this.messageGateDownPolicy === "stored_bf16",
@@ -1544,16 +2467,19 @@ export class InklingRealEngine {
 		// Top-level bindings
 		this.embedWeight = this.embedPlacement === "gpu" ? sliceOf("model.llm.embed.weight") : null;
 		this.usesGpuQ4Embed = this.embedPlacement === "cpu" && opts.gpuQ4Embed === true;
-		if (this.embedPlacement === "cpu" && !this.usesGpuQ4Embed) {
+		const paged = preQuantized?.pagedCpuEmbed ?? null;
+		this.embedsFromCpu = this.embedPlacement === "cpu" && (!this.usesGpuQ4Embed || paged !== null);
+		if (this.embedsFromCpu) {
 			// Factories supply an owned, tensor-sized allocation (or a Track 6m lazy-slab OPFS LRU table).
-			const paged = preQuantized?.pagedCpuEmbed ?? null;
 			const table =
 				paged ??
 				new CpuIndexedEmbedTable(tensorReader("model.llm.embed.weight"), {
 					vocabSize: cfg.vocabSize, hiddenSize: H, dtype: "bf16", maxBatchTokens: 1,
 				});
 			this.pagedCpuEmbed = paged;
-			this.cpuEmbedUploader = new CpuEmbedGpuUploader(device, table, { mode: "direct_f32" });
+			this.cpuEmbedUploader = this.usesGpuQ4Embed
+				? new Q4EmbedRowUploader(device, table)
+				: new CpuEmbedGpuUploader(device, table, { mode: "direct_f32" });
 		} else if (this.usesGpuQ4Embed) {
 			const ids = this.makeStorageBytes(16);
 			const pipe = device.createComputePipeline({
@@ -1586,8 +2512,8 @@ export class InklingRealEngine {
 				)
 					.then((table) => {
 						if (this.destroyed) {
-							table.lo4.destroy();
-							table.meta.destroy();
+							destroyResourceSafely(table.lo4);
+							destroyResourceSafely(table.meta);
 							return;
 						}
 						this.ownedBuffers.push(table.lo4, table.meta);
@@ -1986,11 +2912,22 @@ export class InklingRealEngine {
 			this.q3RequantPipes = { nvfp4: mkRequant("q3_requant_nvfp4", nvfp4ToQ3WGSL()), mxfp8: mkRequant("q3_requant_mxfp8", mxfp8ToQ3WGSL()) };
 		}
 		if (this.layers.some((lw) => lw.expertFormat === "q25")) {
-			const zp = createQ25StreamingPipelines(this.device, {
+			const q25Opts = {
 				forceWorkgroupFallback,
 				gateCap: cfg.mlpGateSoftcap,
 				upCap: cfg.mlpUpSoftcap,
-			});
+				...(this.q25DownL2
+					? {
+						gateUp: { wgThreads: 64 as const, lanesPerRow: 4 as const },
+						down: { wgThreads: 128 as const, lanesPerRow: 2 as const, exactL4Order: true },
+					}
+					: {}),
+			};
+			const zp = this.q25Compact20
+				? createQ25Compact20StreamingPipelines(this.device, q25Opts)
+				: this.q25Compact19
+					? createQ25Compact19StreamingPipelines(this.device, q25Opts)
+					: createQ25StreamingPipelines(this.device, q25Opts);
 			const gu = q25StreamingDispatch(zp.gateUpSpec, I, H, topK);
 			const dn = q25StreamingDispatch(zp.downSpec, H, I, topK);
 			this.q25Moe = {
@@ -2004,6 +2941,84 @@ export class InklingRealEngine {
 				};
 			}
 		}
+		if (this.layers.some((lw) => lw.expertFormat === "cptc")) {
+			if (!this.cptcCodecs) throw new Error("Missing CPTC codec configuration");
+			const { w13: w13Codec, w2: w2Codec } = this.cptcCodecs;
+			const sameCptcTable = cptcCodecsShareTable(w13Codec, w2Codec);
+			const canSharedLut4096 = sameCptcTable && cptcCodecSupportsLut4096(w13Codec) && cptcCodecSupportsLut4096(w2Codec);
+			const cp = createCptcStreamingPipelines(this.device, {
+				w13Codec,
+				w2Codec,
+				...(canSharedLut4096 ? { decodeMode: "sh_lut4096_buf" as const } : {}),
+				forceWorkgroupFallback,
+				gateCap: cfg.mlpGateSoftcap,
+				upCap: cfg.mlpUpSoftcap,
+			});
+			const usesPairLut = cp.decodeMode === "pair_lut";
+			const usesLut4096 = cp.decodeMode === "sh_lut4096_buf";
+			if (usesPairLut || usesLut4096) {
+				if (!sameCptcTable) {
+					throw new RangeError("CPTC w13 and w2 codecs must share identical (a0, a1, lut127) for shared LUT buffer");
+				}
+				if (usesPairLut) {
+					this.cptcPairLutBuf = createCptcPairLutBuffer(this.device, w13Codec);
+					this.ownedBuffers.push(this.cptcPairLutBuf);
+				} else {
+					this.cptcLut4096Buf = createCptcLut4096Buffer(this.device, w13Codec);
+					this.ownedBuffers.push(this.cptcLut4096Buf);
+				}
+			}
+			const gu = cptcStreamingDispatch(cp.gateUpSpec, I, H, topK);
+			const dn = cptcStreamingDispatch(cp.downSpec, H, I, topK);
+			this.cptcMoe = {
+				gateUp: { pipe: cp.gateUp, params: this.makeUniformAb(gu.uniform), wgX: gu.wgX, wgY: gu.wgY },
+				down: { pipe: cp.down, params: this.makeUniformAb(dn.uniform), wgX: dn.wgX, wgY: dn.wgY },
+				usesPairLut,
+				usesLut4096,
+			};
+		}
+
+		if (this.layers.some((lw) => lw.expertFormat === "trellis")) {
+			if (!this.trellisConfig) throw new Error("Missing trellis codebook configuration");
+			if (cfg.hiddenSize % 768 !== 0 || cfg.intermediateSize % 384 !== 0) {
+				throw new RangeError(
+					`Trellis MoE requires hiddenSize (${cfg.hiddenSize}) divisible by 768 and intermediateSize (${cfg.intermediateSize}) divisible by 384`,
+				);
+			}
+			this.trellisCodebookBuf = createTrellisCodebookBuffer(this.device, this.trellisConfig);
+			this.ownedBuffers.push(this.trellisCodebookBuf);
+			const useTrellisSg32 = realEngineSubgroupsUsable(this.device, forceWorkgroupFallback);
+			const pipes = createTrellisKStepPipelines(this.device, {
+				useF16: this.device.features.has("shader-f16"),
+				useSubgroups: useTrellisSg32,
+				fixedSubgroups32: useTrellisSg32,
+				gateCap: cfg.mlpGateSoftcap,
+				upCap: cfg.mlpUpSoftcap,
+				rs: 4,
+				blkStep: cfg.hiddenSize % 384 === 0 && cfg.intermediateSize % 384 === 0 ? 24 : cfg.hiddenSize % 192 === 0 && cfg.intermediateSize % 192 === 0 ? 12 : 8,
+			});
+			const wgXGu = trellisGateUpWorkgroupsX(I, pipes.rs);
+			const wgXDn = trellisDownWorkgroupsX(H, pipes.rs);
+			const metaOff = trellisLayerMetaOffsets(E);
+			const mkU32 = (vals: number[]) => this.makeUniformAb(new Uint32Array(vals).buffer);
+			this.trellisMoe = {
+				pipes,
+				buildTiles: pipes.buildTilesK1,
+				planU: this.makeUniformAb(trellisK1PlanUniform(topK, E)),
+				tiles: this.makeStorageBytes(topK * KSTEP_EXPERT_TILE_BYTES),
+				wgXGu,
+				wgXDn,
+				xRotGu: this.makeStorageBytes(2 * topK * H * (pipes.usesF16 ? 2 : 4)),
+				zGu: this.makeStorageBytes(2 * topK * I * 4),
+				xRotDn: this.makeStorageBytes(topK * I * (pipes.usesF16 ? 2 : 4)),
+				zDn: this.makeStorageBytes(topK * H * 4),
+				rotInU: mkU32([topK, topK, H, E, metaOff.signWordOff, H / 4, 0, 0]),
+				guU: mkU32([I, H, topK, H / 4, topK, topK, 0, metaOff.gammaWordOff]),
+				swiU: mkU32([topK, I, E, metaOff.signWordOff, I / 4, 0, 0, 0]),
+				dnU: mkU32([H, I, topK, I / 4, topK, topK, 2, metaOff.gammaWordOff]),
+				rotOutU: mkU32([topK, H, E, metaOff.signWordOff]),
+			};
+		}
 
 		if (preQuantized) {
 			for (let i = 0; i < this.layers.length; i++) {
@@ -2014,6 +3029,13 @@ export class InklingRealEngine {
 					if (!ex.q25W13 || !ex.q25W2) throw new Error(`Missing pre-quantized Q25 experts for layer ${i}`);
 					lw.q25W13 = ex.q25W13;
 					lw.q25W2 = ex.q25W2;
+				} else if (lw.expertFormat === "cptc") {
+					if (!ex.cptcW13 || !ex.cptcW2) throw new Error(`Missing pre-quantized CPTC experts for layer ${i}`);
+					lw.cptcW13 = ex.cptcW13;
+					lw.cptcW2 = ex.cptcW2;
+				} else if (lw.expertFormat === "trellis") {
+					if (!ex.trellis) throw new Error(`Missing pre-quantized trellis experts for layer ${i}`);
+					lw.trellis = ex.trellis;
 				} else {
 					if (!ex.q3W13 || !ex.q3W2) throw new Error(`Missing pre-quantized Q3 experts for layer ${i}`);
 					lw.q3W13 = ex.q3W13;
@@ -2027,7 +3049,7 @@ export class InklingRealEngine {
 		const inBanks = this.layers.filter((lw) => lw.w13Weight && lw.w13Scale && lw.w2Weight && lw.w2Scale);
 		if (inBanks.length === 0) return;
 		if (inBanks.length !== this.layers.length) throw new Error("Expert tensors must be all in banks or all streamed");
-		const enc = this.device.createCommandEncoder();
+		const enc = this.device.createCommandEncoder({ label: "real_load_experts" });
 		const pass = enc.beginComputePass();
 		for (const lw of inBanks) {
 			if (lw.expertFormat === "q25") {
@@ -2063,7 +3085,7 @@ export class InklingRealEngine {
 		if (!lw) throw new RangeError(`Layer ${layerIdx} out of range`);
 		const H = this.config.hiddenSize;
 		const I = this.config.intermediateSize;
-		const enc = this.device.createCommandEncoder();
+		const enc = this.device.createCommandEncoder({ label: "real_load_experts" });
 		const pass = enc.beginComputePass();
 		const weight = { buffer: stageW, offset: 0, size: alignUp4(weightBytes) };
 		const scale = { buffer: stageS, offset: 0, size: alignUp4(scaleBytes) };
@@ -2088,6 +3110,7 @@ export class InklingRealEngine {
 		layerIdx: number, which: "w13" | "w2", firstExpert: number, experts: number,
 		stageW: GPUBuffer, weightBytes: number, stageS: GPUBuffer, scaleBytes: number,
 		stageCoefficients: GPUBuffer,
+		signal?: AbortSignal,
 	): Promise<void> {
 		const lw = this.layers[layerIdx]!;
 		const rows = which === "w13" ? 2 * this.config.intermediateSize : this.config.hiddenSize;
@@ -2111,7 +3134,7 @@ export class InklingRealEngine {
 		if (!destination) throw new Error("Missing batched expert destination");
 		const buffers = (out: Q25ExpertBuffers | Q3ExpertBuffers): GPUBuffer[] =>
 			"packed" in out ? [out.packed, out.scales] : [out.lo, out.hi, out.scales];
-		const enc = this.device.createCommandEncoder();
+		const enc = this.device.createCommandEncoder({ label: "real_load_experts" });
 		if (lw.mode === "nvfp4") {
 			const source = which === "w13" ? lw.w13ExpertScalesBuf : lw.w2ExpertScalesBuf;
 			if (!source) throw new Error("Missing native expert coefficients");
@@ -2132,12 +3155,12 @@ export class InklingRealEngine {
 			});
 			this.device.queue.submit([enc.finish()]);
 			// Bound live native allocations too: do not enqueue unbounded output scratch awaiting destruction.
-			await this.device.queue.onSubmittedWorkDone();
+			await waitQueueWorkDone(this.device, signal);
 		} finally {
 			if (temporary) for (const buffer of buffers(temporary)) {
 				const at = this.ownedBuffers.indexOf(buffer);
 				if (at >= 0) this.ownedBuffers.splice(at, 1);
-				buffer.destroy();
+				destroyResourceSafely(buffer);
 			}
 		}
 	}
@@ -2250,6 +3273,8 @@ export class InklingRealEngine {
 			rowsPerSg: DenseQuantRowsPerSubgroup;
 		};
 		let kind: DenseKind;
+		let headRows: ((inputs: number) => GPUComputePipeline) | null = null;
+		let headRowsShX: ((inputs: number) => GPUComputePipeline) | null = null;
 		if (format === "q3a" || format === "q3s") {
 			const q3 = createInklingDenseQ3Pipelines(this.device, { forceWorkgroup, lazy: true });
 			const rowsPerSg = q3.rowsPerSubgroup; // same row tiling as Q4/Q6, so the shared workgroup math applies
@@ -2258,6 +3283,8 @@ export class InklingRealEngine {
 				: { quant: () => q3.quantizeQ3S, matvec: () => q3.q3sMatvec, softcap: () => q3.q3sMatvecSoftcap, rowsPerSg };
 		} else {
 			const pipes = createInklingDenseQuantPipelines(this.device, { forceWorkgroup, lazy: true });
+			headRows = (inputs) => pipes.q4MatvecRowsSoftcap(inputs);
+			headRowsShX = (inputs) => pipes.q4MatvecRowsShXSoftcap(inputs);
 			const table: Record<DenseQuantStorageFormat, DenseKind> = {
 				q8: { quant: () => pipes.quantizeQ8, matvec: () => pipes.q8Matvec, softcap: () => pipes.q8MatvecSoftcap, rowsPerSg: pipes.q8RowsPerSubgroup },
 				q6: { quant: () => pipes.quantizeQ6, matvec: () => pipes.q6Matvec, softcap: () => pipes.q6MatvecSoftcap, rowsPerSg: pipes.q6RowsPerSubgroup },
@@ -2282,7 +3309,7 @@ export class InklingRealEngine {
 		};
 		const quantizeDispatch = (rows: number, cols: number): [number, number, number] =>
 			format === "q3a" || format === "q3s" ? q3DenseQuantizeDispatch(format, rows, cols) : denseQuantizeDispatch(rows, cols);
-		const enc = preQuantized ? null : this.device.createCommandEncoder();
+		const enc = preQuantized ? null : this.device.createCommandEncoder({ label: "real_load_dense" });
 		const pass = enc ? enc.beginComputePass() : null;
 		const prepare = (source: GpuSliceBinding, rows: number, cols: number, softcap = 0) => {
 			let weights: GPUBuffer[];
@@ -2329,6 +3356,19 @@ export class InklingRealEngine {
 			const rowsPerSg = kind.rowsPerSg;
 			const split = { split0: starts.get("v")!, split1: starts.get("q")! };
 			const output = this.makeStorageBytes(fusedRows * 4);
+			const kDynStart = Math.ceil(fusedRows / alignRows) * alignRows;
+			const vDynStart = Math.ceil((kDynStart + dyn) / alignRows) * alignRows;
+			const fusedRowsGlobal = vDynStart + dyn;
+			const maxBuf = Math.min(this.device.limits.maxBufferSize, this.device.limits.maxStorageBufferBindingSize);
+			const globalDynCount = this.layers.reduce(
+				(acc, l) => acc + (!l.isSliding && l.kDynProj && l.vDynProj ? 1 : 0),
+				0,
+			);
+			const sizesGlobal =
+				(format === "q3a" || format === "q4") && globalDynCount > 0 ? layout(fusedRowsGlobal, h) : null;
+			const sizesGlobalPlanes = sizesGlobal ? [...sizesGlobal.planes, sizesGlobal.metaBytes] : null;
+			const canFuseDyn =
+				sizesGlobalPlanes !== null && sizesGlobalPlanes.every((bytes) => bytes <= maxBuf);
 			const fused: FusedAttnProjection = {
 				pipe: kind.matvec(),
 				paramsSeparate: this.makeUniformAb(denseQuantMatvecParams(fusedRows, h, { inputSplit: { ...split, slots: [1, 2, 0] } })),
@@ -2355,28 +3395,154 @@ export class InklingRealEngine {
 					]),
 				),
 			};
-			for (let li = 0; li < this.layers.length; li++) {
-				const layer = this.layers[li]!;
-				if (preQuantized) {
+			if (preQuantized) {
+				const basePlaneBytes = [...sizes.planes, sizes.metaBytes];
+				const rowLayout = canFuseDyn ? layout(1, h) : null;
+				const rowBytes = rowLayout ? [...rowLayout.planes, rowLayout.metaBytes] : null;
+				const dynLayout = canFuseDyn ? layout(dyn, h) : null;
+				const dynPlaneBytes = dynLayout ? [...dynLayout.planes, dynLayout.metaBytes] : null;
+				const globalUpgrades: Array<{
+					layer: GpuLayerResources;
+					oldWeights: GPUBuffer[];
+					kDynWeights: GPUBuffer[];
+					vDynWeights: GPUBuffer[];
+				}> = [];
+				let canUpgradePreQuant =
+					canFuseDyn &&
+					rowBytes !== null &&
+					dynPlaneBytes !== null &&
+					rowBytes.every((b) => b > 0 && b % 4 === 0);
+				for (let li = 0; li < this.layers.length; li++) {
+					const layer = this.layers[li]!;
 					const weights = preQuantized.fusedAttnByLayer?.[li];
 					if (!weights) throw new Error(`Missing pre-quantized fused attention weights for layer ${li}`);
 					fused.weightsByLayer.set(layer, weights);
-					continue;
+					if (!layer.isSliding && layer.kDynProj && layer.vDynProj && canUpgradePreQuant) {
+						const kDynName = densePlaceholders?.get(layer.kDynProj);
+						const vDynName = densePlaceholders?.get(layer.vDynProj);
+						const kDynWeights = kDynName ? preQuantized.denseByName.get(kDynName) : undefined;
+						const vDynWeights = vDynName ? preQuantized.denseByName.get(vDynName) : undefined;
+						if (
+							kDynWeights &&
+							vDynWeights &&
+							weights.length === sizesGlobalPlanes!.length &&
+							kDynWeights.length === sizesGlobalPlanes!.length &&
+							vDynWeights.length === sizesGlobalPlanes!.length &&
+							weights.every((b, p) => b.size >= basePlaneBytes[p]!) &&
+							kDynWeights.every((b, p) => b.size >= dynPlaneBytes![p]!) &&
+							vDynWeights.every((b, p) => b.size >= dynPlaneBytes![p]!)
+						) {
+							globalUpgrades.push({ layer, oldWeights: weights, kDynWeights, vDynWeights });
+						} else {
+							canUpgradePreQuant = false;
+						}
+					}
 				}
-				const weights = sizes.planes.map((bytes) => this.makeStorageBytes(bytes));
-				weights.push(this.makeStorageBytes(sizes.metaBytes));
-				const sources: Record<keyof AttnProjectionOutputs, GpuSliceBinding> = {
-					k: layer.wk, v: layer.wv, q: layer.wq, gate: layer.wGate, r: layer.wr, sink: layer.wSink,
-				};
-				for (const [name, rows] of blocks) {
-					const quantParams = this.makeUniformAb(denseQuantizeParams(rows, h, 0, starts.get(name)!));
-					pass!.setPipeline(quant!);
-					pass!.setBindGroup(0, this.bg(quant!, [
-						[0, quantParams], [1, sources[name]], ...weights.map((buffer, i): [number, GPUBuffer] => [i + 2, buffer]),
-					]));
-					pass!.dispatchWorkgroups(...quantizeDispatch(rows, h));
+				if (canUpgradePreQuant && globalUpgrades.length === globalDynCount && globalUpgrades.length > 0) {
+					const copyPipe = this.device.createComputePipeline({
+						label: "real_load_dense_fuse_dyn_copy",
+						layout: "auto",
+						compute: {
+							module: this.device.createShaderModule({
+								label: "real_load_dense_fuse_dyn_copy",
+								code: `struct CopyU32Params { count: u32, dstOff: u32, stride: u32, _pad: u32 }
+@group(0) @binding(0) var<uniform> p: CopyU32Params;
+@group(0) @binding(1) var<storage, read> src: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let i = gid.y * p.stride + gid.x;
+	if (i < p.count) { dst[p.dstOff + i] = src[i]; }
+}`,
+							}),
+							entryPoint: "main",
+						},
+					});
+					const ephemeralUniforms: GPUBuffer[] = [];
+					const retiredOldWeights: GPUBuffer[] = [];
+					const copyEnc = this.device.createCommandEncoder({ label: "real_load_dense_fuse_dyn" });
+					try {
+						const copyPass = copyEnc.beginComputePass();
+						copyPass.setPipeline(copyPipe);
+						const maxWg = Math.max(1, Math.min(65535, this.device.limits.maxComputeWorkgroupsPerDimension || 65535));
+						const encodeCopyU32 = (src: GPUBuffer, dst: GPUBuffer, countWords: number, dstOffWords: number) => {
+							if (countWords <= 0) return;
+							const totalWg = Math.ceil(countWords / 256);
+							const wgX = Math.min(maxWg, totalWg);
+							const wgY = Math.ceil(totalWg / wgX);
+							const uBuf = this.device.createBuffer({
+								size: 16,
+								usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+							});
+							ephemeralUniforms.push(uBuf);
+							this.device.queue.writeBuffer(uBuf, 0, new Uint32Array([countWords, dstOffWords, wgX * 256, 0]));
+							copyPass.setBindGroup(0, this.bg(copyPipe, [[0, uBuf], [1, src], [2, dst]]));
+							copyPass.dispatchWorkgroups(wgX, wgY);
+						};
+						for (const { layer, oldWeights, kDynWeights, vDynWeights } of globalUpgrades) {
+							const dstWeights = sizesGlobalPlanes!.map((bytes) => this.makeStorageBytes(bytes));
+							for (let p = 0; p < dstWeights.length; p++) {
+								const rowWords = rowBytes![p]! >>> 2;
+								encodeCopyU32(oldWeights[p]!, dstWeights[p]!, basePlaneBytes[p]! >>> 2, 0);
+								encodeCopyU32(kDynWeights[p]!, dstWeights[p]!, dynPlaneBytes![p]! >>> 2, kDynStart * rowWords);
+								encodeCopyU32(vDynWeights[p]!, dstWeights[p]!, dynPlaneBytes![p]! >>> 2, vDynStart * rowWords);
+							}
+							fused.weightsByLayer.set(layer, dstWeights);
+							retiredOldWeights.push(...oldWeights);
+						}
+						copyPass.end();
+						this.device.queue.submit([copyEnc.finish()]);
+					} finally {
+						for (const u of ephemeralUniforms) destroyResourceSafely(u);
+					}
+					const stillReferenced = new Set<GPUBuffer>();
+					for (const ws of fused.weightsByLayer.values()) for (const b of ws) stillReferenced.add(b);
+					for (const ws of preQuantized.denseByName.values()) for (const b of ws) stillReferenced.add(b);
+					for (const oldBuf of retiredOldWeights) {
+						if (stillReferenced.has(oldBuf)) continue;
+						const at = this.ownedBuffers.indexOf(oldBuf);
+						if (at >= 0) {
+							this.ownedBuffers.splice(at, 1);
+							destroyResourceSafely(oldBuf);
+						}
+					}
+					fused.starts.kDyn = kDynStart;
+					fused.starts.vDyn = vDynStart;
 				}
-				fused.weightsByLayer.set(layer, weights);
+			} else {
+				for (let li = 0; li < this.layers.length; li++) {
+					const layer = this.layers[li]!;
+					const fuseGlobalDyn = !layer.isSliding && canFuseDyn && layer.kDynProj !== undefined && layer.vDynProj !== undefined;
+					const weights = fuseGlobalDyn
+						? sizesGlobalPlanes!.map((bytes) => this.makeStorageBytes(bytes))
+						: [...sizes.planes.map((bytes) => this.makeStorageBytes(bytes)), this.makeStorageBytes(sizes.metaBytes)];
+					const sources: Record<keyof AttnProjectionOutputs, GpuSliceBinding> = {
+						k: layer.wk, v: layer.wv, q: layer.wq, gate: layer.wGate, r: layer.wr, sink: layer.wSink,
+					};
+					for (const [name, rows] of blocks) {
+						const quantParams = this.makeUniformAb(denseQuantizeParams(rows, h, 0, starts.get(name)!));
+						pass!.setPipeline(quant!);
+						pass!.setBindGroup(0, this.bg(quant!, [
+							[0, quantParams], [1, sources[name]], ...weights.map((buffer, i): [number, GPUBuffer] => [i + 2, buffer]),
+						]));
+						pass!.dispatchWorkgroups(...quantizeDispatch(rows, h));
+					}
+					if (fuseGlobalDyn) {
+						for (const [src, rowOff] of [[layer.kDynProj!, kDynStart], [layer.vDynProj!, vDynStart]] as const) {
+							const quantParams = this.makeUniformAb(denseQuantizeParams(dyn, h, 0, rowOff));
+							pass!.setPipeline(quant!);
+							pass!.setBindGroup(0, this.bg(quant!, [
+								[0, quantParams], [1, src], ...weights.map((buffer, i): [number, GPUBuffer] => [i + 2, buffer]),
+							]));
+							pass!.dispatchWorkgroups(...quantizeDispatch(dyn, h));
+						}
+					}
+					fused.weightsByLayer.set(layer, weights);
+				}
+				if (canFuseDyn) {
+					fused.starts.kDyn = kDynStart;
+					fused.starts.vDyn = vDynStart;
+				}
 			}
 			const slice = (name: keyof AttnProjectionOutputs, rows: number): GpuSliceBinding =>
 				({ buffer: output, offset: starts.get(name)! * 4, size: rows * 4 });
@@ -2402,6 +3568,29 @@ export class InklingRealEngine {
 		}
 		if (selection !== "attention") {
 			prepare(this.unembedWeight, cfg.unpaddedVocabSize, h, cfg.finalLogitSoftcapping);
+			this.q4HeadRows = null;
+			this.q4HeadRowsShX = null;
+			if (headRows && format === "q4" && cfg.finalLogitSoftcapping > 0) {
+				const V = cfg.unpaddedVocabSize, softcap = cfg.finalLogitSoftcapping, perPass: GPUBuffer[] = [];
+				const at = (i: number) => i * Q4_MATVEC_MAX_INPUTS;
+				this.q4HeadRows = {
+					pipe: headRows,
+					params: (i) => (perPass[i] ??= this.makeUniformAb(q4MatvecRowsParams(V, h, { softcap, inputOffset: at(i), outOffset: at(i) * V }))),
+				};
+				if (headRowsShX && Math.ceil(V / Q4_MATVEC_SHX_ROWS_PER_WG) <= 65535) {
+					const perPassShX: GPUBuffer[] = [];
+					const atShX = (i: number) => i * Q4_MATVEC_SHX_MAX_INPUTS;
+					const workgroups = q4MatvecRowsShXWorkgroups(V);
+					this.q4HeadRowsShX = {
+						pipe: headRowsShX,
+						params: (i, batchRows) =>
+							(perPassShX[i] ??= this.makeUniformAb(
+								q4MatvecRowsShXParams(V, h, { softcap, inputOffset: atShX(i), outOffset: atShX(i) * V, inputs: batchRows }),
+							)),
+						workgroups,
+					};
+				}
+			}
 		}
 		if (pass && enc) {
 			pass.end();
@@ -2483,8 +3672,8 @@ export class InklingRealEngine {
 			engine = new InklingRealEngine(device, cfg, validation, plan, bankBuffers, reader, modes, opts, undefined, (owned) => { engine = owned; });
 			return engine;
 		} catch (err) {
-			if (engine) engine.destroy();
-			else for (const b of bankBuffers) b.destroy();
+			if (engine) runCleanupSafely(() => engine!.destroy());
+			else for (const b of bankBuffers) destroyResourceSafely(b);
 			throw err;
 		}
 	}
@@ -2499,19 +3688,49 @@ export class InklingRealEngine {
 		opts: InklingRealEngineOptions = {},
 	): Promise<InklingRealEngine> {
 		opts.signal?.throwIfAborted();
+		if (opts.moeFormat === "cptc" || opts.moeFormat === "trellis") {
+			throw new RangeError(`moeFormat "${opts.moeFormat}" is only supported via pre-quantized packs (InklingRealEngine.fromPack)`);
+		}
+		if (opts.expertSubset !== undefined && opts.expertSubset !== null) {
+			throw new RangeError("expertSubset requires a manifest-verified pack (InklingRealEngine.fromPack)");
+		}
 		const fetchLoad: typeof fetch = opts.signal
-			? (input, init) => fetch(input, { ...init, signal: opts.signal })
+			? (((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+					fetchWithAbort(fetch, input, init, opts.signal)) as typeof fetch)
 			: fetch;
 		const { denseFormat, lmHeadFormat } = resolveDenseFormats(opts);
 		const embedPlacement = resolveEmbedPlacement(opts);
 		const expertUploadBatchSize = inklingExpertUploadBatchSize(opts.expertUploadBatchSize);
-		const [cfgRes, qRes] = await Promise.all([fetchLoad(urls.configUrl), fetchLoad(urls.quantConfigUrl)]);
-		if (!cfgRes.ok) throw new Error(`Failed to fetch config.json: HTTP ${cfgRes.status}`);
-		if (!qRes.ok) throw new Error(`Failed to fetch hf_quant_config.json: HTTP ${qRes.status}`);
-		const cfg = parseInklingRealConfig(await cfgRes.json());
-		validateRealKvFormat(opts.kvFormat, cfg.headDim);
-		const modes = parseInklingQuantConfig(await qRes.json());
-		const header = await fetchSafetensorsHeader(urls.safetensorsUrl, { fetchFn: fetchLoad });
+		const metadata = new AbortController();
+		const metadataSignal = opts.signal ? AbortSignal.any([opts.signal, metadata.signal]) : metadata.signal;
+		const readMetadata = async (url: string, name: string): Promise<unknown> => {
+			const response = await fetchWithAbort(fetch, url, { signal: metadataSignal }, metadataSignal);
+			if (metadataSignal.aborted || !response.ok) {
+				cancelResponseBodySafely(response, metadataSignal);
+				if (metadataSignal.aborted) throw abortReason(metadataSignal);
+				throw new Error(`Failed to fetch ${name}: HTTP ${response.status}`);
+			}
+			const text = await readResponseTextWithAbort(response, metadataSignal);
+			if (metadataSignal.aborted) throw abortReason(metadataSignal);
+			return JSON.parse(text);
+		};
+		const [cfg, modes] = await Promise.all([
+			readMetadata(urls.configUrl, "config.json").then(raw => {
+				const config = parseInklingRealConfig(raw);
+				validateRealKvFormat(opts.kvFormat, config.headDim);
+				return config;
+			}),
+			readMetadata(urls.quantConfigUrl, "hf_quant_config.json").then(parseInklingQuantConfig),
+		]).catch(error => {
+			metadata.abort(error);
+			if (opts.signal?.aborted) throw abortReason(opts.signal);
+			throw error;
+		});
+		opts.signal?.throwIfAborted();
+		const header = await fetchSafetensorsHeader(urls.safetensorsUrl, {
+			fetchFn: fetchLoad,
+			...(opts.signal ? { signal: opts.signal } : {}),
+		});
 		const validation = validateInklingSafetensorsHeader(header, cfg, modes);
 		if (!validation.ok) {
 			throw new Error(
@@ -2603,25 +3822,42 @@ export class InklingRealEngine {
 		}
 		const transfers = new AbortController();
 		const transferSignal = opts.signal ? AbortSignal.any([transfers.signal, opts.signal]) : transfers.signal;
+		let expectedTotalBytes = header.totalFileBytes;
 		const fetchRangeStrict = async (start: number, end: number): Promise<Response> => {
-			const res = await fetch(urls.safetensorsUrl, {
-				headers: { Range: `bytes=${start}-${end}` },
-				signal: transferSignal,
-			});
+			if (transferSignal.aborted) throw abortReason(transferSignal);
+			const res = await fetchWithAbort(
+				fetch,
+				urls.safetensorsUrl,
+				{
+					headers: { Range: `bytes=${start}-${end}` },
+					signal: transferSignal,
+				},
+				transferSignal,
+			);
 			if (res.status !== 206) {
-				if (res.body && !res.body.locked) await res.body.cancel().catch(() => {});
+				// Don't let upstream cancellation delay the transfer error and bank cleanup.
+				cancelResponseBodySafely(res, transferSignal);
 				throw new Error(`Expected HTTP 206 Partial Content for bytes=${start}-${end}, got HTTP ${res.status}`);
 			}
 			const cr = res.headers.get("content-range") || "";
 			const m = cr.match(/^bytes\s+(\d+)-(\d+)\/(\d+)$/i);
-			if (!m || Number(m[1]) !== start || Number(m[2]) !== end) {
-				if (res.body && !res.body.locked) await res.body.cancel().catch(() => {});
+			const first = Number(m?.[1]);
+			const last = Number(m?.[2]);
+			const total = Number(m?.[3]);
+			if (!m || ![first, last, total].every(Number.isSafeInteger) || first !== start || last !== end || total <= end) {
+				cancelResponseBodySafely(res, transferSignal);
 				throw new Error(`Invalid Content-Range "${cr}" for bytes=${start}-${end}`);
 			}
-			const total = Number(m[3]);
-			if (header.totalFileBytes !== null && total !== header.totalFileBytes) {
-				if (res.body && !res.body.locked) await res.body.cancel().catch(() => {});
-				throw new Error(`Remote safetensors size changed during streaming (${total} != ${header.totalFileBytes})`);
+			if (expectedTotalBytes !== null && total !== expectedTotalBytes) {
+				cancelResponseBodySafely(res, transferSignal);
+				throw new Error(`Remote safetensors size changed during streaming (${total} != ${expectedTotalBytes})`);
+			}
+			expectedTotalBytes ??= total;
+			const length = res.headers.get("content-length");
+			const trimmedLength = length?.trim() ?? null;
+			if (trimmedLength !== null && (!/^\d+$/.test(trimmedLength) || Number(trimmedLength) !== end - start + 1)) {
+				cancelResponseBodySafely(res, transferSignal);
+				throw new Error("Safetensors Content-Length does not match requested bytes");
 			}
 			return res;
 		};
@@ -2639,16 +3875,47 @@ export class InklingRealEngine {
 			percent: totalBytes > 0 ? Math.min(100, loadedBytes * 100 / totalBytes) : 100,
 		});
 		const streamSlice = async (res: Response, buf: GPUBuffer, offset: number, count: number, bank: number) => {
+			if (transferSignal.aborted) {
+				cancelResponseBodySafely(res, transferSignal);
+				throw abortReason(transferSignal);
+			}
 			if (!res.body) throw new Error("Missing HTTP 206 response body");
 			const reader = res.body.getReader();
 			const staged = new Uint8Array(MAX_COALESCED_BYTES);
 			let used = 0;
 			let uploaded = 0;
 			let received = 0;
+			let complete = false;
+			let cancelled = false;
+			let wakeRead: ((err: unknown) => void) | undefined;
+			const cancelOnce = () => {
+				if (cancelled || complete) return;
+				cancelled = true;
+				void reader.cancel(transferSignal.aborted ? abortReason(transferSignal) : undefined).catch(() => {});
+			};
+			const onAbort = () => {
+				cancelOnce();
+				const wake = wakeRead;
+				wakeRead = undefined;
+				wake?.(abortReason(transferSignal));
+			};
+			if (transferSignal.aborted) {
+				cancelOnce();
+				runCleanupSafely(() => reader.releaseLock());
+				throw abortReason(transferSignal);
+			}
+			transferSignal.addEventListener("abort", onAbort, { once: true });
 			try {
 				for (;;) {
-					const { value, done } = await reader.read();
-					if (done) break;
+					if (transferSignal.aborted) throw abortReason(transferSignal);
+					const next = await readStreamChunkWithAbort(reader, transferSignal, (w) => { wakeRead = w; });
+					if (transferSignal.aborted) throw abortReason(transferSignal);
+					if (next.done) {
+						complete = true;
+						break;
+					}
+					const value = next.value;
+					if (!value || value.byteLength === 0) continue;
 					received += value.byteLength;
 					if (received > count) throw new Error("Oversized HTTP 206 body");
 					for (let cursor = 0; cursor < value.byteLength;) {
@@ -2657,8 +3924,9 @@ export class InklingRealEngine {
 						used += size;
 						cursor += size;
 						if (used === staged.length) {
+							if (transferSignal.aborted) throw abortReason(transferSignal);
 							device.queue.writeBuffer(buf, offset + uploaded, staged);
-							await device.queue.onSubmittedWorkDone();
+							await waitQueueWorkDone(device, transferSignal);
 							uploaded += used;
 							loadedBytes += used;
 							used = 0;
@@ -2668,6 +3936,7 @@ export class InklingRealEngine {
 				}
 				if (received !== count) throw new Error(`Short HTTP 206 body: got ${received}, expected ${count}`);
 				if (used) {
+					if (transferSignal.aborted) throw abortReason(transferSignal);
 					const aligned = alignUp4(used);
 					staged.fill(0, used, aligned);
 					device.queue.writeBuffer(buf, offset + uploaded, staged, 0, aligned);
@@ -2675,12 +3944,15 @@ export class InklingRealEngine {
 					reportProgress(bank);
 				}
 			} finally {
-				await reader.cancel().catch(() => {});
-				reader.releaseLock();
+				wakeRead = undefined;
+				transferSignal.removeEventListener("abort", onAbort);
+				if (!complete) cancelOnce();
+				runCleanupSafely(() => reader.releaseLock());
 			}
 		};
 
 		const uploadBank = async (bank: GpuBankPlan["banks"][number]) => {
+			if (transferSignal.aborted) throw abortReason(transferSignal);
 			const buf = device.createBuffer({
 				size: Math.max(4, bank.byteLength),
 				usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
@@ -2689,6 +3961,7 @@ export class InklingRealEngine {
 			// Coalesce strictly contiguous file-offset slices into <=16 MiB HTTP 206 bursts (never fetches skipped vision gaps)
 			let i = 0;
 			while (i < bank.slices.length) {
+				if (transferSignal.aborted) throw abortReason(transferSignal);
 				const first = bank.slices[i]!;
 				const runStart = first.fileOffset;
 				let runEnd = first.fileOffset + first.byteLength;
@@ -2707,8 +3980,8 @@ export class InklingRealEngine {
 					i = j;
 					continue;
 				}
-				const chunk = new Uint8Array(await response.arrayBuffer());
-				if (chunk.byteLength !== count) throw new Error(`Short HTTP 206 body: got ${chunk.byteLength}, expected ${count}`);
+				const chunk = await readExactSafetensorsRangeBody(response, count, transferSignal);
+				if (transferSignal.aborted) throw abortReason(transferSignal);
 				for (let k = i; k < j; k++) {
 					const s = bank.slices[k]!;
 					const relOff = s.fileOffset - runStart;
@@ -2742,11 +4015,7 @@ export class InklingRealEngine {
 								hostEmbed.fileOffset + byteOff,
 								hostEmbed.fileOffset + byteOff + byteLen - 1,
 							);
-							const chunk = new Uint8Array(await response.arrayBuffer());
-							if (chunk.byteLength !== byteLen) {
-								throw new Error(`Invalid embedding HTTP 206 body: got ${chunk.byteLength}, expected ${byteLen}`);
-							}
-							return chunk;
+							return readExactSafetensorsRangeBody(response, byteLen, transferSignal);
 						},
 						cfg.vocabSize,
 						cfg.hiddenSize,
@@ -2762,10 +4031,10 @@ export class InklingRealEngine {
 				} else {
 					const owned = new Uint8Array(hostEmbed.byteLength);
 					for (let offset = 0; offset < owned.byteLength; offset += MAX_COALESCED_BYTES) {
+						if (transferSignal.aborted) throw abortReason(transferSignal);
 						const count = Math.min(MAX_COALESCED_BYTES, owned.byteLength - offset);
 						const response = await fetchRangeStrict(hostEmbed.fileOffset + offset, hostEmbed.fileOffset + offset + count - 1);
-						const chunk = new Uint8Array(await response.arrayBuffer());
-						if (chunk.byteLength !== count) throw new Error(`Invalid embedding HTTP 206 body: got ${chunk.byteLength}, expected ${count}`);
+						const chunk = await readExactSafetensorsRangeBody(response, count, transferSignal);
 						owned.set(chunk, offset);
 						loadedBytes += count;
 						opts.onProgress?.({ phase: "CPU embedding", loadedBytes, totalBytes, percent: loadedBytes * 100 / totalBytes });
@@ -2774,16 +4043,24 @@ export class InklingRealEngine {
 				}
 			}
 			let cursor = 0;
+			let hasWorkerError = false;
+			let workerError: unknown;
 			const workers = Array.from({ length: Math.min(parallel, plan.banks.length) }, async () => {
 				try {
 					while (cursor < plan.banks.length && !transferSignal.aborted) {
 						await uploadBank(plan.banks[cursor++]!);
 					}
 				} catch (error) {
+					if (!hasWorkerError && !opts.signal?.aborted) {
+						hasWorkerError = true;
+						workerError = error;
+					}
 					transfers.abort(error);
 				}
 			});
 			await Promise.all(workers);
+			if (opts.signal?.aborted) throw abortReason(opts.signal);
+			if (hasWorkerError) throw workerError;
 			transferSignal.throwIfAborted();
 			const reader = (name: string) => {
 				const b = cpuMeta.get(name);
@@ -2805,7 +4082,7 @@ export class InklingRealEngine {
 			);
 			if (releaseSources) {
 				// The quantizer dispatches read these banks; free them only after that work has finished.
-				await device.queue.onSubmittedWorkDone();
+				await waitQueueWorkDone(device, transferSignal);
 				engine.releaseSourceBanks(quantizedForLoad);
 			}
 			if (streamExperts) {
@@ -2832,34 +4109,36 @@ export class InklingRealEngine {
 						const e = streamedExpertEntries[i]!;
 						for (const [w, sc, which, transfer] of [[e.w13, e.w13Scale, "w13", e.plan13], [e.w2, e.w2Scale, "w2", e.plan2]] as const) {
 							for (const batch of transfer.batches) {
+								if (transferSignal.aborted) throw abortReason(transferSignal);
 								await fill({ fileOffset: w.fileOffset + batch.weightOffset, byteLength: batch.weightBytes }, stageW);
 								await fill({ fileOffset: sc.fileOffset + batch.scaleOffset, byteLength: batch.scaleBytes }, stageS);
 								if (batch.experts === cfg.nRoutedExperts) {
 									engine.requantStreamedExperts(i, which, stageW, batch.weightBytes, stageS, batch.scaleBytes);
 								} else {
 									await engine.requantStreamedExpertBatch(i, which, batch.firstExpert, batch.experts,
-										stageW, batch.weightBytes, stageS, batch.scaleBytes, stageCoefficients);
+										stageW, batch.weightBytes, stageS, batch.scaleBytes, stageCoefficients, transferSignal);
 								}
 								engine.q3StreamedExpertBytes += batch.weightBytes + batch.scaleBytes;
 							}
 						}
 					}
-					await device.queue.onSubmittedWorkDone();
+					await waitQueueWorkDone(device, transferSignal);
 				} finally {
-					stageW.destroy();
-					stageS?.destroy();
-					stageCoefficients?.destroy();
+					destroyResourceSafely(stageW);
+					destroyResourceSafely(stageS);
+					destroyResourceSafely(stageCoefficients);
 				}
 			}
 			transferSignal.throwIfAborted();
 			return engine;
 		} catch (err) {
+			runCleanupSafely(() => transfers.abort(err));
 			if (engine) {
-				engine.destroy();
+				runCleanupSafely(() => engine!.destroy());
 			} else {
-				preBuiltQ4Embed?.lo4.destroy();
-				preBuiltQ4Embed?.meta.destroy();
-				for (const b of bankBuffers) b?.destroy();
+				destroyResourceSafely(preBuiltQ4Embed?.lo4);
+				destroyResourceSafely(preBuiltQ4Embed?.meta);
+				for (const b of bankBuffers) destroyResourceSafely(b);
 			}
 			throw err;
 		}
@@ -2880,6 +4159,7 @@ export class InklingRealEngine {
 			denseFormat: loaded.resolvedOpts.denseFormat,
 			lmHeadFormat: loaded.resolvedOpts.lmHeadFormat,
 			moeFormat: loaded.resolvedOpts.moeFormat,
+			mixedQ3Layers: loaded.resolvedOpts.mixedQ3Layers,
 			embedPlacement: loaded.resolvedOpts.embedPlacement,
 			kvFormat: loaded.resolvedOpts.kvFormat,
 			fusedAttnProjections: loaded.resolvedOpts.fusedAttnProjections,
@@ -2891,6 +4171,7 @@ export class InklingRealEngine {
 		};
 		let engine: InklingRealEngine | undefined;
 		try {
+			opts.signal?.throwIfAborted();
 			engine = new InklingRealEngine(
 				device,
 				loaded.config,
@@ -2903,6 +4184,17 @@ export class InklingRealEngine {
 				loaded.preQuantized,
 				(owned) => { engine = owned; },
 			);
+			// Constructor consumed all cpuMeta entries synchronously (GPU uploads + optional CpuIndexedEmbedTable ref).
+			// Clear the Map immediately so ~60 MiB of controller/router BF16 buffers are not pinned in loader closures.
+			loaded.cpuMeta.clear();
+			opts.signal?.throwIfAborted();
+			if (opts.headPreview === true) {
+				await engine.initHeadPreview(opts.forceWorkgroup === true);
+				opts.signal?.throwIfAborted();
+			} else if (opts.headPreview === "table-only") {
+				await engine.initHeadPreviewTableOnly();
+				opts.signal?.throwIfAborted();
+			}
 			if (loaded.coreHydrateQuotaExceeded) {
 				engine.progressiveOpfsQuotaFull = true;
 			}
@@ -2919,16 +4211,176 @@ export class InklingRealEngine {
 			return engine;
 		} catch (err) {
 			if (engine) {
-				engine.destroy();
+				runCleanupSafely(() => engine!.destroy());
 			} else {
-				loaded.preQuantized.pagedCpuEmbed?.destroy();
-				loaded.preQuantized.progressive?.stop();
-				loaded.preQuantized.boundedExperts?.stop();
-				for (const b of loaded.preQuantized.ownedBuffers) b.destroy();
-				for (const b of loaded.bankBuffers) b.destroy();
+				runCleanupSafely(() => loaded.preQuantized.pagedCpuEmbed?.destroy());
+				runCleanupSafely(() => loaded.preQuantized.progressive?.stop());
+				runCleanupSafely(() => loaded.preQuantized.boundedExperts?.stop());
+				for (const b of loaded.preQuantized.ownedBuffers) destroyResourceSafely(b);
+				for (const b of loaded.bankBuffers) destroyResourceSafely(b);
 			}
 			throw err;
+		} finally {
+			loaded.cpuMeta.clear();
 		}
+	}
+
+	private async initHeadPreview(forceWorkgroup: boolean): Promise<void> {
+		const head = this.quantizedProjections.get(this.unembedWeight);
+		if (this.lmHeadFormat !== "q4" || !head) return;
+		const { reduce, q4RowsPerSubgroup } = createInklingDenseQuantPipelines(this.device, { forceWorkgroup, lazy: true });
+		const preview = await InklingHeadPreview.create(this.device, {
+			rows: this.config.unpaddedVocabSize,
+			cols: this.config.hiddenSize,
+			softcap: this.config.finalLogitSoftcapping,
+			lo4: head.weights[0]!,
+			meta: head.weights[1]!,
+			hidden: this.finalHiddenBuf,
+			scores: this.logitsBuf,
+			token: this.argmaxTokenBuf,
+			useSubgroups: reduce === "subgroup",
+			rowsPerSubgroup: q4RowsPerSubgroup,
+		});
+		if (!preview) return;
+		this.ownedBuffers.push(...preview.buffers);
+		this.headPreview = preview;
+	}
+
+	private async initHeadPreviewTableOnly(): Promise<void> {
+		const head = this.quantizedProjections.get(this.unembedWeight);
+		if (this.lmHeadFormat !== "q4" || !head) return;
+		const table = await InklingHeadPreview.buildTableOnly(this.device, {
+			rows: this.config.unpaddedVocabSize,
+			cols: this.config.hiddenSize,
+			lo4: head.weights[0]!,
+			meta: head.weights[1]!,
+		});
+		if (!table) return;
+		this.ownedBuffers.push(table);
+		this.headPreviewTableOnlyBuf = table;
+	}
+
+	/** Shared 42.74 MiB RaBitQ head preview table (null when `headPreview` is off or engine is destroyed), borrowable by drafters at +0 B VRAM. */
+	getHeadPreviewTable(): GPUBuffer | null {
+		return this.destroyed ? null : (this.headPreview?.tableBuffer ?? this.headPreviewTableOnlyBuf);
+	}
+
+	/**
+	 * Shared disjoint-lifetime `verify_logits` scratch buffer (`>= 8 * unpaddedVocabSize * 4` B = `6.11 MiB` on Inkling 2 Mini),
+	 * borrowable by a paired speculative drafter (`borrowed.logitsScratch`) that runs sequentially before/after target verify (-5.34 MiB, 0-ULP).
+	 * Owned by the engine for its entire lifetime (destroyed only in `engine.destroy()`). Returns null if destroyed or exceeding device limits.
+	 */
+	getVerifyLogitsScratch(minBytes = 0): GPUBuffer | null {
+		if (this.destroyed) return null;
+		if (typeof minBytes !== "number" || !Number.isFinite(minBytes) || minBytes < 0) return null;
+		const defaultBytes = DFLASH_TREE_MAX_WIDTH * this.config.unpaddedVocabSize * 4;
+		const reqBytes = Math.ceil(Math.max(defaultBytes, minBytes) / 16) * 16;
+		const maxBuf = Math.min(this.device.limits.maxBufferSize, this.device.limits.maxStorageBufferBindingSize);
+		if (reqBytes > maxBuf) return null;
+		if (this.sharedVerifyLogitsBuf) {
+			return this.sharedVerifyLogitsBuf.size >= reqBytes ? this.sharedVerifyLogitsBuf : null;
+		}
+		const reqUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+		const existing = this.verifyCache?.logits;
+		if (
+			existing &&
+			existing.size >= reqBytes &&
+			(typeof existing.usage !== "number" || (existing.usage & reqUsage) === reqUsage)
+		) {
+			this.sharedVerifyLogitsBuf = existing;
+			this.ownedBuffers.push(existing);
+			return existing;
+		}
+		const buf = this.device.createBuffer({
+			label: "verify_logits",
+			size: reqBytes,
+			usage: reqUsage,
+		});
+		this.sharedVerifyLogitsBuf = buf;
+		this.ownedBuffers.push(buf);
+		if (this.verifyCache && !this.verifyCache.logits && buf.size >= this.verifyCache.capT * this.config.unpaddedVocabSize * 4) {
+			this.verifyCache.logits = buf;
+		}
+		return buf;
+	}
+
+	/**
+	 * Public zero-copy weight & scratch bindings for pairing a speculative drafter (e.g. `InklingDFlash2Drafter`)
+	 * with this `InklingRealEngine` without private-field access.
+	 */
+	getDrafterWeightBindings(): InklingRealDrafterBindings {
+		this.assertAlive();
+		const embed = this.embedWeight
+			? { buffer: this.embedWeight.buffer, offset: this.embedWeight.offset, size: this.embedWeight.size }
+			: null;
+		const supportsTwoRowAnchorEmbed = Boolean(
+			this.cpuEmbedUploader && this.cpuEmbedUploader.table.spec.dtype === "bf16",
+		);
+		let unembedQ4: InklingRealDrafterBindings["unembedQ4"] = null;
+		if (this.lmHeadFormat === "q4") {
+			const head = this.quantizedProjections.get(this.unembedWeight);
+			if (head && head.weights.length === 2) {
+				const [lo4, meta] = head.weights as [GPUBuffer, GPUBuffer];
+				unembedQ4 = {
+					format: "q4_g64",
+					lo4: { buffer: lo4, offset: 0, size: lo4.size },
+					meta: { buffer: meta, offset: 0, size: meta.size },
+				};
+			}
+		}
+		return {
+			embed,
+			supportsTwoRowAnchorEmbed,
+			unembedQ4,
+			headPreviewTable: this.getHeadPreviewTable(),
+			logitsScratch: this.getVerifyLogitsScratch(),
+		};
+	}
+
+	/**
+	 * Upload one raw BF16 embedding row (`hiddenSize * 2` bytes) for `tokenId` into a caller-owned GPU buffer
+	 * (e.g. a two-row `[anchor, mask]` DFlash 2 anchor buffer when `embedPlacement !== "gpu"`).
+	 */
+	async copyBf16EmbedRowToGpu(
+		tokenId: number,
+		dst: GPUBuffer,
+		dstByteOffset = 0,
+		signal?: AbortSignal,
+	): Promise<void> {
+		this.assertAlive();
+		signal?.throwIfAborted();
+		this.assertToken(tokenId);
+		const rowBytes = this.config.hiddenSize * 2;
+		if (!dst || typeof dst.size !== "number") {
+			throw new TypeError("copyBf16EmbedRowToGpu requires a valid GPUBuffer");
+		}
+		if (typeof dst.usage === "number" && (dst.usage & GPUBufferUsage.COPY_DST) === 0) {
+			throw new RangeError("copyBf16EmbedRowToGpu target buffer requires COPY_DST usage");
+		}
+		if (
+			!Number.isSafeInteger(dstByteOffset) ||
+			dstByteOffset < 0 ||
+			dstByteOffset % 4 !== 0 ||
+			dstByteOffset + rowBytes > dst.size
+		) {
+			throw new RangeError(
+				`copyBf16EmbedRowToGpu offset ${dstByteOffset} + ${rowBytes} out of bounds for buffer (${dst.size} B)`,
+			);
+		}
+		const uploader = this.cpuEmbedUploader;
+		if (!uploader || uploader.table.spec.dtype !== "bf16") {
+			throw new Error("InklingRealEngine has no CPU BF16 embedding table for two-row anchor upload");
+		}
+		if (this.pagedCpuEmbed && !this.pagedCpuEmbed.hasRow(tokenId)) {
+			await this.pagedCpuEmbed.ensureRows([tokenId], signal);
+			this.assertAlive();
+			signal?.throwIfAborted();
+		}
+		const raw = uploader.table.gatherRawRows([tokenId]).view;
+		if (raw.byteLength !== rowBytes) {
+			throw new RangeError(`Expected ${rowBytes}-byte BF16 embed row, got ${raw.byteLength}`);
+		}
+		this.device.queue.writeBuffer(dst, dstByteOffset, raw.buffer, raw.byteOffset, raw.byteLength);
 	}
 
 	/** Current progressive expert residency & background OPFS fill snapshot, or `null` when not loaded progressively. */
@@ -2946,9 +4398,28 @@ export class InklingRealEngine {
 		return this.boundedExperts?.plan.isBounded ?? false;
 	}
 
+	/** True when `decodeStream({ pipelined: true })` can keep two decode steps in flight on this engine. */
+	get canPipelineDecode(): boolean {
+		if (this.embedsFromCpu) return false;
+		if (this.hasColdProgressiveExperts) return false;
+		if (!this.hasBoundedExperts) return true;
+		return (
+			this.boundedIndirectGate &&
+			this.boundedGateStartVisit === 0 &&
+			(this.q3Kernel === "stream" || this.moeFormat === "trellis") &&
+			this.schedule.length <= BOUNDED_GATE_MAX_VISITS &&
+			this.config.numExpertsPerTok <= BOUNDED_GATE_MAX_TOPK
+		);
+	}
+
 	/** Live bounded GPU expert slot cache telemetry, or `null` when running full-resident experts. */
 	get boundedExpertStats(): BoundedExpertCacheStats | null {
 		return this.boundedExperts?.getStats() ?? null;
+	}
+
+	/** Verified fixed expert subset identity when running a bound expert subset, or `null` for full-model runs (#27947). */
+	get expertSubsetIdentity(): ResolvedFixedExpertSubsetIdentity | null {
+		return this.resolvedExpertSubsetIdentity;
 	}
 
 	/** Reset bounded GPU expert slot cache hit/miss/byte counters (keeps currently cached GPU slots warm). */
@@ -2956,14 +4427,33 @@ export class InklingRealEngine {
 		this.boundedExperts?.resetStats();
 	}
 
+	/**
+	 * Opt-in local raw top-k expert-choice trace capture on bounded runs (off by default, zero extra GPU readbacks).
+	 * Returns `true` if a bounded expert controller is active and tracing started.
+	 */
+	startBoundedExpertTrace(opts?: BoundedExpertChoiceTraceOptions): boolean {
+		if (!this.boundedExperts) return false;
+		this.boundedExperts.startExpertChoiceTrace(opts);
+		return true;
+	}
+
+	/** Stop and return the active bounded expert-choice trace capture, or `null` if none is active. */
+	finishBoundedExpertTrace(): BoundedExpertChoiceTraceCapture | null {
+		return this.boundedExperts?.stopExpertChoiceTrace() ?? null;
+	}
+
 	/** Pause background OPFS & GPU expert fill (ref-counted). */
 	pauseBackgroundFill(): void {
 		this.progressiveExperts?.pauseBackground();
+		const uploads = this.boundedExperts?.backgroundUploads;
+		if (uploads && this.boundedFillPauses++ === 0) uploads.pause();
 	}
 
 	/** Resume background OPFS & GPU expert fill (ref-counted). */
 	resumeBackgroundFill(): void {
 		this.progressiveExperts?.resumeBackground();
+		// An extra public resume must never release the engine's own hold.
+		if (this.boundedFillPauses && --this.boundedFillPauses === 0) this.boundedExperts?.backgroundUploads?.resume();
 	}
 
 	/** Start (or attach to) background OPFS shard fill & GPU expert upload pump. */
@@ -3002,7 +4492,7 @@ export class InklingRealEngine {
 			const at = this.ownedBuffers.indexOf(buf);
 			if (at >= 0) this.ownedBuffers.splice(at, 1);
 			this.releasedSourceBytes += buf.size;
-			buf.destroy();
+			destroyResourceSafely(buf);
 		}
 	}
 
@@ -3022,10 +4512,118 @@ export class InklingRealEngine {
 		return false;
 	}
 
+	private verifyCacheBytes(): number {
+		const cache = this.verifyCache;
+		if (!cache) return 0;
+		const ownLogitsBytes = cache.logits && cache.logits !== this.sharedVerifyLogitsBuf ? cache.logits.size : 0;
+		let total = cache.rows.size + cache.picksBuf.size + cache.read.size + ownLogitsBytes + (cache.sample?.paramsBuf.size ?? 0);
+		for (const b of cache.arena.buffers) total += b.size;
+		if (cache.rollback) {
+			total += cache.rollback.history.size + cache.rollback.saved.size;
+			total +=
+				(cache.rollback.slotsData?.size ?? 0) +
+				(cache.rollback.slotsMeta?.size ?? 0) +
+				(cache.rollback.params?.size ?? 0);
+		}
+		if (cache.tree) {
+			const tr = cache.tree;
+			total +=
+				tr.kvStage.size +
+				tr.attnStage.size +
+				tr.mlpStage.size +
+				tr.kv35StagedData.size +
+				tr.kv35StagedMeta.size +
+				tr.pm.size +
+				tr.pl.size +
+				(tr.po === cache.logits ? 0 : tr.po.size) +
+				tr.prepSlideU.size +
+				tr.prepGlobU.size +
+				tr.attnSlideU.size +
+				tr.attnGlobU.size +
+				tr.kvCommitSlideU.size +
+				tr.kvCommitGlobU.size +
+				tr.cpuTokensBuf.size +
+				tr.cpuParentsBuf.size +
+				tr.cpuMetaBuf.size +
+				tr.gpuMetaReadBuf.size +
+				tr.specArgmax1Uni.size +
+				tr.argmaxChunkVal.size +
+				tr.argmaxChunkIdx.size +
+				tr.chooseUni.size +
+				tr.picksBuf.size +
+				tr.acceptStateBuf.size +
+				tr.acceptReadBuf.size;
+			if (tr.tapBufs) {
+				for (const tb of tr.tapBufs.values()) total += tb.size;
+			}
+		}
+		return total;
+	}
+
+	private destroyVerifyTreeCache(cache: NonNullable<InklingRealEngine["verifyCache"]>): void {
+		const tr = cache.tree;
+		if (!tr) return;
+		cache.tree = null;
+		destroyResourceSafely(tr.kvStage);
+		destroyResourceSafely(tr.attnStage);
+		destroyResourceSafely(tr.mlpStage);
+		destroyResourceSafely(tr.kv35StagedData);
+		destroyResourceSafely(tr.kv35StagedMeta);
+		destroyResourceSafely(tr.pm);
+		destroyResourceSafely(tr.pl);
+		if (tr.po !== cache.logits) destroyResourceSafely(tr.po);
+		destroyResourceSafely(tr.prepSlideU);
+		destroyResourceSafely(tr.prepGlobU);
+		destroyResourceSafely(tr.attnSlideU);
+		destroyResourceSafely(tr.attnGlobU);
+		destroyResourceSafely(tr.kvCommitSlideU);
+		destroyResourceSafely(tr.kvCommitGlobU);
+		destroyResourceSafely(tr.cpuTokensBuf);
+		destroyResourceSafely(tr.cpuParentsBuf);
+		destroyResourceSafely(tr.cpuMetaBuf);
+		destroyResourceSafely(tr.gpuMetaReadBuf);
+		destroyResourceSafely(tr.specArgmax1Uni);
+		destroyResourceSafely(tr.argmaxChunkVal);
+		destroyResourceSafely(tr.argmaxChunkIdx);
+		destroyResourceSafely(tr.chooseUni);
+		destroyResourceSafely(tr.picksBuf);
+		destroyResourceSafely(tr.acceptStateBuf);
+		destroyResourceSafely(tr.acceptReadBuf);
+		if (tr.tapBufs) {
+			for (const tb of tr.tapBufs.values()) destroyResourceSafely(tb);
+		}
+	}
+
+	/** Destroy any cached persistent verify arena, rollback/tree buffers, and bind groups. */
+	private destroyVerifyCache(): void {
+		const cache = this.verifyCache;
+		if (!cache) return;
+		this.verifyCache = null;
+		this.destroyVerifyTreeCache(cache);
+		runCleanupSafely(() => cache.prefill.destroyArena(cache.arena));
+		destroyResourceSafely(cache.rows);
+		destroyResourceSafely(cache.picksBuf);
+		destroyResourceSafely(cache.read);
+		if (cache.logits && cache.logits !== this.sharedVerifyLogitsBuf) {
+			destroyResourceSafely(cache.logits);
+		}
+		if (cache.sample) {
+			destroyResourceSafely(cache.sample.paramsBuf);
+		}
+		if (cache.rollback) {
+			destroyResourceSafely(cache.rollback.history);
+			destroyResourceSafely(cache.rollback.saved);
+			destroyResourceSafely(cache.rollback.slotsData);
+			destroyResourceSafely(cache.rollback.slotsMeta);
+			destroyResourceSafely(cache.rollback.params);
+		}
+		cache.headBindGroups.clear();
+	}
+
 	/** Bytes in GPU buffers owned by the loaded engine, excluding per-token staging buffers. */
 	get residentGpuBufferBytes(): number {
 		this.assertAlive();
-		return this.ownedBuffers.reduce((total, buffer) => total + buffer.size, 0);
+		return this.ownedBuffers.reduce((total, buffer) => total + buffer.size, 0) + this.verifyCacheBytes();
 	}
 
 	/** Retained host embedding tensor bytes (actual live paged slab + index bytes when Track 6m is active). */
@@ -3046,7 +4644,7 @@ export class InklingRealEngine {
 		this.pagedCpuEmbed?.resetStats();
 	}
 
-	/** Exact allocated GPU KV cache bytes and per-visit pack/SDPA/reset provenance counters across all logical visits. */
+	/** Active history KV bytes and per-visit counters across all histories. See residentGpuBufferBytes for total storage. */
 	get kvCacheSummary(): InklingKvCacheSummary {
 		this.assertAlive();
 		let totalBytes = 0;
@@ -3085,6 +4683,193 @@ export class InklingRealEngine {
 	reset(): void {
 		this.assertIdle();
 		this.clearState();
+	}
+
+	/** Rebuild a shorter public call on this engine's weights, one writer at a time.
+	 * Reserve enough positions for both histories up front. Finish or cancel before
+	 * growing again. A switch moves no GPU data. It requires an idle engine, including
+	 * draining any private fork. Only the original can start a private fork until keep().
+	 * The caller still owns playback, cutover and the public generation counter.
+	 */
+	async createVoiceHistoryPair(capacity = this.allocatedGlobalPositions): Promise<InklingVoiceHistoryPair> {
+		return this.runExclusive(async () => {
+			if (this.voiceHistory) throw new Error("A voice history pair is already open");
+			if (this.kvFormat !== "kv35_hadamard") throw new Error("Voice histories require KV35");
+			await this.ensureGlobalPositions(capacity);
+			this.assertAlive();
+			const fields = ["slotA", "slotB", "kConvState", "vConvState", "attnConvState", "mlpConvState"] as const;
+			const spare: GPUBuffer[] = [];
+			const free = () => { for (const buffer of spare) destroyResourceSafely(buffer); };
+			try {
+				await this.inGpuErrorScopes(() => {
+					for (const visit of this.visitCaches) for (const key of fields) {
+						const { size, usage } = visit[key];
+						spare.push(this.device.createBuffer({ size, usage }));
+					}
+				}, () => {});
+				this.assertAlive();
+			} catch (error) {
+				free();
+				throw error;
+			}
+			this.ownedBuffers.push(...spare);
+			this.stateSnapshots ??= new InklingStateSnapshots(this.device, "InklingRealEngine");
+			let inactiveSnapshots = new InklingStateSnapshots(this.device, "InklingRealEngine");
+			let encoders: typeof this.attentionEncoders = new Map();
+			let otherPosition = 0;
+			let closed = false;
+			const history = (): InklingVoiceHistory => {
+				const side = Object.freeze({ get currentPosition(): number { return position(side); } });
+				return side;
+			};
+			const original = history(), candidate = history();
+			let active = original;
+			const position = (side: InklingVoiceHistory) => {
+				this.assertAlive();
+				if (closed || (side !== original && side !== candidate)) throw new Error("Stale voice history");
+				return side === active ? this.position : otherPosition;
+			};
+			const select = (side: InklingVoiceHistory) => {
+				this.assertIdle();
+				position(side);
+				if (active === side) return;
+				// Prebuilt encoders and verification scratch can retain bindings to a specific history.
+				this.destroyVerifyCache();
+				[this.attentionEncoders, encoders] = [encoders, this.attentionEncoders];
+				inactiveSnapshots.resumeAfterSwitch(this.stateSnapshots!);
+				[this.stateSnapshots, inactiveSnapshots] = [inactiveSnapshots, this.stateSnapshots!];
+				let i = 0;
+				for (const visit of this.visitCaches) for (const key of fields) {
+					const buffer = visit[key];
+					visit[key] = spare[i]!;
+					spare[i++] = buffer;
+				}
+				[this.position, otherPosition] = [otherPosition, this.position];
+				active = side;
+			};
+			const retire = () => {
+				closed = true;
+				this.voiceHistory = null;
+				inactiveSnapshots.destroyAll();
+				encoders.clear();
+				// Engine destruction already frees every buffer on the owner list.
+				if (!this.destroyed) {
+					this.bindGroupCache.clear();
+					const retired = new Set(spare);
+					let n = 0;
+					for (const buffer of this.ownedBuffers) if (!retired.has(buffer)) this.ownedBuffers[n++] = buffer;
+					this.ownedBuffers.length = n;
+					free();
+				}
+				spare.length = 0;
+			};
+			this.voiceHistory = { retire, isCandidate: () => active === candidate };
+			const keep = (side: InklingVoiceHistory, expectedPosition: number) => {
+				this.assertIdle();
+				if (position(side) !== expectedPosition) throw new Error("Voice history position changed");
+				select(side);
+				retire();
+			};
+			return {
+				original, candidate, get active() { return active; },
+				capacity: this.allocatedGlobalPositions,
+				extraBytes: spare.reduce((sum, buffer) => sum + buffer.size, 0),
+				select, keep,
+				cancel: () => { if (!closed && !this.destroyed) keep(original, position(original)); },
+			};
+		});
+	}
+
+	/** Optional two-row voice decoder. The engine is exclusive while a fork is open.
+	 * Call discardFork and await drained() before returning to ordinary decoding.
+	 * The regular single-stream path owns no paired buffers or pipelines.
+	 */
+	async createVoiceFork(options: InklingVoiceForkOptions): Promise<InklingVoiceFork> {
+		this.assertIdle();
+		const { createInklingRealVoiceFork } = await import("./inkling-real-voice-fork.ts");
+		this.assertIdle();
+		return this.inGpuErrorScopes(
+			() => createInklingRealVoiceFork(this.voiceForkResources(), options),
+			(fork) => { void fork.destroy().catch(() => {}); },
+		);
+	}
+
+	// Narrow, typed access for the optional decoder, without exporting mutable engine state.
+	private voiceForkResources() {
+		const engine = this;
+		return {
+			destroyed: this.destroyAbort.signal,
+			set position(value: number) { engine.position = value; },
+			get position() { return engine.position; },
+			get sampling() { return engine.sampling; },
+			get headPreview() { return engine.headPreview; },
+			get useFusedVisitOps() { return engine.useFusedVisitOps; },
+			get regDepthMixTail() { return engine.regDepthMixTail; },
+			get batchedDepthMixTail() { return engine.batchedDepthMixTail; },
+			get fusedAttnProjections() { return engine.fusedAttnProjections; },
+			assertAlive: this.assertAlive.bind(this),
+			assertIdle: this.assertIdle.bind(this),
+			assertToken: this.assertToken.bind(this),
+			ensureGlobalPositions: this.ensureGlobalPositions.bind(this),
+			runExclusive: <T>(run: () => Promise<T>) => this.runExclusive(() => {
+				// The unfinished candidate can have the same position as a public fork ticket.
+				if (this.voiceHistory?.isCandidate()) throw new Error("Cannot fork a provisional voice history");
+				return run();
+			}),
+			getCopyFillUniform: this.getCopyFillUniform.bind(this),
+			getCrossPassCachedUniform: this.getCrossPassCachedUniform.bind(this),
+			getFusedTailUniform: this.getFusedTailUniform.bind(this),
+			getMsgDownFusedUniform: this.getMsgDownFusedUniform.bind(this),
+			getMsgPostVec4Uniform: this.getMsgPostVec4Uniform.bind(this),
+			getMsgUpUniform: this.getMsgUpUniform.bind(this),
+			allMessagesBuf: this.allMessagesBuf,
+			argmaxGroups: this.argmaxGroups,
+			argmaxIdxBuf: this.argmaxIdxBuf,
+			argmaxParamsBuf: this.argmaxParamsBuf,
+			argmaxPass1Pipe: this.argmaxPass1Pipe,
+			argmaxPass2Pipe: this.argmaxPass2Pipe,
+			argmaxValBuf: this.argmaxValBuf,
+			bf16Pipes: this.bf16Pipes,
+			boundedExperts: this.boundedExperts,
+			config: this.config,
+			copyFillPipe: this.copyFillPipe,
+			cpuEmbedUploader: this.cpuEmbedUploader,
+			device: this.device,
+			dummyNormBuf: this.dummyNormBuf,
+			embedNormBf16: this.embedNormBf16,
+			finalNormF32Buf: this.finalNormF32Buf,
+			fusedAttnProjection: this.fusedAttnProjection,
+			fusedVisitPipes: this.fusedVisitPipes,
+			hasBoundedExperts: this.hasBoundedExperts,
+			hasColdProgressiveExperts: this.hasColdProgressiveExperts,
+			kvFormat: this.kvFormat,
+			layers: this.layers,
+			loopPipes: this.loopPipes,
+			maxGlobalPositions: this.maxGlobalPositions,
+			messageQueriesBuf: this.messageQueriesBuf,
+			msgPartialsBuf: this.msgPartialsBuf,
+			normBlocksBuf: this.normBlocksBuf,
+			outputQuery: this.outputQuery,
+			pagedCpuEmbed: this.pagedCpuEmbed,
+			q25Compact19: this.q25Compact19,
+			q25Compact20: this.q25Compact20,
+			q25DownL2: this.q25DownL2,
+			q25Moe: this.q25Moe,
+			q3Kernel: this.q3Kernel,
+			q4HeadRows: this.q4HeadRows,
+			quantizedProjections: this.quantizedProjections,
+			rmsNormBf16Pipe: this.rmsNormBf16Pipe,
+			rmsParamsBuf: this.rmsParamsBuf,
+			routerTopKParamsBuf: this.routerTopKParamsBuf,
+			schedule: this.schedule,
+			sconvHParamsBuf: this.sconvHParamsBuf,
+			unembedWeight: this.unembedWeight,
+			vecAddHParamsBuf: this.vecAddHParamsBuf,
+			vecAddPipe: this.vecAddPipe,
+			visitCaches: this.visitCaches,
+			messageGateDownPolicy: this.messageGateDownPolicy,
+			reduceMode: this.reduceMode,
+		};
 	}
 
 	/** Tokens currently held in the KV cache. */
@@ -3139,21 +4924,32 @@ export class InklingRealEngine {
 				buffer,
 				bytes: kvPrefixBytes(buffer, this.allocatedGlobalPositions, position, blocked),
 				strideBytes: buffer.size / slotDivisor,
+				blockHeads: blocked ? this.config.numKeyValueHeads : 1,
 			};
 		});
 	}
 
-	private async withStableGlobalKv<T>(run: (checkEpoch: () => void) => Promise<T>): Promise<T> {
+	private async withStableGlobalKv<T>(
+		snapshot: InklingStateSnapshot,
+		run: (checkEpoch: () => void) => Promise<T>,
+	): Promise<T> {
 		for (let attempt = 0; ; attempt++) {
 			while (this.globalGrowth) await this.globalGrowth.catch(() => {});
 			this.assertAlive();
 			const epoch = this.globalGrowthEpoch;
 			try {
-				return await run(() => {
+				const result = await run(() => {
 					if (this.globalGrowthEpoch !== epoch) throw new GlobalKvGrewDuringExport();
 				});
+				this.assertAlive();
+				return result;
 			} catch (err) {
-				if (err instanceof GlobalKvGrewDuringExport && attempt < 4) continue;
+				// Retry if a concurrent KV growth bumped globalGrowthEpoch and retired old KV buffers mid-export
+				// (which can surface either via checkEpoch() or as a WebGPU validation error on an in-flight batch).
+				const grewDuringExport =
+					err instanceof GlobalKvGrewDuringExport ||
+					(!this.destroyed && snapshot.valid && this.globalGrowthEpoch !== epoch);
+				if (grewDuringExport && attempt < 4) continue;
 				throw err;
 			}
 		}
@@ -3164,7 +4960,10 @@ export class InklingRealEngine {
 	 * (read from the live caches, unchanged while the snapshot is valid) plus its sliding rings and conv states.
 	 */
 	async exportState(snapshot: InklingStateSnapshot, maxStateBytes = Number.POSITIVE_INFINITY): Promise<InklingExportedState> {
-		return this.withStableGlobalKv((checkEpoch) => {
+		if (typeof maxStateBytes !== "number" || Number.isNaN(maxStateBytes) || maxStateBytes < 0) {
+			throw new RangeError(`InklingRealEngine: invalid maxStateBytes ${maxStateBytes}`);
+		}
+		return this.withStableGlobalKv(snapshot, (checkEpoch) => {
 			if (!this.stateSnapshots) throw new Error("InklingRealEngine: snapshot was not captured by this engine");
 			const globals = this.exportGlobalsMeta(snapshot.position);
 			if (snapshot.bytes + globals.reduce((sum, range) => sum + range.bytes, 0) > maxStateBytes) {
@@ -3183,7 +4982,10 @@ export class InklingRealEngine {
 		startPosition: number,
 		maxStateBytes = Number.POSITIVE_INFINITY,
 	): Promise<InklingDeltaExportedState> {
-		return this.withStableGlobalKv((checkEpoch) => {
+		if (typeof maxStateBytes !== "number" || Number.isNaN(maxStateBytes) || maxStateBytes < 0) {
+			throw new RangeError(`InklingRealEngine: invalid maxStateBytes ${maxStateBytes}`);
+		}
+		return this.withStableGlobalKv(snapshot, (checkEpoch) => {
 			if (!this.stateSnapshots) throw new Error("InklingRealEngine: snapshot was not captured by this engine");
 			if (!Number.isSafeInteger(startPosition) || startPosition < 0 || startPosition > snapshot.position || startPosition % 8 !== 0) {
 				throw new RangeError(`InklingRealEngine: invalid delta startPosition ${startPosition}`);
@@ -3201,6 +5003,7 @@ export class InklingRealEngine {
 					bytes: g.bytes - offset,
 					fullBytes: g.bytes,
 					strideBytes: g.strideBytes,
+					blockHeads: g.blockHeads,
 				};
 			});
 			return this.stateSnapshots.exportSnapshotRange(snapshot, this.stateLayout(), globals, startPosition, checkEpoch);
@@ -3209,16 +5012,81 @@ export class InklingRealEngine {
 
 	/** Bytes `exportState` returns for a snapshot at `position`, without reading anything back. */
 	exportBytes(position: number): number {
+		this.assertAlive();
+		if (!Number.isSafeInteger(position) || position < 0 || position > this.maxGlobalPositions) {
+			throw new RangeError(`InklingRealEngine: position ${position} exceeds maxGlobalPositions ${this.maxGlobalPositions}`);
+		}
 		const blocked = this.kvFormat === "kv35_hadamard";
+		const targetSlots =
+			position <= this.allocatedGlobalPositions
+				? this.allocatedGlobalPositions
+				: this.nextAllocatedGlobalPositions(position);
+		const exportSlots = blocked
+			? Math.ceil(position / 8) * 8
+			: Math.min(targetSlots, Math.ceil(position / 8) * 8);
 		let bytes = 0;
 		for (const step of this.schedule) {
 			if (step.isSliding) continue;
 			const vc = this.visitCaches[step.cacheIdx]!;
-			bytes += kvPrefixBytes(vc.slotA, vc.slots, position, blocked);
-			bytes += kvPrefixBytes(vc.slotB, vc.slots, position, blocked);
+			const padded = blocked ? Math.ceil(vc.slots / 8) * 8 : vc.slots;
+			if (padded <= 0 || vc.slotA.size % padded !== 0 || vc.slotB.size % padded !== 0) {
+				throw new RangeError(`InklingRealEngine: KV buffer size is not divisible by ${padded} slots`);
+			}
+			bytes += exportSlots * (vc.slotA.size / padded) + exportSlots * (vc.slotB.size / padded);
 		}
 		for (const buffer of this.stateSources()) bytes += buffer.size;
 		return bytes;
+	}
+
+	/** Validate engine/layout/part lengths before growing lazy global KV buffers on GPU. */
+	private validateImportPreflight(header: InklingStateImportHeader): void {
+		if (!Number.isSafeInteger(header.position) || header.position < 0 || header.position > this.maxGlobalPositions) {
+			throw new RangeError(`InklingRealEngine: exported position ${header.position} exceeds maxGlobalPositions`);
+		}
+		if (header.engine !== "InklingRealEngine" || header.layout !== this.stateLayout()) {
+			throw new Error("InklingRealEngine: exported state is for a different engine or layout");
+		}
+		const globals = this.globalKvBuffers();
+		const sources = this.stateSources();
+		if (!Array.isArray(header.partLengths) || header.partLengths.length !== globals.length + 1) {
+			throw new Error(
+				`InklingRealEngine: exported state has ${Array.isArray(header.partLengths) ? header.partLengths.length : "invalid"} parts`,
+			);
+		}
+		let expectedSnap = 0;
+		for (const b of sources) {
+			if (!Number.isSafeInteger(b.size) || b.size < 0 || b.size % 4 !== 0) {
+				throw new RangeError(`InklingRealEngine: state buffer size ${b.size} is not a multiple of 4`);
+			}
+			expectedSnap += b.size;
+		}
+		if (header.partLengths[globals.length] !== expectedSnap) {
+			throw new Error("InklingRealEngine: exported state bytes do not match the engine");
+		}
+		const blocked = this.kvFormat === "kv35_hadamard";
+		const slotDivisor = blocked
+			? Math.ceil(this.allocatedGlobalPositions / 8) * 8
+			: this.allocatedGlobalPositions;
+		const roundedSlots = Math.ceil(header.position / 8) * 8;
+		for (let i = 0; i < globals.length; i++) {
+			const buffer = globals[i]!;
+			const partLen = header.partLengths[i]!;
+			if (slotDivisor <= 0 || buffer.size % slotDivisor !== 0) {
+				throw new RangeError(`KV buffer of ${buffer.size} bytes is not ${slotDivisor} equal slots`);
+			}
+			const slotBytes = buffer.size / slotDivisor;
+			const maximum = roundedSlots * slotBytes;
+			const minimum = blocked ? maximum : header.position * slotBytes;
+			if (
+				!Number.isSafeInteger(partLen) ||
+				partLen % 4 !== 0 ||
+				partLen < minimum ||
+				partLen > maximum ||
+				(!blocked && partLen % slotBytes !== 0)
+			) {
+				throw new Error("InklingRealEngine: exported KV prefix length does not match the saved position");
+			}
+		}
 	}
 
 	/** Load a state from `exportState` (same layout, enough positions); snapshots above `preserveSnapshotsThrough` become invalid. */
@@ -3228,9 +5096,15 @@ export class InklingRealEngine {
 		preserveSnapshotsThrough?: number,
 	): Promise<void> {
 		await this.runExclusive(async () => {
-			if (!Number.isSafeInteger(state.position) || state.position < 0 || state.position > this.maxGlobalPositions) {
-				throw new RangeError(`InklingRealEngine: exported position ${state.position} exceeds maxGlobalPositions`);
+			if (!Array.isArray(state.parts)) {
+				throw new Error("InklingRealEngine: exported state parts must be an array");
 			}
+			this.validateImportPreflight({
+				engine: state.engine,
+				layout: state.layout,
+				position: state.position,
+				partLengths: state.parts.map((p) => p.byteLength),
+			});
 			if (state.position > this.allocatedGlobalPositions) await this.ensureGlobalPositions(state.position);
 			this.stateSnapshots ??= new InklingStateSnapshots(this.device, "InklingRealEngine");
 			await this.stateSnapshots.importStateChecked(state, this.stateLayout(), this.globalKvBuffers(), this.stateSources(), {
@@ -3250,9 +5124,7 @@ export class InklingRealEngine {
 		preserveSnapshotsThrough?: number,
 	): Promise<void> {
 		await this.runExclusive(async () => {
-			if (!Number.isSafeInteger(header.position) || header.position < 0 || header.position > this.maxGlobalPositions) {
-				throw new RangeError(`InklingRealEngine: exported position ${header.position} exceeds maxGlobalPositions`);
-			}
+			this.validateImportPreflight(header);
 			if (header.position > this.allocatedGlobalPositions) await this.ensureGlobalPositions(header.position);
 			this.stateSnapshots ??= new InklingStateSnapshots(this.device, "InklingRealEngine");
 			await this.stateSnapshots.importStateStream(
@@ -3309,7 +5181,7 @@ export class InklingRealEngine {
 		this.position = 0;
 		this.kvResetCount++;
 		this.stateSnapshots?.invalidateAll();
-		const enc = this.device.createCommandEncoder();
+		const enc = this.device.createCommandEncoder({ label: "real_reset" });
 		for (const vc of this.visitCaches) {
 			enc.clearBuffer(vc.slotA);
 			enc.clearBuffer(vc.slotB);
@@ -3327,11 +5199,24 @@ export class InklingRealEngine {
 	 * (seed, predicted position, token), the same rule as the M5 engine. `null` runs exactly the greedy kernels.
 	 * The first sampled call compiles the sampled kernel and rejects if it fails, leaving the engine greedy.
 	 */
+	private canUseSubgroupSpecArgmax1(): boolean {
+		const wgslFeatures =
+			typeof navigator !== "undefined"
+				? (navigator as Navigator & { gpu?: { wgslLanguageFeatures?: ReadonlySet<string> } }).gpu?.wgslLanguageFeatures
+				: undefined;
+		return (
+			this.prefillUseSubgroups &&
+			this.device.features.has("subgroups") &&
+			(wgslFeatures === undefined || wgslFeatures.has("subgroup_id"))
+		);
+	}
+
 	async setSampling(s: InklingSampling | null): Promise<void> {
-		this.assertAlive();
-		if (s && !(s.temperature > 0 && Number.isFinite(s.temperature))) throw new RangeError(`temperature (${s.temperature}) must be finite and > 0`);
+		this.assertIdle();
+		const next = snapshotSampling(s);
+		const seq = ++this.samplingSeq;
 		this.sampling = null;
-		if (s && !this.sampledPass1) {
+		if (next && !this.sampledPass1) {
 			const pipe = await compileSampledPipeline(this.device, "inkling_argmax_pass1_sampled", sampledRealArgmaxPass1WGSL(ARGMAX_PASS1_WGSL));
 			this.assertAlive();
 			if (!this.sampledPass1) {
@@ -3340,20 +5225,269 @@ export class InklingRealEngine {
 				this.sampledPass1 = { pipe, params };
 			}
 		}
-		this.sampling = s ? { temperature: s.temperature, seed: s.seed >>> 0 } : null;
+		if (next && !this.sampledSpecTreeArgmax1Pipe && this.quantizedProjections.has(this.unembedWeight) && this.q4HeadRows) {
+			const useSubgroup = this.canUseSubgroupSpecArgmax1();
+			const pipe = await compileSampledPipeline(
+				this.device,
+				useSubgroup ? "verify_tree_spec_argmax_pass1_sampled" : "verify_tree_spec_argmax_pass1_wg_sampled",
+				sampledSpecTreeArgmaxPass1WGSL(useSubgroup ? SPEC_ARGMAX_PASS1_WGSL : SPEC_ARGMAX_PASS1_WG_WGSL),
+			);
+			this.assertAlive();
+			if (!this.sampledSpecTreeArgmax1Pipe) {
+				this.sampledSpecTreeArgmax1Pipe = pipe;
+			}
+		}
+		if (next) await this.headPreview?.enableSampling(this.sampledPass1!.params);
+		if (seq === this.samplingSeq) {
+			this.assertIdle();
+			this.sampling = next;
+		}
 	}
 
 	/**
-	 * Execute ONE complete 48-visit published Inkling 2 Mini forward step in a single GPU submission.
+	 * Append one token ID or a hiddenSize-wide embedding before input normalization. An embedding
+	 * consumes one position and returns tokenId = -1. Use captureTaps for the final hidden state.
 	 * Reads back only 4 bytes (nextToken) unless `readLogits` or `captureTaps` are requested.
 	 */
-	async forwardToken(tokenId: number, opts: InklingStepOptions = {}): Promise<InklingGpuStepResult> {
-		return this.runExclusive(() => this.runToken(tokenId, opts));
+	async forwardToken(input: number | Float32Array, opts: InklingStepOptions = {}): Promise<InklingGpuStepResult> {
+		if (opts.onFinalTap !== undefined && typeof opts.onFinalTap !== "function") {
+			throw new TypeError("onFinalTap must be a function");
+		}
+		const cleanOpts: InternalInklingStepOptions = {
+			signal: opts.signal,
+			pacing: opts.pacing,
+			profileStages: opts.profileStages,
+			readLogits: opts.readLogits,
+			captureTaps: opts.captureTaps,
+			onFinalTap: opts.onFinalTap,
+		};
+		if (typeof input === "number") return this.runExclusive(() => this.runToken(input, cleanOpts));
+		if (!(input instanceof Float32Array) || input.length !== this.config.hiddenSize) {
+			throw new RangeError(`Expected a Float32Array of length ${this.config.hiddenSize}`);
+		}
+		// The caller can reuse its frame while we wait for GPU initialization or cache growth.
+		const row = new Float32Array(input);
+		if (!row.every(Number.isFinite)) throw new RangeError("Embedding values must be finite");
+		return this.runExclusive(() => this.runToken(row, cleanOpts));
+	}
+
+	/**
+	 * Append already-computed, pre-normalization speech embeddings and skip the vocabulary head.
+	 * The caller owns the next token. After failure or cancellation, restore a snapshot or reset.
+	 * Groups of 16 opt into the bounded Q25 path. Set batchShortTail for a final group of 8–15.
+	 * Smaller tails and pacing limits below 16 use the serial path.
+	 */
+	async prefillEmbeddings(
+		input: Float32Array,
+		opts: Pick<InklingStepOptions, "signal" | "pacing"> & { batchShortTail?: boolean } = {},
+	): Promise<void> {
+		const H = this.config.hiddenSize;
+		if (!(input instanceof Float32Array) || input.length === 0 || input.length % H !== 0) {
+			throw new RangeError("Expected complete embedding rows");
+		}
+		const rows = input.length / H;
+		const { signal, pacing } = opts;
+		signal?.throwIfAborted();
+		this.assertCapacity(rows);
+		// Copy before waiting for device readiness or cache growth. Callers may immediately reuse their frame.
+		const owned = new Float32Array(input);
+		if (!owned.every(Number.isFinite)) throw new RangeError("Embedding values must be finite");
+		const gap = pacing?.prefillChunkGapMs ?? 0;
+		const sleep = pacing?.sleep ?? sleepAbortable;
+		const limit = pacing?.maxPrefillChunkTokens ?? 0;
+		const minRows = opts.batchShortTail === true ? 8 : 16;
+		const grouped = this.useBatchedPrefill && rows >= minRows && (limit <= 0 || limit >= 16);
+
+		return this.runExclusive(async () => {
+			signal?.throwIfAborted();
+			if (this.position + rows > this.allocatedGlobalPositions) {
+				await this.ensureGlobalPositions(this.position + rows);
+				signal?.throwIfAborted();
+			}
+			let i = 0;
+			try {
+				if (grouped) {
+					const host = this.buildBatchedPrefillHost();
+					if (!host || !host.boundedExperts?.plan.isBounded || InklingRealBatchedPrefill.chooseCapT(host, 16) < 16) {
+						throw new RangeError("Grouped speech prefill needs a bounded Q25 engine with room for 16 rows");
+					}
+					const prefill = this.batchedPrefill ??= new InklingRealBatchedPrefill(host);
+					const arena = prefill.allocateArena(host, 16);
+					try {
+						while (i + minRows <= rows) {
+							signal?.throwIfAborted();
+							const end = Math.min(i + 16, rows);
+							const chunk = owned.subarray(i * H, end * H);
+							await prefill.encodeAndSubmitChunkDemand(host, arena, chunk, this.position, {
+								signal, earlyBoundedPrefill: false,
+							});
+							await waitQueueWorkDone(this.device, signal);
+							this.position += end - i;
+							i = end;
+							prefill.destroyEphemeral(arena);
+							if (gap > 0 && i < rows) await sleep(gap, signal);
+						}
+					} finally {
+						runCleanupSafely(() => prefill.destroyArena(arena));
+					}
+				}
+				for (; i < rows; i++) {
+					signal?.throwIfAborted();
+					await this.runToken(owned.subarray(i * H, (i + 1) * H), { signal }, true);
+					if (this.hasBoundedExperts || (i + 1) % PREFILL_SUBMITS_IN_FLIGHT === 0 || i + 1 === rows) {
+						await waitQueueWorkDone(this.device, signal);
+						if (gap > 0 && i + 1 < rows) await sleep(gap, signal);
+					}
+				}
+				signal?.throwIfAborted();
+			} catch (error) {
+				await drainQueueOnError(this.device, signal);
+				throw error;
+			}
+		});
+	}
+
+	/**
+	 * Append one final speech group followed by known marker IDs. The last
+	 * marker predicts the first answer token. For 1–4 listener rows, set batchShortTail explicitly.
+	 * Restore or reset on failure.
+	 */
+	async predictSpeechSuffix(
+		input: Float32Array, suffix: readonly number[],
+		opts: Pick<InklingStepOptions, "signal" | "readLogits" | "onFinalTap"> & { batchShortTail?: boolean } = {},
+	) {
+		const { signal, onFinalTap } = opts;
+		const inspect = opts.readLogits === true;
+		signal?.throwIfAborted();
+		if (onFinalTap !== undefined && typeof onFinalTap !== "function") throw new TypeError("Invalid final tap");
+		if (!Array.isArray(suffix) || suffix.length !== 3) throw new RangeError("Expected three role tokens");
+		const ids = [...suffix];
+		for (const id of ids) this.assertToken(id);
+		const H = this.config.hiddenSize;
+		const V = this.config.unpaddedVocabSize;
+		const n = input.length / H;
+		const T = n + ids.length;
+		const shortSpeechSuffix = opts.batchShortTail === true && T < 8;
+		if (!(input instanceof Float32Array) || !Number.isInteger(n) || T < (shortSpeechSuffix ? 4 : 8) || T > 16) {
+			throw new RangeError(opts.batchShortTail ? "Expected 1 to 13 complete speech rows" : "Expected 5 to 13 complete speech rows");
+		}
+		const rows = new Float32Array(T * H);
+		rows.set(input);
+		if (!rows.every(Number.isFinite)) throw new RangeError("Non-finite speech embedding");
+
+		return this.runExclusive(async () => {
+			signal?.throwIfAborted();
+			this.assertCapacity(T);
+			const table = this.pagedCpuEmbed;
+			if (!this.useBatchedPrefill || !table || !this.embedsFromCpu || this.usesGpuQ4Embed ||
+				this.sampling || this.headPreview?.ready(false) || !table.fitsDistinctInCapacity(ids)) {
+				throw new RangeError("Expected paged CPU embeddings, full greedy head and grouped speech");
+			}
+			const start = this.position;
+			if (start + T > this.allocatedGlobalPositions) await this.ensureGlobalPositions(start + T);
+			signal?.throwIfAborted();
+			const host = this.buildBatchedPrefillHost();
+			if (!host?.boundedExperts?.plan.isBounded || InklingRealBatchedPrefill.chooseCapT(host, 16) < 16) {
+				throw new RangeError("Expected bounded speech prefill with room for 16 rows");
+			}
+			// Use the same BF16-to-F32 expansion as the direct CPU uploader.
+			await table.ensureRows(ids, signal);
+			signal?.throwIfAborted();
+			const tail = rows.subarray(n * H);
+			table.lookupF32(ids, tail);
+			if (!tail.every(Number.isFinite)) throw new RangeError("Non-finite marker embedding");
+			const prefill = this.batchedPrefill ??= new InklingRealBatchedPrefill(host);
+			const arena = prefill.allocateArena(host, 16);
+			let hidden: GPUBuffer | undefined, read: GPUBuffer | undefined;
+			try {
+				hidden = this.device.createBuffer({
+					label: "speech_suffix_hidden", size: T * H * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+				});
+				await prefill.encodeAndSubmitChunkDemand(host, arena, rows, start, {
+					signal, earlyBoundedPrefill: false, shortSpeechSuffix,
+					finalHidden: { outputQuery: this.outputQuery, finalNormF32: this.finalNormF32Buf, out: hidden },
+				});
+				signal?.throwIfAborted();
+				const count = inspect ? ids.length : 1;
+				const readHidden = inspect || onFinalTap !== undefined;
+				const stride = 1 + (readHidden ? H : 0) + (inspect ? V : 0);
+				read = this.device.createBuffer({
+					label: "speech_suffix_read", size: count * stride * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+				});
+				const enc = this.device.createCommandEncoder({ label: "speech_suffix_head" });
+				for (let j = 0; j < count; j++) {
+					const off = j * stride * 4;
+					enc.copyBufferToBuffer(hidden, (T - count + j) * H * 4, this.finalHiddenBuf, 0, H * 4);
+					const pass = enc.beginComputePass();
+					this.encodeGreedyHead(pass);
+					pass.end();
+					enc.copyBufferToBuffer(this.argmaxTokenBuf, 0, read, off, 4);
+					if (readHidden) enc.copyBufferToBuffer(this.finalHiddenBuf, 0, read, off + 4, H * 4);
+					if (inspect) enc.copyBufferToBuffer(this.logitsBuf, 0, read, off + (H + 1) * 4, V * 4);
+				}
+				this.device.queue.submit([enc.finish()]);
+				const data = await readMappedU32(read, count * stride, signal);
+				signal?.throwIfAborted();
+				const floats = new Float32Array(data.buffer);
+				const last = (count - 1) * stride;
+				const nextToken = data[last]!;
+				this.assertToken(nextToken);
+				const inspected = inspect ? ids.map((_, j) => {
+					const off = j * stride;
+					return {
+						nextToken: data[off]!,
+						hidden: floats.slice(off + 1, off + 1 + H),
+						logits: floats.slice(off + H + 1, off + stride),
+					};
+				}) : undefined;
+				this.position = start + T;
+				onFinalTap?.(floats.slice(last + 1, last + 1 + H));
+				signal?.throwIfAborted();
+				return { nextToken, inspected };
+			} catch (error) {
+				await drainQueueOnError(this.device, signal);
+				throw error;
+			} finally {
+				runCleanupSafely(() => read?.destroy());
+				runCleanupSafely(() => hidden?.destroy());
+				runCleanupSafely(() => prefill.destroyArena(arena));
+			}
+		});
 	}
 
 	/** Append prompt tokens, projecting logits and reading back only the last token's prediction. */
-	async prefill(promptTokens: readonly number[], opts: InklingStepOptions = {}): Promise<InklingGpuStepResult> {
-		return this.runExclusive(() => this.runPrefill([...promptTokens], opts));
+	async prefill(promptTokens: readonly number[], opts: InklingPrefillOptions = {}): Promise<InklingGpuStepResult> {
+		if (opts.onFinalTap !== undefined && typeof opts.onFinalTap !== "function") {
+			throw new TypeError("onFinalTap must be a function");
+		}
+		let gpuChunkTaps: { tapOutputs: Map<number, GPUBuffer>; onChunk: (rows: number, startPos: number) => void | Promise<void> } | null = null;
+		if (opts.gpuChunkTaps !== undefined) {
+			if (opts.gpuChunkTaps === null || typeof opts.gpuChunkTaps !== "object") {
+				throw new TypeError("gpuChunkTaps must be an object with tapOutputs and onChunk");
+			}
+			if (typeof opts.gpuChunkTaps.onChunk !== "function") {
+				throw new TypeError("gpuChunkTaps.onChunk must be a function");
+			}
+			if (opts.gpuChunkTaps.tapOutputs === undefined) {
+				throw new TypeError("gpuChunkTaps.tapOutputs must be a ReadonlyMap<number, GPUBuffer>");
+			}
+			const tapOutputs = snapshotCallerTapOutputs(
+				opts.gpuChunkTaps.tapOutputs,
+				this.schedule.length,
+				this.config.hiddenSize * 4,
+				this.device.limits?.maxStorageBufferBindingSize,
+			)!;
+			gpuChunkTaps = { tapOutputs, onChunk: opts.gpuChunkTaps.onChunk };
+		}
+		const cleanOpts: InklingStepOptions = {
+			signal: opts.signal,
+			pacing: opts.pacing,
+			profileStages: opts.profileStages,
+			readLogits: opts.readLogits,
+			captureTaps: opts.captureTaps,
+			onFinalTap: opts.onFinalTap,
+		};
+		return this.runExclusive(() => this.runPrefill([...promptTokens], cleanOpts, gpuChunkTaps));
 	}
 
 	/**
@@ -3409,9 +5543,8 @@ export class InklingRealEngine {
 	 * Greedily decode from the current cache, starting at `anchorToken`: the newest token, not yet fed into the cache
 	 * (for example the `nextToken` of `prefill`). Every step feeds one token and emits the next, and `onToken` sees each
 	 * emitted token as soon as it is read back. Pipelined (the default) keeps two steps in flight with GPU token
-	 * feedback, as `generate` does; the tokens are identical either way. A stop after a token (stop id, `onToken`
-	 * returning false, `signal` aborted, or `maxNewTokens`) cannot cancel the step already in flight, so the cache may
-	 * then also hold the last emitted token: `fedTokenIds` lists exactly what was appended to the cache, in order.
+	 * feedback, as `generate` does. Steps already in flight can finish after a stop. See `fedTokenIds` for exactly
+	 * what was appended to the cache and `nextAnchor` for how to resume without skipping predictions.
 	 * `onToken` runs while the engine is busy, so it must not call engine methods. If decoding throws, `reset()` first.
 	 */
 	async decodeStream(anchorToken: number, opts: InklingDecodeStreamOptions): Promise<InklingDecodeStreamResult> {
@@ -3440,6 +5573,1629 @@ export class InklingRealEngine {
 		});
 	}
 
+	/**
+	 * Check drafted tokens in one batched pass. Feeds `anchorToken` (the newest token, not yet in the cache, as for
+	 * `decodeStream`) and `drafts` through the batched prefill path, takes the greedy (or Gumbel-max sampled when
+	 * `setSampling` is active, matching `decodeStream` and `InklingSpecEngine.setSampling`) pick at every row, and keeps
+	 * only the anchor plus the accepted prefix of `drafts` in the cache. On a rejection it rebuilds the conv states from
+	 * the pass's saved inputs and puts back the sliding-window slots of the rejected positions, without feeding any token
+	 * again. Batches longer than the sliding window use snapshot and replay instead. Throws when this engine cannot use
+	 * the batched prefill path. Picks can differ from serial decode where two logits nearly tie, since batched kernels
+	 * sum in another order. If it throws, `reset()` first.
+	 */
+	async verify(anchorToken: number, drafts: readonly number[], opts: InklingVerifyOptions = {}): Promise<InklingVerifyResult> {
+		// The caller may reuse its draft array or mutate tapOutputs while the engine waits for GPU work.
+		const tokens = [anchorToken, ...drafts];
+		const draftCount = tokens.length - 1;
+		const signal = opts.signal;
+		const turnEnd = opts.turnEndTokenId ?? 0;
+		if (!Number.isInteger(turnEnd) || turnEnd < 0 || turnEnd >= this.config.unpaddedVocabSize) {
+			throw new RangeError(`turnEndTokenId (${String(opts.turnEndTokenId)}) is outside the unpadded vocabulary`);
+		}
+		const rawTapSnapshot = snapshotCallerTapOutputs(
+			opts.tapOutputs,
+			this.schedule.length,
+			tokens.length * this.config.hiddenSize * 4,
+			this.device.limits?.maxStorageBufferBindingSize,
+		);
+		const tapSnapshot = rawTapSnapshot && rawTapSnapshot.size > 0 ? rawTapSnapshot : null;
+		return this.runExclusive(async () => {
+			for (const token of tokens) this.assertToken(token);
+			if (draftCount > INKLING_VERIFY_MAX_DRAFTS) {
+				throw new RangeError(`verify takes at most ${INKLING_VERIFY_MAX_DRAFTS} drafts`);
+			}
+			const sampling = this.sampling;
+			if (!this.useBatchedPrefill) {
+				throw new Error("InklingRealEngine.verify needs the batched prefill path (q3a/q4 dense, kv35_hadamard)");
+			}
+			let initialHost: InklingRealPrefillHost | null = null;
+			let initialMaxCapT: number;
+			if (this.verifyCache) {
+				initialMaxCapT = this.verifyCache.maxCapT;
+			} else {
+				initialHost = this.buildBatchedPrefillHost();
+				initialMaxCapT = initialHost ? InklingRealBatchedPrefill.chooseCapT(initialHost, REAL_PREFILL_MIN_CHUNK) : 0;
+			}
+			if (initialMaxCapT < tokens.length) {
+				throw new Error("InklingRealEngine.verify needs the batched prefill path (q3a/q4 dense, kv35_hadamard)");
+			}
+			this.assertCapacity(tokens.length);
+			if (tapSnapshot) this.assertTapOutputsAllowed(tapSnapshot);
+			signal?.throwIfAborted();
+			let grewGlobal = false;
+			if (this.position + tokens.length > this.allocatedGlobalPositions) {
+				await this.ensureGlobalPositions(this.position + tokens.length);
+				grewGlobal = true;
+				signal?.throwIfAborted();
+			}
+			if (!this.batchedPrefill) {
+				const initHost = (!grewGlobal ? initialHost : null) ?? this.buildBatchedPrefillHost();
+				if (!initHost) {
+					throw new Error("InklingRealEngine.verify needs the batched prefill path (q3a/q4 dense, kv35_hadamard)");
+				}
+				this.batchedPrefill = new InklingRealBatchedPrefill(initHost);
+				initialHost = initHost;
+			}
+			const prefill = this.batchedPrefill;
+			const H = this.config.hiddenSize;
+			const T = tokens.length;
+			const start = this.position;
+			let cache: NonNullable<InklingRealEngine["verifyCache"]> | null = null;
+			let snapshot: InklingStateSnapshot | undefined;
+			let settled = true;
+			try {
+				cache = this.ensureVerifyCache(prefill, T, grewGlobal ? null : initialHost, initialMaxCapT);
+				const { host, arena, rows, picksBuf, read } = cache;
+				const sampleCache = sampling ? this.ensureVerifySampleCache(cache) : null;
+				if (sampling && sampleCache) {
+					for (let r = 0; r < T; r++) {
+						writeSampleParams(sampleCache.staging.buffer, r * sampleCache.stride, sampling, start + 1 + r);
+					}
+					this.device.queue.writeBuffer(sampleCache.paramsBuf, 0, sampleCache.staging, 0, T * sampleCache.stride);
+				}
+				const finalHidden: PrefillFinalHidden = { outputQuery: this.outputQuery, finalNormF32: this.finalNormF32Buf, out: rows };
+				// A batch wider than the ring can overwrite a kept slot with a rejected row.
+				const needsSnapshot = T > this.config.slidingWindowSize;
+				const rollback = needsSnapshot ? undefined : this.ensureVerifyRollback(cache);
+				if (tapSnapshot) this.assertTapOutputsAllowed(tapSnapshot, cache);
+				settled = false;
+				if (needsSnapshot) {
+					this.stateSnapshots ??= new InklingStateSnapshots(this.device, "InklingRealEngine");
+					snapshot = this.stateSnapshots.capture(start, this.stateSources());
+				} else {
+					this.encodeVerifyRollbackSave(rollback!, T, start);
+				}
+				await prefill.encodeAndSubmitChunkDemand(host, arena, tokens, start, {
+					signal,
+					finalHidden,
+					convHistory: rollback?.history,
+					...(tapSnapshot ? { tapOutputs: tapSnapshot } : {}),
+				});
+				this.position = start + T;
+				const enc = this.device.createCommandEncoder({ label: "verify_head" });
+				const head = this.quantizedProjections.get(this.unembedWeight);
+				const V = this.config.unpaddedVocabSize;
+				const useBatchPreview =
+					!sampling &&
+					Boolean(this.headPreview?.ready(false)) &&
+					T >= 2 &&
+					T <= InklingHeadPreview.MAX_BATCH &&
+					cache.capT * V * 4 <= this.device.limits.maxStorageBufferBindingSize;
+				const useShXHead = this.smallTFastPath && T >= 2 && this.q4HeadRowsShX !== null;
+				const headRows =
+					head && (!this.headPreview?.ready(false) || sampling !== null) && cache.capT * V * 4 <= this.device.limits.maxStorageBufferBindingSize
+						? useShXHead
+							? this.q4HeadRowsShX
+							: this.q4HeadRows
+						: null;
+				if (useBatchPreview) {
+					const logits = (cache.logits ??= this.device.createBuffer({
+						label: "verify_logits",
+						size: cache.capT * V * 4,
+						usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+					}));
+					const pass = enc.beginComputePass({ label: "verify_head_preview_batch" });
+					this.headPreview!.encodeBatch(pass, T, rows, logits, picksBuf);
+					pass.end();
+				} else if (head && headRows) {
+					// Each dispatch reads the head weights once for up to maxInputs rows; each row then runs the
+					// decode argmax (greedy or sampled).
+					const logits = (cache.logits ??= this.device.createBuffer({
+						label: "verify_logits",
+						size: cache.capT * V * 4,
+						usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+					}));
+					const maxInputs = useShXHead ? Q4_MATVEC_SHX_MAX_INPUTS : Q4_MATVEC_MAX_INPUTS;
+					const headWorkgroups = useShXHead ? this.q4HeadRowsShX!.workgroups : head.workgroups;
+					const bgPrefix = useShXHead ? "shx:" : "";
+					const pass = enc.beginComputePass();
+					for (let i = 0; i * maxInputs < T; i++) {
+						const batchRows = Math.min(maxInputs, T - i * maxInputs);
+						const pipe = headRows.pipe(batchRows);
+						pass.setPipeline(pipe);
+						const bgKey = `${bgPrefix}${i}:${batchRows}`;
+						let bg = cache.headBindGroups.get(bgKey);
+						if (!bg) {
+							const paramsBuf = useShXHead ? this.q4HeadRowsShX!.params(i, batchRows) : this.q4HeadRows!.params(i);
+							bg = this.device.createBindGroup({
+								layout: pipe.getBindGroupLayout(0),
+								entries: [paramsBuf, ...head.weights, rows, logits].map((buffer, binding) => ({ binding, resource: { buffer } })),
+							});
+							cache.headBindGroups.set(bgKey, bg);
+						}
+						pass.setBindGroup(0, bg);
+						pass.dispatchWorkgroups(headWorkgroups);
+					}
+					pass.end();
+					for (let r = 0; r < T; r++) {
+						enc.copyBufferToBuffer(logits, r * V * 4, this.logitsBuf, 0, V * 4);
+						const argmax = enc.beginComputePass();
+						if (sampleCache) this.encodeSampledArgmax(argmax, sampleCache.pass1BindGroups[r]!);
+						else this.encodeGreedyArgmax(argmax);
+						argmax.end();
+						enc.copyBufferToBuffer(this.argmaxTokenBuf, 0, picksBuf, r * 4, 4);
+					}
+				} else {
+					for (let r = 0; r < T; r++) {
+						enc.copyBufferToBuffer(rows, r * H * 4, this.finalHiddenBuf, 0, H * 4);
+						const pass = enc.beginComputePass();
+						if (sampleCache) this.encodeSampledHead(pass, sampleCache.pass1BindGroups[r]!);
+						else this.encodeGreedyHead(pass);
+						pass.end();
+						enc.copyBufferToBuffer(this.argmaxTokenBuf, 0, picksBuf, r * 4, 4);
+					}
+				}
+				enc.copyBufferToBuffer(picksBuf, 0, read, 0, T * 4);
+				this.device.queue.submit([enc.finish()]);
+				const picks = Array.from(await readMappedU32(read, T, signal));
+				settled = true;
+				let accepted = 0;
+				while (
+					accepted < draftCount &&
+					!(turnEnd !== 0 && picks[accepted] === turnEnd) &&
+					tokens[accepted + 1] === picks[accepted]
+				) {
+					accepted++;
+				}
+				if (accepted < draftCount) {
+					settled = false;
+					if (snapshot) {
+						await snapshot.ready;
+						this.position = this.stateSnapshots!.restore(snapshot);
+						prefill.destroyEphemeral(arena);
+						await prefill.encodeAndSubmitChunkDemand(host, arena, tokens.slice(0, accepted + 1), start, { signal });
+						this.position = start + accepted + 1;
+						await waitQueueWorkDone(this.device, signal);
+					} else {
+						// Fast rollback only reads persistent `cache.rollback` buffers and writes persistent visit caches;
+						// WebGPU FIFO queue ordering serializes it strictly before any subsequent submit/writeBuffer.
+						this.encodeVerifyRollbackRestore(rollback!, T, start, accepted);
+						this.position = start + accepted + 1;
+					}
+					settled = true;
+				}
+				return { picks, accepted, nextAnchor: picks[accepted]! };
+			} finally {
+				if (!settled) {
+					await drainQueueOnError(this.device, signal);
+					this.destroyVerifyCache();
+				} else if (cache) {
+					const arenaToClean = cache.arena;
+					runCleanupSafely(() => prefill.destroyEphemeral(arenaToClean));
+				}
+				if (snapshot) runCleanupSafely(() => snapshot!.destroy());
+			}
+		});
+	}
+
+	private ensureVerifyTree(
+		cache: NonNullable<InklingRealEngine["verifyCache"]>,
+		prefill: InklingRealBatchedPrefill,
+		basePos: number,
+		width: number,
+		needTapBufs: boolean,
+	): RealVerifyTreeCache {
+		const cfg = this.config;
+		const W = cfg.slidingWindowSize;
+		const { kv35TreePipes } = prefill.ensureTreePipelines(cache.host);
+		const useShared =
+			kv35TreePipes.sharedCommittedPartials !== null && kv35TreePipes.parallelCombine !== null;
+		let hasSliding = false;
+		let hasGlobal = false;
+		for (let v = 0; v < this.schedule.length; v++) {
+			if (isSlidingLayer(cfg, this.schedule[v]!.layerIdx)) hasSliding = true;
+			else hasGlobal = true;
+		}
+		const treeChunk = 128;
+		const slideCommitLen = basePos > 0 ? basePos - (W > 0 && basePos + 1 > W ? basePos + 1 - W : 0) : 0;
+		const slideChunkSize = useShared && slideCommitLen > 0 ? kv35TreeSharedChunk(slideCommitLen) : treeChunk;
+		const globalChunkSize = useShared && basePos > 0 ? kv35TreeSharedChunk(basePos) : treeChunk;
+		const slideSpan = hasSliding ? kv35TreeAttnSpan(basePos, width, W, slideChunkSize) : null;
+		const globalSpan = hasGlobal ? kv35TreeAttnSpan(basePos, width, 0, globalChunkSize) : null;
+		const reqChunks = Math.max(1, slideSpan?.totalChunks ?? 0, globalSpan?.totalChunks ?? 0);
+
+		const allocTapBufs = (): Map<number, GPUBuffer> => {
+			const map = new Map<number, GPUBuffer>();
+			const tapBytes = DFLASH_TREE_MAX_WIDTH * cfg.hiddenSize * 4;
+			const created: GPUBuffer[] = [];
+			try {
+				for (const tid of cfg.targetLayerIds) {
+					if (map.has(tid)) continue;
+					const b = this.device.createBuffer({
+						label: `verify_tree_tap_${tid}`,
+						size: tapBytes,
+						usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+					});
+					created.push(b);
+					map.set(tid, b);
+				}
+				return map;
+			} catch (err) {
+				for (const b of created) destroyResourceSafely(b);
+				throw err;
+			}
+		};
+
+		if (cache.tree && cache.tree.maxChunks >= reqChunks) {
+			if (needTapBufs && !cache.tree.tapBufs) {
+				cache.tree.tapBufs = allocTapBufs();
+			}
+			return cache.tree;
+		}
+
+		let maxChunks = 64;
+		while (maxChunks < reqChunks && maxChunks < 65535) {
+			maxChunks = Math.min(65535, maxChunks * 2);
+		}
+		if (maxChunks < reqChunks) {
+			throw new RangeError(`Required tree attention chunks (${reqChunks}) exceeds 65535`);
+		}
+		const alignBytes = this.device.limits.minStorageBufferOffsetAlignment ?? 256;
+		const layout = prefillTreeStageLayout(cfg, this.schedule.length, maxChunks, alignBytes);
+		const maxBind = this.device.limits.maxStorageBufferBindingSize;
+		const maxBuf = this.device.limits.maxBufferSize;
+		for (const [name, sz] of [
+			["kvStage", layout.kvStageBytes],
+			["attnStage", layout.attnStageBytes],
+			["mlpStage", layout.mlpStageBytes],
+			["kv35StagedData", layout.kv35StagedDataBytes],
+			["kv35StagedMeta", layout.kv35StagedMetaBytes],
+			["pm", layout.pmBytes],
+			["pl", layout.plBytes],
+			["po", layout.poBytes],
+		] as const) {
+			if (sz > maxBuf) {
+				throw new RangeError(`verifyTree ${name} (${sz} B) exceeds device maxBufferSize (${maxBuf} B)`);
+			}
+		}
+		for (const [name, sz] of [
+			["pm", layout.pmBytes],
+			["pl", layout.plBytes],
+			["po", layout.poBytes],
+		] as const) {
+			if (sz > maxBind) {
+				throw new RangeError(`verifyTree ${name} (${sz} B) exceeds maxStorageBufferBindingSize (${maxBind} B)`);
+			}
+		}
+
+		this.destroyVerifyTreeCache(cache);
+		const created: GPUBuffer[] = [];
+		const mk = (label: string, size: number, usage: number): GPUBuffer => {
+			const b = this.device.createBuffer({ label, size, usage });
+			created.push(b);
+			return b;
+		};
+		const S = GPUBufferUsage.STORAGE;
+		const U = GPUBufferUsage.UNIFORM;
+		const D = GPUBufferUsage.COPY_DST;
+		const C = GPUBufferUsage.COPY_SRC;
+		const R = GPUBufferUsage.MAP_READ;
+		let tapBufs: Map<number, GPUBuffer> | null = null;
+		const logitsBytes = cache.capT * this.config.unpaddedVocabSize * 4;
+		// Tree attention split-KV output (`po`) is only live during the 48 transformer visits, while `cache.logits`
+		// is only live in the subsequent verify-head pass: alias onto `cache.logits` (sized to max(logitsBytes, poBytes))
+		// whenever it fits inside binding/buffer limits (-6.13 MiB even at 2400+ context, 0-ULP bit-exact).
+		const aliasedBytes = Math.max(logitsBytes, layout.poBytes);
+		const sharedPinned = Boolean(this.sharedVerifyLogitsBuf && cache.logits === this.sharedVerifyLogitsBuf);
+		const aliasPoToLogits =
+			aliasedBytes <= maxBind &&
+			aliasedBytes <= maxBuf &&
+			(!sharedPinned || this.sharedVerifyLogitsBuf!.size >= aliasedBytes);
+		try {
+			let poBuf: GPUBuffer;
+			if (aliasPoToLogits) {
+				if (!cache.logits || cache.logits.size < aliasedBytes) {
+					if (cache.logits && cache.logits !== this.sharedVerifyLogitsBuf) {
+						destroyResourceSafely(cache.logits);
+					}
+					cache.logits = null;
+					cache.headBindGroups.clear();
+					cache.logits =
+						this.sharedVerifyLogitsBuf && this.sharedVerifyLogitsBuf.size >= aliasedBytes
+							? this.sharedVerifyLogitsBuf
+							: this.device.createBuffer({
+									label: "verify_logits",
+									size: aliasedBytes,
+									usage: S | C,
+								});
+				}
+				poBuf = cache.logits;
+			} else {
+				poBuf = mk("verify_tree_po", layout.poBytes, S);
+			}
+			const tr: RealVerifyTreeCache = {
+				maxChunks,
+				layout,
+				kvStage: mk("verify_tree_kv_stage", layout.kvStageBytes, S),
+				attnStage: mk("verify_tree_attn_stage", layout.attnStageBytes, S),
+				mlpStage: mk("verify_tree_mlp_stage", layout.mlpStageBytes, S),
+				kv35StagedData: mk("verify_tree_kv35_data", layout.kv35StagedDataBytes, S),
+				kv35StagedMeta: mk("verify_tree_kv35_meta", layout.kv35StagedMetaBytes, S),
+				pm: mk("verify_tree_pm", layout.pmBytes, S),
+				pl: mk("verify_tree_pl", layout.plBytes, S),
+				po: poBuf,
+				prepSlideU: mk("verify_tree_prep_slide_u", layout.prepUniformBytes, U | D),
+				prepGlobU: mk("verify_tree_prep_glob_u", layout.prepUniformBytes, U | D),
+				attnSlideU: mk("verify_tree_attn_slide_u", layout.attnUniformBytes, U | D),
+				attnGlobU: mk("verify_tree_attn_glob_u", layout.attnUniformBytes, U | D),
+				kvCommitSlideU: mk("verify_tree_kvc_slide_u", layout.kvCommitUniformBytes, U | D),
+				kvCommitGlobU: mk("verify_tree_kvc_glob_u", layout.kvCommitUniformBytes, U | D),
+				cpuTokensBuf: mk("verify_tree_cpu_tokens", DFLASH_TREE_MAX_WIDTH * 4, S | D),
+				cpuParentsBuf: mk("verify_tree_cpu_parents", DFLASH_TREE_MAX_WIDTH * 4, S | D),
+				cpuMetaBuf: mk("verify_tree_cpu_meta", REAL_TREE_META_UNIFORM_BYTES, S | U | D),
+				gpuMetaReadBuf: mk("verify_tree_gpu_meta_read", (DFLASH_TREE_MAX_WIDTH + 1) * 4, D | R),
+				specArgmax1Uni: mk("verify_tree_arg1_u", 16, U | D),
+				argmaxChunkVal: mk("verify_tree_arg_cval", DFLASH_TREE_MAX_WIDTH * SPEC_ARGMAX_CHUNKS * 4, S),
+				argmaxChunkIdx: mk("verify_tree_arg_cidx", DFLASH_TREE_MAX_WIDTH * SPEC_ARGMAX_CHUNKS * 4, S),
+				specArgmax1Bg: null,
+				specArgmax1Logits: null,
+				sampledSpecTreeArgmax1BgCache: new WeakMap(),
+				chooseUni: mk("verify_tree_choose_u", 16, U | D),
+				picksBuf: mk("verify_tree_picks", DFLASH_TREE_MAX_WIDTH * 4, S | D),
+				acceptStateBuf: mk("verify_tree_accept_state", DFLASH_TREE_ACCEPT_STATE_U32S * 4, S | C),
+				acceptReadBuf: mk("verify_tree_accept_read", DFLASH_TREE_ACCEPT_STATE_U32S * 4, D | R),
+				tapBufs: null,
+				chooseBgCache: new WeakMap(),
+			};
+			if (needTapBufs) {
+				tapBufs = allocTapBufs();
+				tr.tapBufs = tapBufs;
+			}
+			cache.tree = tr;
+			return tr;
+		} catch (err) {
+			for (const b of created) destroyResourceSafely(b);
+			if (tapBufs) {
+				for (const b of tapBufs.values()) destroyResourceSafely(b);
+			}
+			throw err;
+		}
+	}
+
+	/**
+	 * Opt-in W <= 8 non-destructive speculative tree verification with single-pass GPU branch selection,
+	 * winning-path KV35 + SConv commit, and optional atomic drafter GPU tree-tap commit.
+	 * Matches `InklingSpecEngine.forwardVerifyTree` input, options, and result semantics.
+	 * Zero overhead when unused: leaves `prefill()`, `verify()`, and `forwardToken()` untouched.
+	 */
+	async forwardVerifyTree(
+		tree: InklingVerifyTreeInput,
+		opts: InklingRealVerifyTreeOptions = {},
+	): Promise<InklingVerifyTreeResult> {
+		this.assertAlive();
+		opts.signal?.throwIfAborted();
+		const turnEnd = opts.turnEndTokenId ?? 0;
+		if (!Number.isInteger(turnEnd) || turnEnd < 0 || turnEnd >= this.config.unpaddedVocabSize || turnEnd > 0x7fffff) {
+			throw new RangeError("Invalid tree turn-end token");
+		}
+		const parsed = validateRealVerifyTreeInput(tree, this.config.unpaddedVocabSize, opts.tokenIdsHint);
+		const W = parsed.width;
+		if (opts.acceptAdaptiveWidth !== undefined && typeof opts.acceptAdaptiveWidth !== "boolean") {
+			throw new TypeError(`Invalid acceptAdaptiveWidth option: ${String(opts.acceptAdaptiveWidth)} (expected boolean)`);
+		}
+		const acceptAdaptiveWidth = opts.acceptAdaptiveWidth === true;
+		if (acceptAdaptiveWidth && parsed.mode === "gpu" && !parsed.tokenIdsHint) {
+			const canReadMetaEarly =
+				typeof parsed.meta.usage !== "number" || (parsed.meta.usage & GPUBufferUsage.COPY_SRC) !== 0;
+			if (!canReadMetaEarly) {
+				throw new RangeError("acceptAdaptiveWidth requires tree.meta to have COPY_SRC usage");
+			}
+		}
+		const gpuTreeTapCommit = opts.gpuTreeTapCommit;
+		const readTaps = opts.readTaps === true;
+		const readLogits = opts.readLogits === true;
+		if (gpuTreeTapCommit && (gpuTreeTapCommit.device !== this.device || readTaps || opts.tapOutputs !== undefined)) {
+			throw new Error("GPU tree tap commit requires a same-device verify without host tap readback or tapOutputs");
+		}
+		if (readTaps && opts.tapOutputs !== undefined) {
+			throw new Error("readTaps cannot be combined with tapOutputs");
+		}
+		const preCommands = opts.preCommandBuffers ? [...opts.preCommandBuffers] : [];
+		const rawTapSnapshot = snapshotCallerTapOutputs(
+			opts.tapOutputs,
+			this.schedule.length,
+			W * this.config.hiddenSize * 4,
+			this.device.limits?.maxStorageBufferBindingSize,
+		);
+		const tapSnapshot = rawTapSnapshot && rawTapSnapshot.size > 0 ? rawTapSnapshot : null;
+
+		return this.runExclusive(async () => {
+			const wallStart = performance.now();
+			const abortSig = asAbortSignal(opts.signal);
+			opts.signal?.throwIfAborted();
+			const sampling = this.sampling;
+			let treeDepths: Uint32Array | null = null;
+			if (sampling && parsed.mode === "cpu") {
+				treeDepths = new Uint32Array(W);
+				for (let r = 1; r < W; r++) {
+					const p = parsed.parents[r]!;
+					treeDepths[r] = treeDepths[p]! + 1;
+				}
+			}
+			if (!this.useBatchedPrefill) {
+				throw new Error("InklingRealEngine.forwardVerifyTree needs the batched prefill path (q3a/q4 dense, kv35_hadamard)");
+			}
+			let initialHost: InklingRealPrefillHost | null = null;
+			let initialMaxCapT: number;
+			if (this.verifyCache) {
+				initialMaxCapT = this.verifyCache.maxCapT;
+			} else {
+				initialHost = this.buildBatchedPrefillHost();
+				initialMaxCapT = initialHost ? InklingRealBatchedPrefill.chooseCapT(initialHost, REAL_PREFILL_MIN_CHUNK) : 0;
+			}
+			if (initialMaxCapT < W) {
+				throw new Error("InklingRealEngine.forwardVerifyTree needs the batched prefill path (q3a/q4 dense, kv35_hadamard)");
+			}
+			if (sampling && parsed.mode === "gpu") {
+				const effCapT =
+					this.verifyCache && this.verifyCache.capT >= W
+						? this.verifyCache.capT
+						: Math.min(initialMaxCapT, 8);
+				const hasSampledTreeHead = Boolean(
+					this.quantizedProjections.has(this.unembedWeight) &&
+					this.q4HeadRows &&
+					this.sampledSpecTreeArgmax1Pipe &&
+					effCapT * this.config.unpaddedVocabSize * 4 <= this.device.limits.maxStorageBufferBindingSize,
+				);
+				if (!hasSampledTreeHead) {
+					throw new Error("Sampled GPU tree verify requires Q4 lm_head; pass a CPU tree or use verify()");
+				}
+			}
+			this.assertCapacity(W);
+
+			const assertExternalTreeBuffersAllowed = (extraCache?: InklingRealEngine["verifyCache"]) => {
+				if (tapSnapshot) this.assertTapOutputsAllowed(tapSnapshot, extraCache);
+				if (parsed.mode === "gpu") {
+					const forbidden = this.collectEngineForbiddenTapBuffers(extraCache);
+					for (const [name, buf] of [
+						["tokens", parsed.tokens],
+						["parents", parsed.parents],
+						["meta", parsed.meta],
+					] as const) {
+						if (forbidden.has(buf)) {
+							throw new RangeError(`tree.${name} buffer must not alias internal engine buffers`);
+						}
+						if (tapSnapshot) {
+							for (const [visitId, tb] of tapSnapshot) {
+								if (tb === buf) {
+									throw new RangeError(`tree.${name} buffer must not alias tapOutputs[${visitId}]`);
+								}
+							}
+						}
+					}
+				}
+			};
+			assertExternalTreeBuffersAllowed();
+			opts.signal?.throwIfAborted();
+
+			let grewGlobal = false;
+			if (this.position + W > this.allocatedGlobalPositions) {
+				await this.ensureGlobalPositions(this.position + W);
+				this.assertAlive();
+				grewGlobal = true;
+				opts.signal?.throwIfAborted();
+			}
+			if (!this.batchedPrefill) {
+				const initHost = (!grewGlobal ? initialHost : null) ?? this.buildBatchedPrefillHost();
+				if (!initHost) {
+					throw new Error("InklingRealEngine.forwardVerifyTree needs the batched prefill path (q3a/q4 dense, kv35_hadamard)");
+				}
+				this.batchedPrefill = new InklingRealBatchedPrefill(initHost);
+				initialHost = initHost;
+			}
+			const prefill = this.batchedPrefill;
+			const H = this.config.hiddenSize;
+			const V = this.config.unpaddedVocabSize;
+			const start = this.position;
+
+			let cache: NonNullable<InklingRealEngine["verifyCache"]> | null = null;
+			let tr: RealVerifyTreeCache | null = null;
+			let logitsReadBuf: GPUBuffer | null = null;
+			const tapReadBufs = new Map<number, GPUBuffer>();
+			let drafterCommitted = false;
+			let submittedCommit = false;
+			let settled = true;
+
+			const rejectedResult = (): InklingVerifyTreeResult => ({
+				completed: false,
+				basePos: start,
+				width: W,
+				winnerRow: 0,
+				winnerMask: 0,
+				accepted: 0,
+				committed: 0,
+				nextAnchor: 0,
+				newPosition: start,
+				emittedTokens: [],
+				gpuMs: null,
+				wallMs: performance.now() - wallStart,
+			});
+
+			const resetTreeState = () => {
+				if (drafterCommitted) {
+					try {
+						gpuTreeTapCommit!.reset();
+					} catch {
+						// Isolate drafter reset errors so target reset still runs and primary errors are preserved.
+					}
+				}
+				try {
+					this.clearState();
+				} catch {
+					this.position = 0;
+				}
+			};
+
+			try {
+				cache = this.ensureVerifyCache(prefill, W, grewGlobal ? null : initialHost, initialMaxCapT);
+				tr = this.ensureVerifyTree(cache, prefill, start, W, Boolean(gpuTreeTapCommit || readTaps));
+				if (tr.acceptReadBuf.mapState !== "unmapped" || tr.gpuMetaReadBuf.mapState !== "unmapped") {
+					throw new Error("A previous forwardVerifyTree readback is still in flight");
+				}
+				assertExternalTreeBuffersAllowed(cache);
+				opts.signal?.throwIfAborted();
+
+				const { host, arena, rows } = cache;
+				const { treePipes } = prefill.ensureTreePipelines(host);
+				const tokensBuf = tr.cpuTokensBuf;
+				let parentsBuf: GPUBuffer;
+				let metaBuf: GPUBuffer;
+				let tokenIds: number[];
+				let effW = W;
+				let copyGpuTokensInCommitEnc = false;
+
+				if (parsed.mode === "cpu") {
+					settled = false;
+					if (preCommands.length > 0) this.device.queue.submit(preCommands);
+					this.device.queue.writeBuffer(tr.cpuTokensBuf, 0, parsed.tokenIds as Uint32Array<ArrayBuffer>);
+					this.device.queue.writeBuffer(tr.cpuParentsBuf, 0, parsed.parents as Uint32Array<ArrayBuffer>);
+					this.device.queue.writeBuffer(tr.cpuMetaBuf, 0, parsed.metaUniform);
+					parentsBuf = tr.cpuParentsBuf;
+					metaBuf = tr.cpuMetaBuf;
+					tokenIds = Array.from(parsed.tokenIds.subarray(0, W));
+				} else {
+					parentsBuf = parsed.parents;
+					metaBuf = parsed.meta;
+					if (parsed.tokenIdsHint) {
+						settled = false;
+						if (preCommands.length > 0) this.device.queue.submit(preCommands);
+						if (W < DFLASH_TREE_MAX_WIDTH) {
+							this.device.queue.writeBuffer(tr.cpuTokensBuf, W * 4, ZERO_TREE_TOKENS_U32.subarray(W));
+						}
+						copyGpuTokensInCommitEnc = true;
+						tokenIds = parsed.tokenIdsHint;
+					} else {
+						const canReadMeta =
+							typeof metaBuf.usage !== "number" || (metaBuf.usage & GPUBufferUsage.COPY_SRC) !== 0;
+						if (W < DFLASH_TREE_MAX_WIDTH) {
+							this.device.queue.writeBuffer(tr.cpuTokensBuf, W * 4, ZERO_TREE_TOKENS_U32.subarray(W));
+						}
+						const readEnc = this.device.createCommandEncoder({ label: "verify_tree_read_gpu_tokens" });
+						readEnc.copyBufferToBuffer(parsed.tokens, 0, tr.cpuTokensBuf, 0, W * 4);
+						readEnc.copyBufferToBuffer(parsed.tokens, 0, tr.gpuMetaReadBuf, 0, W * 4);
+						if (canReadMeta) {
+							readEnc.copyBufferToBuffer(
+								metaBuf,
+								(DFLASH_TREE_META_U32S - 1) * 4,
+								tr.gpuMetaReadBuf,
+								DFLASH_TREE_MAX_WIDTH * 4,
+								4,
+							);
+						}
+						settled = false;
+						this.device.queue.submit([...preCommands, readEnc.finish()]);
+						const raw = await readMappedU32(tr.gpuMetaReadBuf, canReadMeta ? DFLASH_TREE_MAX_WIDTH + 1 : W, abortSig);
+						this.assertAlive();
+						opts.signal?.throwIfAborted();
+						if (canReadMeta) {
+							const metaW = raw[DFLASH_TREE_MAX_WIDTH]!;
+							if (acceptAdaptiveWidth) {
+								if (metaW < 1 || metaW > W) {
+									settled = true;
+									return rejectedResult();
+								}
+								effW = metaW;
+								if (effW < W) {
+									this.device.queue.writeBuffer(tr.cpuTokensBuf, effW * 4, ZERO_TREE_TOKENS_U32.subarray(effW, W));
+								}
+							} else if (metaW !== W) {
+								settled = true;
+								return rejectedResult();
+							}
+						}
+						tokenIds = new Array<number>(effW);
+						for (let i = 0; i < effW; i++) {
+							const tok = raw[i]!;
+							if (tok >= V) {
+								settled = true;
+								return rejectedResult();
+							}
+							tokenIds[i] = tok;
+						}
+					}
+				}
+
+				const finalHidden: PrefillFinalHidden = {
+					outputQuery: this.outputQuery,
+					finalNormF32: this.finalNormF32Buf,
+					out: rows,
+				};
+				const rawActiveTaps = tapSnapshot ?? (gpuTreeTapCommit || readTaps ? tr.tapBufs! : undefined);
+				const activeTapOutputs = rawActiveTaps && rawActiveTaps.size > 0 ? rawActiveTaps : undefined;
+				const treeCtx: PrefillTreeVerifyContext = {
+					metaBuf,
+					kvStage: tr.kvStage,
+					attnStage: tr.attnStage,
+					mlpStage: tr.mlpStage,
+					kv35StagedData: tr.kv35StagedData,
+					kv35StagedMeta: tr.kv35StagedMeta,
+					pm: tr.pm,
+					pl: tr.pl,
+					po: tr.po,
+					maxChunks: tr.maxChunks,
+					prepSlideU: tr.prepSlideU,
+					prepGlobU: tr.prepGlobU,
+					attnSlideU: tr.attnSlideU,
+					attnGlobU: tr.attnGlobU,
+					kvCommitSlideU: tr.kvCommitSlideU,
+					kvCommitGlobU: tr.kvCommitGlobU,
+				};
+
+				await prefill.encodeAndSubmitChunkDemand(host, arena, tokenIds, start, {
+					signal: abortSig,
+					finalHidden,
+					...(activeTapOutputs ? { tapOutputs: activeTapOutputs } : {}),
+					treeCtx,
+				});
+				this.assertAlive();
+				opts.signal?.throwIfAborted();
+
+				const head = this.quantizedProjections.get(this.unembedWeight);
+				const useShXHead = this.smallTFastPath && effW >= 2 && this.q4HeadRowsShX !== null;
+				const usePreview = !sampling && !readLogits && Boolean(this.headPreview?.ready(false));
+				const useBatchPreview =
+					usePreview &&
+					effW >= 2 &&
+					effW <= InklingHeadPreview.MAX_BATCH &&
+					cache.capT * V * 4 <= this.device.limits.maxStorageBufferBindingSize;
+				const headRows =
+					head && (!usePreview || sampling !== null) && cache.capT * V * 4 <= this.device.limits.maxStorageBufferBindingSize
+						? useShXHead
+							? this.q4HeadRowsShX
+							: this.q4HeadRows
+						: null;
+				const canSpecArgmax1 = this.canUseSubgroupSpecArgmax1();
+				const useSampledSpecTreeArgmax1 = Boolean(sampling && this.sampledSpecTreeArgmax1Pipe && head && headRows);
+				let treeSampleCache: NonNullable<NonNullable<InklingRealEngine["verifyCache"]>["sample"]> | null = null;
+				if (sampling) {
+					if (useSampledSpecTreeArgmax1) {
+						this.device.queue.writeBuffer(this.sampledPass1!.params, 0, sampleParams(sampling, start + 1));
+					} else {
+						treeSampleCache = this.ensureVerifySampleCache(cache);
+						for (let r = 0; r < effW; r++) {
+							writeSampleParams(
+								treeSampleCache.staging.buffer,
+								r * treeSampleCache.stride,
+								sampling,
+								start + 1 + treeDepths![r]!,
+							);
+						}
+						this.device.queue.writeBuffer(
+							treeSampleCache.paramsBuf,
+							0,
+							treeSampleCache.staging,
+							0,
+							effW * treeSampleCache.stride,
+						);
+					}
+				}
+
+				this.device.queue.writeBuffer(tr.chooseUni, 0, dflashTreeChooseParams(effW, start, V, SPEC_ARGMAX_CHUNKS, turnEnd));
+				const enc = this.device.createCommandEncoder({ label: "verify_tree_head_choose_commit" });
+				if (copyGpuTokensInCommitEnc && parsed.mode === "gpu") {
+					enc.copyBufferToBuffer(parsed.tokens, 0, tr.cpuTokensBuf, 0, effW * 4);
+				}
+
+				// Neither caller-owned buffer should retain old pairings when the other rotates.
+				let byParents = tr.chooseBgCache.get(metaBuf);
+				if (!byParents) {
+					byParents = new WeakMap();
+					tr.chooseBgCache.set(metaBuf, byParents);
+				}
+				let bindings = byParents.get(parentsBuf);
+				if (!bindings) {
+					bindings = {};
+					byParents.set(parentsBuf, bindings);
+				}
+
+				const encodeChooseAndCommit = (pass: GPUComputePassEncoder) => {
+					let chBg = bindings.choose;
+					if (!chBg) {
+						chBg = this.device.createBindGroup({
+							layout: treePipes.chooseBranch.getBindGroupLayout(0),
+							entries: [
+								{ binding: 0, resource: { buffer: tr!.chooseUni } },
+								{ binding: 1, resource: { buffer: parentsBuf } },
+								{ binding: 2, resource: { buffer: tokensBuf } },
+								{ binding: 3, resource: { buffer: tr!.picksBuf } },
+								{ binding: 4, resource: { buffer: metaBuf } },
+								{ binding: 5, resource: { buffer: tr!.acceptStateBuf } },
+							],
+						});
+						bindings.choose = chBg;
+					}
+					pass.setPipeline(treePipes.chooseBranch);
+					pass.setBindGroup(0, chBg);
+					pass.dispatchWorkgroups(1);
+					prefill.encodeTreeCommit(pass, host, arena, treeCtx, tr!.acceptStateBuf, effW, start, this.allocatedGlobalPositions);
+				};
+
+				if (useBatchPreview) {
+					const logits = (cache.logits ??= this.device.createBuffer({
+						label: "verify_logits",
+						size: cache.capT * V * 4,
+						usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+					}));
+					const pass = enc.beginComputePass({ label: "verify_tree_preview_choose_commit" });
+					this.headPreview!.encodeBatch(pass, effW, rows, logits, tr.picksBuf);
+					encodeChooseAndCommit(pass);
+					pass.end();
+				} else if (head && headRows) {
+					const logits = (cache.logits ??= this.device.createBuffer({
+						label: "verify_logits",
+						size: cache.capT * V * 4,
+						usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+					}));
+					const maxInputs = useShXHead ? Q4_MATVEC_SHX_MAX_INPUTS : Q4_MATVEC_MAX_INPUTS;
+					const headWorkgroups = useShXHead ? this.q4HeadRowsShX!.workgroups : head.workgroups;
+					const bgPrefix = useShXHead ? "shx:" : "";
+
+					const pass = enc.beginComputePass({ label: "verify_tree_head_argmax_choose_commit" });
+					for (let i = 0; i * maxInputs < effW; i++) {
+						const batchRows = Math.min(maxInputs, effW - i * maxInputs);
+						const pipe = headRows.pipe(batchRows);
+						pass.setPipeline(pipe);
+						const bgKey = `${bgPrefix}${i}:${batchRows}`;
+						let bg = cache.headBindGroups.get(bgKey);
+						if (!bg) {
+							const paramsBuf = useShXHead ? this.q4HeadRowsShX!.params(i, batchRows) : this.q4HeadRows!.params(i);
+							bg = this.device.createBindGroup({
+								layout: pipe.getBindGroupLayout(0),
+								entries: [paramsBuf, ...head.weights, rows, logits].map((buffer, binding) => ({
+									binding,
+									resource: { buffer },
+								})),
+							});
+							cache.headBindGroups.set(bgKey, bg);
+						}
+						pass.setBindGroup(0, bg);
+						pass.dispatchWorkgroups(headWorkgroups);
+					}
+
+					if ((!sampling && canSpecArgmax1) || useSampledSpecTreeArgmax1) {
+						this.device.queue.writeBuffer(tr.specArgmax1Uni, 0, specArgmaxParams(effW, V, V));
+						if (useSampledSpecTreeArgmax1) {
+							const pipe = this.sampledSpecTreeArgmax1Pipe!;
+							const params = this.sampledPass1!.params;
+							pass.setPipeline(pipe);
+							let cached = tr.sampledSpecTreeArgmax1BgCache.get(metaBuf);
+							if (!cached || cached.logits !== logits || cached.params !== params) {
+								const bg = this.device.createBindGroup({
+									layout: pipe.getBindGroupLayout(0),
+									entries: [
+										{ binding: 0, resource: { buffer: tr.specArgmax1Uni } },
+										{ binding: 1, resource: { buffer: logits } },
+										{ binding: 2, resource: { buffer: tr.argmaxChunkVal } },
+										{ binding: 3, resource: { buffer: tr.argmaxChunkIdx } },
+										{ binding: 4, resource: { buffer: params } },
+										{ binding: 5, resource: { buffer: metaBuf } },
+									],
+								});
+								cached = { logits, params, bg };
+								tr.sampledSpecTreeArgmax1BgCache.set(metaBuf, cached);
+							}
+							pass.setBindGroup(0, cached.bg);
+						} else {
+							this.specArgmax1Pipe ??= this.device.createComputePipeline({
+								label: "verify_tree_spec_argmax_pass1",
+								layout: "auto",
+								compute: { module: this.device.createShaderModule({ code: SPEC_ARGMAX_PASS1_WGSL }), entryPoint: "main" },
+							});
+							pass.setPipeline(this.specArgmax1Pipe);
+							if (!tr.specArgmax1Bg || tr.specArgmax1Logits !== logits) {
+								tr.specArgmax1Bg = this.device.createBindGroup({
+									layout: this.specArgmax1Pipe.getBindGroupLayout(0),
+									entries: [
+										{ binding: 0, resource: { buffer: tr.specArgmax1Uni } },
+										{ binding: 1, resource: { buffer: logits } },
+										{ binding: 2, resource: { buffer: tr.argmaxChunkVal } },
+										{ binding: 3, resource: { buffer: tr.argmaxChunkIdx } },
+									],
+								});
+								tr.specArgmax1Logits = logits;
+							}
+							pass.setBindGroup(0, tr.specArgmax1Bg);
+						}
+						pass.dispatchWorkgroups(SPEC_ARGMAX_CHUNKS, effW);
+
+						let acBg = bindings.argmax;
+						if (!acBg) {
+							acBg = this.device.createBindGroup({
+								layout: treePipes.argmaxChooseBranch.getBindGroupLayout(0),
+								entries: [
+									{ binding: 0, resource: { buffer: tr.chooseUni } },
+									{ binding: 1, resource: { buffer: tr.argmaxChunkVal } },
+									{ binding: 2, resource: { buffer: tr.argmaxChunkIdx } },
+									{ binding: 3, resource: { buffer: parentsBuf } },
+									{ binding: 4, resource: { buffer: tokensBuf } },
+									{ binding: 5, resource: { buffer: metaBuf } },
+									{ binding: 6, resource: { buffer: tr.acceptStateBuf } },
+								],
+							});
+							bindings.argmax = acBg;
+						}
+						pass.setPipeline(treePipes.argmaxChooseBranch);
+						pass.setBindGroup(0, acBg);
+						pass.dispatchWorkgroups(1);
+
+						prefill.encodeTreeCommit(pass, host, arena, treeCtx, tr.acceptStateBuf, effW, start, this.allocatedGlobalPositions);
+						pass.end();
+					} else {
+						pass.end();
+						for (let r = 0; r < effW; r++) {
+							enc.copyBufferToBuffer(logits, r * V * 4, this.logitsBuf, 0, V * 4);
+							const argmax = enc.beginComputePass();
+							if (treeSampleCache) this.encodeSampledArgmax(argmax, treeSampleCache.pass1BindGroups[r]!);
+							else this.encodeGreedyArgmax(argmax);
+							argmax.end();
+							enc.copyBufferToBuffer(this.argmaxTokenBuf, 0, tr.picksBuf, r * 4, 4);
+						}
+						const commitPass = enc.beginComputePass({ label: "verify_tree_choose_commit" });
+						encodeChooseAndCommit(commitPass);
+						commitPass.end();
+					}
+
+					if (readLogits) {
+						const nBytes = effW * V * 4;
+						logitsReadBuf = this.device.createBuffer({
+							label: "verify_tree_logits_read",
+							size: nBytes,
+							usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+						});
+						enc.copyBufferToBuffer(logits, 0, logitsReadBuf, 0, nBytes);
+					}
+				} else {
+					if (readLogits) {
+						const nBytes = effW * V * 4;
+						logitsReadBuf = this.device.createBuffer({
+							label: "verify_tree_logits_read",
+							size: nBytes,
+							usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+						});
+					}
+					for (let r = 0; r < effW; r++) {
+						enc.copyBufferToBuffer(rows, r * H * 4, this.finalHiddenBuf, 0, H * 4);
+						const hp = enc.beginComputePass();
+						if (treeSampleCache) {
+							this.encodeSampledHead(hp, treeSampleCache.pass1BindGroups[r]!);
+						} else if (readLogits) {
+							if (!this.encodeQuantizedProjection(hp, this.unembedWeight, this.finalHiddenBuf, this.logitsBuf)) {
+								hp.setPipeline(this.bf16Pipes.matvecSoftcap);
+								hp.setBindGroup(
+									0,
+									this.bg(this.bf16Pipes.matvecSoftcap, [
+										[0, this.mvUnembedParamsBuf],
+										[1, this.unembedWeight],
+										[2, this.finalHiddenBuf],
+										[3, this.logitsBuf],
+									]),
+								);
+								hp.dispatchWorkgroups(bf16MatvecWorkgroups(V));
+							}
+							this.encodeGreedyArgmax(hp);
+						} else {
+							this.encodeGreedyHead(hp);
+						}
+						hp.end();
+						enc.copyBufferToBuffer(this.argmaxTokenBuf, 0, tr.picksBuf, r * 4, 4);
+						if (logitsReadBuf) {
+							enc.copyBufferToBuffer(this.logitsBuf, 0, logitsReadBuf, r * V * 4, V * 4);
+						}
+					}
+					const pass = enc.beginComputePass({ label: "verify_tree_choose_commit" });
+					encodeChooseAndCommit(pass);
+					pass.end();
+				}
+
+				enc.copyBufferToBuffer(tr.acceptStateBuf, 0, tr.acceptReadBuf, 0, DFLASH_TREE_ACCEPT_STATE_U32S * 4);
+				if (readTaps && tr.tapBufs) {
+					const nBytes = effW * H * 4;
+					for (const [vid, tb] of tr.tapBufs.entries()) {
+						const rb = this.device.createBuffer({
+							label: `verify_tree_tap_read_${vid}`,
+							size: nBytes,
+							usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+						});
+						tapReadBufs.set(vid, rb);
+						enc.copyBufferToBuffer(tb, 0, rb, 0, nBytes);
+					}
+				}
+
+				const commands: GPUCommandBuffer[] = [enc.finish()];
+				if (gpuTreeTapCommit) {
+					const commitEncoder = this.device.createCommandEncoder({ label: "verify_tree_drafter_commit" });
+					gpuTreeTapCommit.encodeCommitTreeFromGpu(commitEncoder, {
+						tapBufs: tr.tapBufs!,
+						tapIds: this.config.targetLayerIds,
+						width: effW,
+						acceptState: tr.acceptStateBuf,
+						meta: metaBuf,
+					});
+					drafterCommitted = true;
+					try {
+						commands.push(commitEncoder.finish());
+					} catch (error) {
+						try {
+							gpuTreeTapCommit.advanceContext(0);
+							drafterCommitted = false;
+						} catch {
+							resetTreeState();
+						}
+						throw error;
+					}
+				}
+
+				settled = false;
+				submittedCommit = true;
+				this.device.queue.submit(commands);
+
+				// The branch is irrevocably submitted. Finish all reads even on a late stop
+				// so the caller receives the committed tokens and both cursors advance together.
+				const commitSignal = this.destroyAbort.signal;
+				const acceptP = readMappedU32(tr.acceptReadBuf, DFLASH_TREE_ACCEPT_STATE_U32S, commitSignal);
+				const logitsP = logitsReadBuf
+					? awaitMapRead(logitsReadBuf, commitSignal).then(() => {
+							const out = new Float32Array(logitsReadBuf!.getMappedRange()).slice();
+							unmapBufferSafely(logitsReadBuf!);
+							return out;
+						})
+					: Promise.resolve(undefined);
+				const tapEntries = Array.from(tapReadBufs.entries());
+				const tapsP = Promise.all(
+					tapEntries.map(async ([vid, rb]) => {
+						await awaitMapRead(rb, commitSignal);
+						const out = new Float32Array(rb.getMappedRange()).slice();
+						unmapBufferSafely(rb);
+						return [vid, out] as const;
+					}),
+				);
+				const [accRes, logitsRes, tapsRes] = await Promise.allSettled([acceptP, logitsP, tapsP]);
+				this.assertAlive();
+				if (accRes.status === "rejected") throw accRes.reason;
+				const st = accRes.value;
+				const completed = st[0] === effW;
+				const committed = completed ? st[2]! : 0;
+				if (completed && (committed < 1 || committed > effW)) {
+					throw new Error(`Tree verify returned invalid committed count ${committed} for width ${effW}`);
+				}
+				const newPosition = start + committed;
+				// Settle both cursors before reporting optional diagnostic failures.
+				if (drafterCommitted) {
+					gpuTreeTapCommit!.advanceContext(committed);
+					drafterCommitted = false;
+				}
+				this.position = newPosition;
+				settled = true;
+
+				if (logitsRes.status === "rejected") throw logitsRes.reason;
+				if (tapsRes.status === "rejected") throw tapsRes.reason;
+
+				let taps: Map<number, Float32Array> | undefined;
+				if (readTaps) {
+					taps = new Map(tapsRes.value);
+				}
+				return {
+					completed,
+					basePos: start,
+					width: effW,
+					winnerRow: completed ? st[1]! : 0,
+					winnerMask: completed ? st[14]! : 0,
+					accepted: completed ? st[5]! : 0,
+					committed,
+					nextAnchor: completed ? st[3]! : 0,
+					newPosition,
+					emittedTokens: Array.from({ length: committed }, (_, idx) => st[6 + idx]!),
+					gpuMs: null,
+					wallMs: performance.now() - wallStart,
+					...(logitsRes.value !== undefined ? { logits: logitsRes.value } : {}),
+					...(taps !== undefined ? { taps } : {}),
+				};
+			} finally {
+				destroyResourceSafely(logitsReadBuf);
+				for (const rb of tapReadBufs.values()) destroyResourceSafely(rb);
+				if (!settled) {
+					if (submittedCommit) resetTreeState();
+					await drainQueueOnError(this.device, abortSig);
+					this.destroyVerifyCache();
+				} else if (cache) {
+					const arenaToClean = cache.arena;
+					runCleanupSafely(() => prefill.destroyEphemeral(arenaToClean));
+				}
+			}
+		});
+	}
+
+	private collectEngineForbiddenTapBuffers(extraCache?: InklingRealEngine["verifyCache"]): Set<GPUBuffer> {
+		const forbidden = new Set<GPUBuffer>();
+		const add = (buf: GPUBuffer | GpuSliceBinding | null | undefined) => {
+			if (!buf) return;
+			forbidden.add("buffer" in buf ? buf.buffer : buf);
+		};
+		for (const b of this.ownedBuffers) forbidden.add(b);
+		for (const b of this.bankBuffers) forbidden.add(b);
+		for (const vc of this.visitCaches) {
+			add(vc.slotA);
+			add(vc.slotB);
+			add(vc.kConvState);
+			add(vc.vConvState);
+			add(vc.attnConvState);
+			add(vc.mlpConvState);
+		}
+		add(this.attnScratch.m);
+		add(this.attnScratch.l);
+		add(this.attnScratch.o);
+		if (this.q4Embed) {
+			add(this.q4Embed.table.lo4);
+			add(this.q4Embed.table.meta);
+			add(this.q4Embed.params);
+			add(this.q4Embed.ids);
+		}
+		for (const qp of this.quantizedProjections.values()) {
+			add(qp.params);
+			for (const w of qp.weights) forbidden.add(w);
+		}
+		if (this.fusedAttnProjection) {
+			add(this.fusedAttnProjection.paramsSeparate);
+			add(this.fusedAttnProjection.paramsShared);
+			add(this.fusedAttnProjection.output);
+			add(this.fusedAttnProjection.packStaticParams);
+			add(this.fusedAttnProjection.packDynamicParams);
+			for (const ws of this.fusedAttnProjection.weightsByLayer.values()) {
+				for (const w of ws) forbidden.add(w);
+			}
+		}
+		if (this.q3Moe) {
+			add(this.q3Moe.pair);
+			add(this.q3Moe.reduce.params);
+			if (this.q3Moe.kernel === "stream") {
+				add(this.q3Moe.gateUp?.params);
+				add(this.q3Moe.down?.params);
+			} else {
+				add(this.q3Moe.planParams);
+				add(this.q3Moe.gateUpDims);
+				add(this.q3Moe.downDims);
+				add(this.q3Moe.tiles);
+				add(this.q3Moe.indGateUp);
+				add(this.q3Moe.indDown);
+			}
+		}
+		if (this.q25Moe) {
+			add(this.q25Moe.gateUp.params);
+			add(this.q25Moe.down.params);
+		}
+		if (this.cptcMoe) {
+			add(this.cptcMoe.gateUp.params);
+			add(this.cptcMoe.down.params);
+		}
+		add(this.cptcPairLutBuf);
+		add(this.cptcLut4096Buf);
+		add(this.trellisCodebookBuf);
+		if (this.trellisMoe) {
+			add(this.trellisMoe.planU);
+			add(this.trellisMoe.tiles);
+			add(this.trellisMoe.xRotGu);
+			add(this.trellisMoe.zGu);
+			add(this.trellisMoe.xRotDn);
+			add(this.trellisMoe.zDn);
+			add(this.trellisMoe.rotInU);
+			add(this.trellisMoe.guU);
+			add(this.trellisMoe.swiU);
+			add(this.trellisMoe.dnU);
+			add(this.trellisMoe.rotOutU);
+		}
+		for (const lw of this.layers) {
+			if (lw.trellis) {
+				add(lw.trellis.codes);
+				add(lw.trellis.pageTable);
+				add(lw.trellis.meta);
+			}
+		}
+		if (this.headPreview) {
+			for (const b of this.headPreview.buffers) forbidden.add(b);
+		}
+		add(this.headPreviewTableOnlyBuf);
+		add(this.sharedVerifyLogitsBuf);
+		if (this.earlyExpertRun) {
+			add(this.earlyExpertRun.redoSlots);
+			add(this.earlyExpertRun.redoWeights);
+		}
+		const addCache = (c: InklingRealEngine["verifyCache"]) => {
+			if (!c) return;
+			add(c.rows);
+			add(c.picksBuf);
+			add(c.read);
+			add(c.logits);
+			add(c.sample?.paramsBuf);
+			for (const b of c.arena.buffers) forbidden.add(b);
+			for (const b of c.arena.uniforms.values()) forbidden.add(b);
+			if (c.rollback) {
+				add(c.rollback.history);
+				add(c.rollback.saved);
+				add(c.rollback.slotsData);
+				add(c.rollback.slotsMeta);
+				add(c.rollback.params);
+			}
+			if (c.tree) {
+				const tr = c.tree;
+				add(tr.kvStage);
+				add(tr.attnStage);
+				add(tr.mlpStage);
+				add(tr.kv35StagedData);
+				add(tr.kv35StagedMeta);
+				add(tr.pm);
+				add(tr.pl);
+				add(tr.po);
+				add(tr.prepSlideU);
+				add(tr.prepGlobU);
+				add(tr.attnSlideU);
+				add(tr.attnGlobU);
+				add(tr.kvCommitSlideU);
+				add(tr.kvCommitGlobU);
+				add(tr.cpuTokensBuf);
+				add(tr.cpuParentsBuf);
+				add(tr.cpuMetaBuf);
+				add(tr.gpuMetaReadBuf);
+				add(tr.specArgmax1Uni);
+				add(tr.argmaxChunkVal);
+				add(tr.argmaxChunkIdx);
+				add(tr.chooseUni);
+				add(tr.picksBuf);
+				add(tr.acceptStateBuf);
+				add(tr.acceptReadBuf);
+				if (tr.tapBufs) {
+					for (const tb of tr.tapBufs.values()) add(tb);
+				}
+			}
+		};
+		addCache(this.verifyCache);
+		if (extraCache && extraCache !== this.verifyCache) addCache(extraCache);
+		return forbidden;
+	}
+
+	private assertTapOutputsAllowed(
+		tapOutputs: ReadonlyMap<number, GPUBuffer>,
+		extraCache?: InklingRealEngine["verifyCache"],
+	): void {
+		const forbidden = this.collectEngineForbiddenTapBuffers(extraCache);
+		for (const [visitId, buf] of tapOutputs) {
+			if (forbidden.has(buf)) {
+				throw new RangeError(`tapOutputs[${visitId}] buffer must not alias internal engine buffers`);
+			}
+		}
+	}
+
+	/**
+	 * Reuse or lazily allocate the persistent verify arena and staging buffers sized for `T <= 8 ? 8 : INKLING_VERIFY_MAX_DRAFTS + 1`
+	 * (capped at `maxCapT`). Caching `host` preserves `arena.bindGroupHost === host` so `bgCached()` stays hot across calls.
+	 */
+	private ensureVerifyCache(
+		prefill: InklingRealBatchedPrefill,
+		T: number,
+		prebuiltHost: InklingRealPrefillHost | null,
+		prebuiltMaxCapT: number,
+	): NonNullable<InklingRealEngine["verifyCache"]> {
+		if (this.verifyCache && this.verifyCache.capT >= T) return this.verifyCache;
+		this.destroyVerifyCache();
+		const host = prebuiltHost ?? this.buildBatchedPrefillHost();
+		if (!host) {
+			throw new Error("InklingRealEngine.verify needs the batched prefill path (q3a/q4 dense, kv35_hadamard)");
+		}
+		const maxCapT = prebuiltMaxCapT > 0 ? prebuiltMaxCapT : InklingRealBatchedPrefill.chooseCapT(host, REAL_PREFILL_MIN_CHUNK);
+		if (maxCapT < T) {
+			throw new Error("InklingRealEngine.verify needs the batched prefill path (q3a/q4 dense, kv35_hadamard)");
+		}
+		const capT = Math.min(maxCapT, T <= 8 ? 8 : INKLING_VERIFY_MAX_DRAFTS + 1);
+		const H = this.config.hiddenSize;
+		let rows: GPUBuffer | null = null;
+		let picksBuf: GPUBuffer | null = null;
+		let read: GPUBuffer | null = null;
+		let arena: ReturnType<InklingRealBatchedPrefill["allocateArena"]> | null = null;
+		let headBindGroups: Map<string, GPUBindGroup>;
+		try {
+			rows = this.device.createBuffer({ label: "verify_rows", size: capT * H * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+			picksBuf = this.device.createBuffer({ label: "verify_picks", size: capT * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+			read = this.device.createBuffer({ label: "verify_read", size: capT * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+			arena = prefill.allocateArena(host, capT);
+			headBindGroups = new Map();
+		} catch (error) {
+			if (arena) runCleanupSafely(() => prefill.destroyArena(arena!));
+			destroyResourceSafely(rows);
+			destroyResourceSafely(picksBuf);
+			destroyResourceSafely(read);
+			throw error;
+		}
+		const sharedLogits =
+			this.sharedVerifyLogitsBuf && this.sharedVerifyLogitsBuf.size >= capT * this.config.unpaddedVocabSize * 4
+				? this.sharedVerifyLogitsBuf
+				: null;
+		const cache: NonNullable<InklingRealEngine["verifyCache"]> = {
+			prefill,
+			host,
+			maxCapT,
+			capT,
+			rows,
+			picksBuf,
+			read,
+			logits: sharedLogits,
+			headBindGroups,
+			sample: null,
+			arena,
+			rollback: null,
+			tree: null,
+		};
+		this.verifyCache = cache;
+		return cache;
+	}
+
+	/**
+	 * Lazily allocate persistent rollback scratch buffers and cached KV35 slot-copy bind groups on `cache`,
+	 * sized for `cache.capT` so repeated verify calls of any `T <= cache.capT` reuse the exact same buffers.
+	 */
+	private ensureVerifyRollback(
+		cache: NonNullable<InklingRealEngine["verifyCache"]>,
+	): NonNullable<NonNullable<InklingRealEngine["verifyCache"]>["rollback"]> {
+		if (cache.rollback) return cache.rollback;
+		const cfg = this.config;
+		const kvHeads = cfg.numKeyValueHeads;
+		const nKV = kvHeads * cfg.headDim;
+		const rowBytes = [nKV, nKV, cfg.hiddenSize, cfg.hiddenSize].map((c) => c * 4);
+		const visitRowBytes = rowBytes.reduce((a, b) => a + b, 0);
+		const visits = this.schedule.map((step) => {
+			const vc = this.visitCaches[step.cacheIdx]!;
+			return { vc, sliding: step.isSliding, states: [vc.kConvState, vc.vConvState, vc.attnConvState, vc.mlpConvState] };
+		});
+		const sliding = visits.filter((v) => v.sliding).map((v) => v.vc);
+		// Each sliding visit's saved slots start on a fresh 8-slot block, in the same layout as the ring.
+		const tPadMax = Math.ceil(cache.capT / 8) * 8;
+		const align = this.device.limits.minUniformBufferOffsetAlignment;
+		const stride = Math.ceil(32 / align) * align;
+		let history: GPUBuffer | null = null;
+		let saved: GPUBuffer | null = null;
+		let slotsData: GPUBuffer | null = null;
+		let slotsMeta: GPUBuffer | null = null;
+		let params: GPUBuffer | null = null;
+		let paramsData: Uint32Array<ArrayBuffer> | null = null;
+		let saveBindGroups: GPUBindGroup[] = [];
+		let restoreBindGroups: GPUBindGroup[] = [];
+		try {
+			history = this.device.createBuffer({
+				label: "verify_conv_history",
+				size: visits.length * cache.capT * visitRowBytes,
+				usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+			});
+			saved = this.device.createBuffer({
+				label: "verify_conv_saved",
+				size: visits.length * 3 * visitRowBytes,
+				usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+			});
+			if (sliding.length) {
+				slotsData = this.device.createBuffer({
+					label: "verify_slots_data",
+					size: sliding.length * tPadMax * kvHeads * 96,
+					usage: GPUBufferUsage.STORAGE,
+				});
+				slotsMeta = this.device.createBuffer({
+					label: "verify_slots_meta",
+					size: sliding.length * tPadMax * kvHeads * 16,
+					usage: GPUBufferUsage.STORAGE,
+				});
+				params = this.device.createBuffer({
+					label: "verify_slots_params",
+					size: sliding.length * stride,
+					usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+				});
+				paramsData = new Uint32Array((sliding.length * stride) / 4);
+				this.kv35SlotCopyPipe ??= this.device.createComputePipeline({
+					label: "verify_copy_kv35_slots",
+					layout: "auto",
+					compute: { module: this.device.createShaderModule({ code: REAL_PREFILL_COPY_KV35_SLOTS_WGSL }), entryPoint: "main" },
+				});
+				const layout = this.kv35SlotCopyPipe.getBindGroupLayout(0);
+				const scratch = [slotsData, slotsMeta];
+				saveBindGroups = sliding.map((vc, i) => {
+					const entries = [{ buffer: params!, offset: i * stride, size: 32 }, ...[vc.slotA, vc.slotB, ...scratch].map((b) => ({ buffer: b }))];
+					return this.device.createBindGroup({ layout, entries: entries.map((resource, binding) => ({ binding, resource })) });
+				});
+				restoreBindGroups = sliding.map((vc, i) => {
+					const entries = [{ buffer: params!, offset: i * stride, size: 32 }, ...[...scratch, vc.slotA, vc.slotB].map((b) => ({ buffer: b }))];
+					return this.device.createBindGroup({ layout, entries: entries.map((resource, binding) => ({ binding, resource })) });
+				});
+			}
+		} catch (error) {
+			destroyResourceSafely(history);
+			destroyResourceSafely(saved);
+			destroyResourceSafely(slotsData);
+			destroyResourceSafely(slotsMeta);
+			destroyResourceSafely(params);
+			throw error;
+		}
+		const rollback = {
+			rowBytes,
+			visitRowBytes,
+			visits,
+			sliding,
+			tPadMax,
+			stride,
+			history,
+			saved,
+			slotsData,
+			slotsMeta,
+			params,
+			paramsData,
+			saveBindGroups,
+			restoreBindGroups,
+		};
+		cache.rollback = rollback;
+		return rollback;
+	}
+
+	/**
+	 * Submit copies of what a `T`-token verify at `start` overwrites: every visit's conv states, and each sliding visit's
+	 * ring slots for positions `start..start+T-1`. Global KV is indexed by position, so moving the position back undoes it.
+	 */
+	private encodeVerifyRollbackSave(
+		rollback: NonNullable<NonNullable<InklingRealEngine["verifyCache"]>["rollback"]>,
+		T: number,
+		start: number,
+	): void {
+		const kvHeads = this.config.numKeyValueHeads;
+		const W = this.config.slidingWindowSize;
+		const { rowBytes, visitRowBytes, visits, sliding, tPadMax, stride, saved, params, paramsData, saveBindGroups } = rollback;
+		const enc = this.device.createCommandEncoder({ label: "verify_save" });
+		visits.forEach(({ states }, v) => {
+			let off = v * 3 * visitRowBytes;
+			states.forEach((b, k) => {
+				enc.copyBufferToBuffer(b, 0, saved, off, 3 * rowBytes[k]!);
+				off += 3 * rowBytes[k]!;
+			});
+		});
+		if (sliding.length) {
+			const data = paramsData!;
+			const strideWords = stride / 4;
+			for (let i = 0; i < sliding.length; i++) {
+				const base = i * strideWords;
+				data[base] = T;
+				data[base + 1] = kvHeads;
+				data[base + 2] = start;
+				data[base + 3] = W;
+				data[base + 4] = i * tPadMax;
+				data[base + 5] = 0;
+				data[base + 6] = 0;
+				data[base + 7] = 0;
+			}
+			this.device.queue.writeBuffer(params!, 0, data);
+			const pass = enc.beginComputePass({ label: "verify_copy_kv35_slots" });
+			pass.setPipeline(this.kv35SlotCopyPipe!);
+			for (let i = 0; i < sliding.length; i++) {
+				pass.setBindGroup(0, saveBindGroups[i]!);
+				pass.dispatchWorkgroups(T, kvHeads);
+			}
+			pass.end();
+		}
+		this.device.queue.submit([enc.finish()]);
+	}
+
+	/** Rebuild conv states from saved inputs + verify `history` and put back rejected sliding-window ring slots. */
+	private encodeVerifyRollbackRestore(
+		rollback: NonNullable<NonNullable<InklingRealEngine["verifyCache"]>["rollback"]>,
+		T: number,
+		start: number,
+		j: number,
+	): void {
+		const kvHeads = this.config.numKeyValueHeads;
+		const W = this.config.slidingWindowSize;
+		const { rowBytes, visitRowBytes, visits, sliding, tPadMax, stride, history, saved, params, paramsData, restoreBindGroups } = rollback;
+		// Kept conv state = rows j+1..j+3 of [saved 3 rows | inputs 0..T-1].
+		const fromSaved = Math.max(0, 2 - j);
+		const enc = this.device.createCommandEncoder({ label: "verify_rollback" });
+		visits.forEach(({ states }, v) => {
+			let savedOff = v * 3 * visitRowBytes;
+			let histOff = v * T * visitRowBytes;
+			states.forEach((b, k) => {
+				const C = rowBytes[k]!;
+				if (fromSaved) enc.copyBufferToBuffer(saved, savedOff + (j + 1) * C, b, 0, fromSaved * C);
+				enc.copyBufferToBuffer(history, histOff + Math.max(0, j - 2) * C, b, fromSaved * C, (3 - fromSaved) * C);
+				savedOff += 3 * C;
+				histOff += T * C;
+			});
+		});
+		if (sliding.length) {
+			const count = T - 1 - j;
+			const data = paramsData!;
+			const strideWords = stride / 4;
+			for (let i = 0; i < sliding.length; i++) {
+				const base = i * strideWords;
+				data[base] = count;
+				data[base + 1] = kvHeads;
+				data[base + 2] = i * tPadMax + j + 1;
+				data[base + 3] = 0;
+				data[base + 4] = start + j + 1;
+				data[base + 5] = W;
+				data[base + 6] = 0;
+				data[base + 7] = 0;
+			}
+			this.device.queue.writeBuffer(params!, 0, data);
+			const pass = enc.beginComputePass({ label: "verify_copy_kv35_slots" });
+			pass.setPipeline(this.kv35SlotCopyPipe!);
+			for (let i = 0; i < sliding.length; i++) {
+				pass.setBindGroup(0, restoreBindGroups[i]!);
+				pass.dispatchWorkgroups(count, kvHeads);
+			}
+			pass.end();
+		}
+		this.device.queue.submit([enc.finish()]);
+	}
+
+	/** Lazily allocate aligned per-row `SampleParams` uniform slots & bind groups for sampled `verify()`. */
+	private ensureVerifySampleCache(
+		cache: NonNullable<InklingRealEngine["verifyCache"]>,
+	): NonNullable<NonNullable<InklingRealEngine["verifyCache"]>["sample"]> {
+		if (cache.sample) return cache.sample;
+		const sampledPipe = this.sampledPass1?.pipe;
+		if (!sampledPipe) {
+			throw new Error("Sampled verify requires setSampling() to compile sampledPass1 first");
+		}
+		const align = Math.max(SAMPLE_PARAMS_BYTES, this.device.limits.minUniformBufferOffsetAlignment || 256);
+		const stride = Math.ceil(SAMPLE_PARAMS_BYTES / align) * align;
+		const paramsBuf = this.device.createBuffer({
+			label: "verify_sample_params",
+			size: cache.capT * stride,
+			usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+		});
+		const pass1BindGroups: GPUBindGroup[] = [];
+		try {
+			const layout = sampledPipe.getBindGroupLayout(0);
+			for (let r = 0; r < cache.capT; r++) {
+				pass1BindGroups.push(
+					this.device.createBindGroup({
+						layout,
+						entries: [
+							{ binding: 0, resource: { buffer: this.argmaxParamsBuf } },
+							{ binding: 1, resource: { buffer: this.logitsBuf } },
+							{ binding: 2, resource: { buffer: this.argmaxValBuf } },
+							{ binding: 3, resource: { buffer: this.argmaxIdxBuf } },
+							{ binding: 4, resource: { buffer: paramsBuf, offset: r * stride, size: SAMPLE_PARAMS_BYTES } },
+						],
+					}),
+				);
+			}
+		} catch (error) {
+			destroyResourceSafely(paramsBuf);
+			throw error;
+		}
+		cache.sample = {
+			stride,
+			paramsBuf,
+			staging: new Uint8Array(new ArrayBuffer(cache.capT * stride)),
+			pass1BindGroups,
+		};
+		return cache.sample;
+	}
+
+	/** Exact full-vocabulary projection + Gumbel-max sampled argmax on `finalHiddenBuf` into `argmaxTokenBuf`. */
+	private encodeSampledHead(pass: GPUComputePassEncoder, pass1Bg: GPUBindGroup): void {
+		if (!this.encodeQuantizedProjection(pass, this.unembedWeight, this.finalHiddenBuf, this.logitsBuf)) {
+			pass.setPipeline(this.bf16Pipes.matvecSoftcap);
+			pass.setBindGroup(
+				0,
+				this.bg(this.bf16Pipes.matvecSoftcap, [
+					[0, this.mvUnembedParamsBuf],
+					[1, this.unembedWeight],
+					[2, this.finalHiddenBuf],
+					[3, this.logitsBuf],
+				]),
+			);
+			pass.dispatchWorkgroups(bf16MatvecWorkgroups(this.config.unpaddedVocabSize));
+		}
+		this.encodeSampledArgmax(pass, pass1Bg);
+	}
+
+	/** Gumbel-max sampled argmax of `logitsBuf` into `argmaxTokenBuf` using a row-specific `SampleParams` bind group. */
+	private encodeSampledArgmax(pass: GPUComputePassEncoder, pass1Bg: GPUBindGroup): void {
+		pass.setPipeline(this.sampledPass1!.pipe);
+		pass.setBindGroup(0, pass1Bg);
+		pass.dispatchWorkgroups(this.argmaxGroups);
+		pass.setPipeline(this.argmaxPass2Pipe);
+		pass.setBindGroup(
+			0,
+			this.bg(this.argmaxPass2Pipe, [
+				[0, this.argmaxParamsBuf],
+				[1, this.argmaxValBuf],
+				[2, this.argmaxIdxBuf],
+				[3, this.argmaxTokenBuf],
+			]),
+		);
+		pass.dispatchWorkgroups(1);
+	}
+
+	/** Greedy head on `finalHiddenBuf` into `argmaxTokenBuf`, as the decode step encodes it with sampling off. */
+	private encodeGreedyHead(pass: GPUComputePassEncoder): void {
+		if (this.headPreview?.ready(false)) {
+			this.headPreview.encode(pass, false);
+			return;
+		}
+		if (!this.encodeQuantizedProjection(pass, this.unembedWeight, this.finalHiddenBuf, this.logitsBuf)) {
+			pass.setPipeline(this.bf16Pipes.matvecSoftcap);
+			pass.setBindGroup(
+				0,
+				this.bg(this.bf16Pipes.matvecSoftcap, [
+					[0, this.mvUnembedParamsBuf],
+					[1, this.unembedWeight],
+					[2, this.finalHiddenBuf],
+					[3, this.logitsBuf],
+				]),
+			);
+			pass.dispatchWorkgroups(bf16MatvecWorkgroups(this.config.unpaddedVocabSize));
+		}
+		this.encodeGreedyArgmax(pass);
+	}
+
+	/** Greedy argmax of `logitsBuf` into `argmaxTokenBuf`. */
+	private encodeGreedyArgmax(pass: GPUComputePassEncoder): void {
+		pass.setPipeline(this.argmaxPass1Pipe);
+		pass.setBindGroup(
+			0,
+			this.bg(this.argmaxPass1Pipe, [
+				[0, this.argmaxParamsBuf],
+				[1, this.logitsBuf],
+				[2, this.argmaxValBuf],
+				[3, this.argmaxIdxBuf],
+			]),
+		);
+		pass.dispatchWorkgroups(this.argmaxGroups);
+		pass.setPipeline(this.argmaxPass2Pipe);
+		pass.setBindGroup(
+			0,
+			this.bg(this.argmaxPass2Pipe, [
+				[0, this.argmaxParamsBuf],
+				[1, this.argmaxValBuf],
+				[2, this.argmaxIdxBuf],
+				[3, this.argmaxTokenBuf],
+			]),
+		);
+		pass.dispatchWorkgroups(1);
+	}
+
 	/** Decode loop shared by `generate` and `decodeStream`; callers validate and hold the exclusive lock. */
 	private async runDecode(
 		anchor: number,
@@ -3458,10 +7214,11 @@ export class InklingRealEngine {
 		let gpuMs: number | null = this.hasTimestampQuery && this.timeTokens ? 0 : null;
 		let stopReason: InklingDecodeStreamResult["stopReason"] = "length";
 		let predicted: number | null = null;
+		let effectivePipelined = false;
 		const finish = (): InklingDecodeStreamResult => {
 			const wallMs = performance.now() - start;
 			return {
-				tokenIds, fedTokenIds, stopReason, wallMs, gpuMs,
+				tokenIds, fedTokenIds, stopReason, pipelined: effectivePipelined, wallMs, gpuMs,
 				nextAnchor: predicted ?? (tokenIds.length ? tokenIds[tokenIds.length - 1]! : anchor),
 				tokensPerSecond: tokenIds.length && wallMs > 0 ? 1000 * tokenIds.length / wallMs : null,
 			};
@@ -3472,7 +7229,8 @@ export class InklingRealEngine {
 		}
 		// Records one emitted token; true when decoding stops after it.
 		const accept = (step: InklingGpuStepResult): boolean => {
-			if (gpuMs !== null && step.gpuMs !== null) gpuMs += step.gpuMs;
+			// Dynamic experts can skip timestamps even on a timestamp-capable device.
+			gpuMs = gpuMs === null || step.gpuMs === null ? null : gpuMs + step.gpuMs;
 			if (o.signal?.aborted) {
 				stopReason = "aborted";
 				return true;
@@ -3512,12 +7270,13 @@ export class InklingRealEngine {
 		const canPipelineBounded = (): boolean =>
 			this.hasBoundedExperts &&
 			this.boundedIndirectGate &&
+			this.boundedGateStartVisit === 0 &&
 			!this.hasColdProgressiveExperts &&
-			this.q3Kernel === "stream" &&
+			(this.q3Kernel === "stream" || this.moeFormat === "trellis") &&
 			this.ensureExpertGatePair() !== null;
 		if (
 			!o.pipelined ||
-			(this.embedPlacement === "cpu" && !this.usesGpuQ4Embed) ||
+			this.embedsFromCpu ||
 			this.hasColdProgressiveExperts ||
 			(this.hasBoundedExperts && !canPipelineBounded())
 		) {
@@ -3531,10 +7290,14 @@ export class InklingRealEngine {
 						return finish();
 					}
 				}
-				const step = await this.runToken(
-					token,
-					(this.hasBoundedExperts || this.hasColdProgressiveExperts || this.pagedCpuEmbed) && o.signal ? { signal: o.signal } : {},
-				);
+				const step = await this.runToken(token, {
+					signal: this.hasBoundedExperts || this.hasColdProgressiveExperts || this.pagedCpuEmbed ? o.signal : undefined,
+					allowUnfedAbort: true,
+				});
+				if (!step) {
+					stopReason = "aborted";
+					return finish();
+				}
 				fedTokenIds.push(token);
 				predicted = step.nextToken;
 				if (accept(step)) return finish();
@@ -3545,6 +7308,7 @@ export class InklingRealEngine {
 				}
 			}
 		}
+		effectivePipelined = true;
 		if (this.hasBoundedExperts) {
 			// Track 6v: 2-deep pipelined GPU-gated bounded decode. Keeps two gated tokens in flight on
 			// ping-pong gates sharing `slotMapBuf`. If Token N halts on a miss, Token N+1's chained init
@@ -3608,6 +7372,7 @@ export class InklingRealEngine {
 				const signal = drainAfterAbort ? undefined : o.signal;
 				bounded.recordReadback(performance.now() - waitStart);
 				const mapped = await bounded.ensureAndMapDecode(status.missLayer, status.missExperts, { signal });
+				signal?.throwIfAborted();
 				this.device.queue.writeBuffer(this.routerIdsBuf, 0, mapped as Uint32Array<ArrayBuffer>);
 				return (await this.runToken(
 					pending.tokenId,
@@ -3832,14 +7597,25 @@ export class InklingRealEngine {
 		return finish();
 	}
 
-	private async runPrefill(tokens: readonly number[], opts: InklingStepOptions): Promise<InklingGpuStepResult> {
+	private async runPrefill(
+		tokens: readonly number[],
+		opts: InklingStepOptions,
+		gpuChunkTaps: { tapOutputs: Map<number, GPUBuffer>; onChunk: (rows: number, startPos: number) => void | Promise<void> } | null = null,
+	): Promise<InklingGpuStepResult> {
 		if (!tokens.length) throw new RangeError("promptTokens must be non-empty");
 		this.assertCapacity(tokens.length);
 		for (const token of tokens) this.assertToken(token);
+		if (gpuChunkTaps && gpuChunkTaps.tapOutputs.size > 0) {
+			this.assertTapOutputsAllowed(gpuChunkTaps.tapOutputs);
+		}
 		const start = performance.now();
 		opts.signal?.throwIfAborted();
 		if (this.position + tokens.length > this.allocatedGlobalPositions) {
 			await this.ensureGlobalPositions(this.position + tokens.length);
+			opts.signal?.throwIfAborted();
+			if (gpuChunkTaps && gpuChunkTaps.tapOutputs.size > 0) {
+				this.assertTapOutputsAllowed(gpuChunkTaps.tapOutputs);
+			}
 		}
 		if (
 			this.hasColdProgressiveExperts &&
@@ -3853,6 +7629,7 @@ export class InklingRealEngine {
 				if ((error as { name?: unknown } | null)?.name !== "QuotaExceededError") throw error;
 				this.progressiveOpfsQuotaFull = true;
 			}
+			opts.signal?.throwIfAborted();
 		}
 		if (
 			this.pagedCpuEmbed &&
@@ -3860,6 +7637,7 @@ export class InklingRealEngine {
 			this.pagedCpuEmbed.fitsDistinctInCapacity(tokens)
 		) {
 			await this.pagedCpuEmbed.ensureRows(tokens, opts.signal);
+			opts.signal?.throwIfAborted();
 		}
 		// Prompt tokens before the last read nothing back, so their submissions queue back to back: queue order keeps
 		// each step's parameter writes after the previous step's commands. Waiting for the GPU every
@@ -3870,17 +7648,30 @@ export class InklingRealEngine {
 		const prefillPacing = opts.pacing;
 		const prefillGapMs = prefillPacing && prefillPacing.prefillChunkGapMs > 0 ? prefillPacing.prefillChunkGapMs : 0;
 		const prefillSleep = prefillPacing?.sleep ?? sleepAbortable;
-		const requestedPrefillCap =
+		let requestedPrefillCap =
 			prefillPacing?.maxPrefillChunkTokens && prefillPacing.maxPrefillChunkTokens > 0
 				? Math.min(REAL_PREFILL_MAX_CHUNK, Math.floor(prefillPacing.maxPrefillChunkTokens), prefixCount)
 				: Math.min(REAL_PREFILL_MAX_CHUNK, prefixCount);
+		const totalV = this.schedule.length;
+		if (gpuChunkTaps && gpuChunkTaps.tapOutputs.size > 0) {
+			const rowBytes = this.config.hiddenSize * 4;
+			let minTapRows = Infinity;
+			for (const buf of gpuChunkTaps.tapOutputs.values()) {
+				minTapRows = Math.min(minTapRows, Math.floor(buf.size / rowBytes));
+			}
+			const maxBind = this.device.limits?.maxStorageBufferBindingSize;
+			if (typeof maxBind === "number") {
+				minTapRows = Math.min(minTapRows, Math.floor(maxBind / rowBytes));
+			}
+			requestedPrefillCap = Math.min(requestedPrefillCap, minTapRows);
+		}
 		try {
-			if (this.useBatchedPrefill && prefixCount >= REAL_PREFILL_MIN_CHUNK && !opts.profileStages) {
+			if (this.useBatchedPrefill && requestedPrefillCap >= REAL_PREFILL_MIN_CHUNK && !opts.profileStages) {
 				const host = this.buildBatchedPrefillHost();
 				const capT = host ? InklingRealBatchedPrefill.chooseCapT(host, requestedPrefillCap) : 0;
 				if (host && capT >= REAL_PREFILL_MIN_CHUNK) {
 					this.batchedPrefill ??= new InklingRealBatchedPrefill(host);
-					const superT = this.hasBoundedExperts
+					const superT = !gpuChunkTaps && this.hasBoundedExperts
 						? InklingRealBatchedPrefill.chooseBoundedSuperBatchT(
 								host,
 								capT,
@@ -3933,7 +7724,7 @@ export class InklingRealEngine {
 									);
 									this.position += chunk.tokens.length;
 									i += chunk.tokens.length;
-									await this.device.queue.onSubmittedWorkDone();
+									await waitQueueWorkDone(this.device, opts.signal);
 									drainedPosition = this.position;
 									this.batchedPrefill.destroyEphemeral(arena);
 									if (prefillGapMs > 0 && prefixCount - i >= REAL_PREFILL_MIN_CHUNK) {
@@ -3942,18 +7733,24 @@ export class InklingRealEngine {
 								}
 							}
 						} else {
+							const chunkTapOutputs = gpuChunkTaps && gpuChunkTaps.tapOutputs.size > 0 ? gpuChunkTaps.tapOutputs : undefined;
+							const chunkFinalHidden: PrefillFinalHidden | undefined =
+								chunkTapOutputs && chunkTapOutputs.has(totalV)
+									? { outputQuery: this.outputQuery, finalNormF32: this.finalNormF32Buf, out: chunkTapOutputs.get(totalV)! }
+									: undefined;
 							while (prefixCount - i >= REAL_PREFILL_MIN_CHUNK) {
 								opts.signal?.throwIfAborted();
 								const chunkLen = Math.min(capT, prefixCount - i);
+								const chunkStartPos = this.position;
 								const chunkSlice = tokens.slice(i, i + chunkLen);
 								const needsPagedEmbed =
 									this.pagedCpuEmbed !== null && !this.pagedCpuEmbed.hasAllRows(chunkSlice);
 								const needsDemand =
 									this.hasBoundedExperts || this.hasColdProgressiveExperts || needsPagedEmbed;
-								const maxInFlight = needsDemand || prefillGapMs > 0 || capT >= 128 ? 1 : 2;
+								const maxInFlight = needsDemand || prefillGapMs > 0 || capT >= 128 || gpuChunkTaps !== null ? 1 : 2;
 								if (needsDemand) {
 									if (chunksInFlight > 0) {
-										await this.device.queue.onSubmittedWorkDone();
+										await waitQueueWorkDone(this.device, opts.signal);
 										drainedPosition = this.position;
 										this.batchedPrefill.destroyEphemeral(arena);
 										chunksInFlight = 0;
@@ -3962,17 +7759,33 @@ export class InklingRealEngine {
 										host,
 										arena,
 										chunkSlice,
-										this.position,
-										{ signal: opts.signal },
+										chunkStartPos,
+										{
+											signal: opts.signal,
+											...(chunkFinalHidden ? { finalHidden: chunkFinalHidden } : {}),
+											...(chunkTapOutputs ? { tapOutputs: chunkTapOutputs } : {}),
+										},
 									);
 								} else {
-									this.batchedPrefill.encodeAndSubmitChunk(host, arena, chunkSlice, this.position);
+									this.batchedPrefill.encodeAndSubmitChunk(
+										host,
+										arena,
+										chunkSlice,
+										chunkStartPos,
+										chunkFinalHidden,
+										undefined,
+										chunkTapOutputs,
+									);
 								}
 								this.position += chunkLen;
 								i += chunkLen;
 								chunksInFlight++;
+								if (gpuChunkTaps) {
+									await gpuChunkTaps.onChunk(chunkLen, chunkStartPos);
+									opts.signal?.throwIfAborted();
+								}
 								if (chunksInFlight >= maxInFlight || prefixCount - i < REAL_PREFILL_MIN_CHUNK) {
-									await this.device.queue.onSubmittedWorkDone();
+									await waitQueueWorkDone(this.device, opts.signal);
 									drainedPosition = this.position;
 									this.batchedPrefill.destroyEphemeral(arena);
 									chunksInFlight = 0;
@@ -3983,19 +7796,31 @@ export class InklingRealEngine {
 							}
 						}
 					} finally {
-						if (this.position > drainedPosition) {
-							await this.device.queue.onSubmittedWorkDone().catch(() => {});
-							drainedPosition = this.position;
+						try {
+							if (this.position > drainedPosition) {
+								await drainQueueOnError(this.device, opts.signal);
+								drainedPosition = this.position;
+							}
+						} finally {
+							runCleanupSafely(() => this.batchedPrefill?.destroyArena(arena));
 						}
-						this.batchedPrefill.destroyArena(arena);
 					}
 				}
 			}
+			const leftoverOpts: InternalInklingStepOptions = {
+				...(opts.signal ? { signal: opts.signal } : {}),
+				...(gpuChunkTaps && gpuChunkTaps.tapOutputs.size > 0 ? { gpuTapOutputs: gpuChunkTaps.tapOutputs } : {}),
+			};
 			for (; i < prefixCount; i++) {
 				opts.signal?.throwIfAborted();
-				await this.runToken(tokens[i]!, opts.signal ? { signal: opts.signal } : {}, true);
+				const tokenStartPos = this.position;
+				await this.runToken(tokens[i]!, leftoverOpts, true);
+				if (gpuChunkTaps) {
+					await gpuChunkTaps.onChunk(1, tokenStartPos);
+					opts.signal?.throwIfAborted();
+				}
 				if (this.hasBoundedExperts || (i + 1) % PREFILL_SUBMITS_IN_FLIGHT === 0) {
-					await this.device.queue.onSubmittedWorkDone();
+					await waitQueueWorkDone(this.device, opts.signal);
 					drainedPosition = this.position;
 					if (prefillGapMs > 0 && i + 1 < prefixCount) {
 						await prefillSleep(prefillGapMs, opts.signal);
@@ -4003,12 +7828,21 @@ export class InklingRealEngine {
 				}
 			}
 			opts.signal?.throwIfAborted();
-			const last = await this.runToken(tokens[tokens.length - 1]!, opts);
+			const lastStartPos = this.position;
+			const lastOpts: InternalInklingStepOptions =
+				gpuChunkTaps && gpuChunkTaps.tapOutputs.size > 0
+					? { ...opts, gpuTapOutputs: gpuChunkTaps.tapOutputs }
+					: opts;
+			const last = await this.runToken(tokens[tokens.length - 1]!, lastOpts);
+			if (gpuChunkTaps) {
+				await gpuChunkTaps.onChunk(1, lastStartPos);
+			}
+			drainedPosition = this.position;
 			return { ...last, wallMs: performance.now() - start };
 		} catch (error) {
 			if (this.position > drainedPosition) {
-				// Keep the sequence locked until submitted prompt work has settled, even if encoding fails.
-				await this.device.queue.onSubmittedWorkDone().catch(() => {});
+				// Keep the sequence locked until submitted prompt work has settled, without hanging on abort.
+				await drainQueueOnError(this.device, opts.signal);
 			}
 			throw error;
 		}
@@ -4019,7 +7853,7 @@ export class InklingRealEngine {
 			(this.denseFormat !== "q3a" && this.denseFormat !== "q4") ||
 			this.kvFormat !== "kv35_hadamard" ||
 			!this.fusedAttnProjection ||
-			(this.usesGpuQ4Embed && !this.q4Embed)
+			(this.usesGpuQ4Embed && !this.q4Embed && !this.embedsFromCpu)
 		) {
 			return null;
 		}
@@ -4046,23 +7880,35 @@ export class InklingRealEngine {
 			maxBlocks: this.maxAttnResBlocks,
 			boundedExperts: this.boundedExperts,
 			progressiveExperts: this.progressiveExperts,
+			q25Compact19: this.q25Compact19,
+			q25Compact20: this.q25Compact20,
+			cptcCodecs: this.cptcCodecs,
+			cptcPairLutBuf: this.cptcPairLutBuf,
+			cptcLut4096Buf: this.cptcLut4096Buf,
+			trellisConfig: this.trellisConfig,
+			trellisCodebookBuf: this.trellisCodebookBuf,
+			q25SmallTSeqH: this.q25SmallTSeqH,
+			smallTFastPath: this.smallTFastPath,
+			smallTQ3AF16ShX: this.smallTQ3AF16ShX,
+			q25SeqHM2F16ShX: this.q25SeqHM2F16ShX,
 		};
 		return InklingRealBatchedPrefill.isEligible(host) ? host : null;
 	}
 
-	private runToken(tokenId: number, opts: InklingStepOptions): Promise<InklingGpuStepResult>;
-	private runToken(tokenId: number, opts: InklingStepOptions, skipHead: true): Promise<null>;
-	private runToken(tokenId: number, opts: InklingStepOptions, skipHead: false, feedback: true): Promise<InklingGpuStepResult>;
+	private runToken(tokenId: number, opts: InternalInklingStepOptions & { allowUnfedAbort: true }): Promise<InklingGpuStepResult | null>;
+	private runToken(input: number | Float32Array<ArrayBuffer>, opts: InternalInklingStepOptions): Promise<InklingGpuStepResult>;
+	private runToken(input: number | Float32Array<ArrayBuffer>, opts: InternalInklingStepOptions, skipHead: true): Promise<null>;
+	private runToken(tokenId: number, opts: InternalInklingStepOptions, skipHead: false, feedback: true): Promise<InklingGpuStepResult>;
 	private runToken(
-		tokenId: number,
-		opts: InklingStepOptions,
+		input: number | Float32Array<ArrayBuffer>,
+		opts: InternalInklingStepOptions,
 		skipHead: boolean,
 		feedback: boolean,
 		resume: GateResume,
 	): Promise<InklingGpuStepResult | null>;
 	private runToken(
 		tokenId: number,
-		opts: InklingStepOptions,
+		opts: InternalInklingStepOptions,
 		skipHead: false,
 		feedback: boolean,
 		resume: null,
@@ -4076,17 +7922,20 @@ export class InklingRealEngine {
 	 * the previous step has finished writing it), so consecutive steps need no CPU round trip in between.
 	 */
 	private async runToken(
-		tokenId: number,
-		opts: InklingStepOptions,
+		input: number | Float32Array<ArrayBuffer>,
+		opts: InternalInklingStepOptions & { allowUnfedAbort?: true },
 		skipHead = false,
 		feedback = false,
 		resume: GateResume | null = null,
 		pipelinedGate: GatedPipelineAttempt | null = null,
 	): Promise<InklingGpuStepResult | null> {
 		this.assertAlive();
-		if (feedback && this.embedPlacement === "cpu" && !this.usesGpuQ4Embed) throw new Error("CPU embedding requires a CPU token ID; GPU feedback is unavailable");
+		if (feedback && this.embedsFromCpu) throw new Error("CPU embedding requires a CPU token ID; GPU feedback is unavailable");
 		const cfg = this.config;
 		const H = cfg.hiddenSize;
+		const totalV = logicalVisits(cfg);
+		const gpuTapOutputs = opts.gpuTapOutputs;
+		const needFinalGpuTap = gpuTapOutputs !== undefined && gpuTapOutputs.has(totalV);
 		const nQ = cfg.numAttentionHeads * cfg.headDim;
 		const nKV = cfg.numKeyValueHeads * cfg.headDim;
 		const nR = cfg.numAttentionHeads * cfg.dRel;
@@ -4096,14 +7945,24 @@ export class InklingRealEngine {
 		const numLoop = cfg.loopEnd - cfg.loopStart;
 		const R = cfg.gateRank;
 
-		if (!feedback) this.assertToken(tokenId);
+		const embedding = typeof input === "number" ? null : input;
+		const tokenId = typeof input === "number" ? input : -1;
+		if (!feedback && !embedding) this.assertToken(tokenId);
 		this.assertCapacity(1);
 		if (this.position + 1 > this.allocatedGlobalPositions) await this.ensureGlobalPositions(this.position + 1);
-		if (this.pagedCpuEmbed && !resume && !feedback) {
+		if (resume || embedding) opts.signal?.throwIfAborted();
+		if (this.pagedCpuEmbed && !resume && !feedback && !embedding) {
 			if (this.pagedCpuEmbed.hasRow(tokenId)) {
 				this.pagedCpuEmbed.recordSyncHits(1);
 			} else {
-				await this.pagedCpuEmbed.ensureRows([tokenId], opts.signal);
+				try {
+					await this.pagedCpuEmbed.ensureRows([tokenId], opts.signal);
+					opts.signal?.throwIfAborted();
+				} catch (error) {
+					// Only this row read precedes all model writes. A later stop can leave partial KV even at the same position.
+					if (opts.allowUnfedAbort && opts.signal?.aborted && Object.is(error, opts.signal.reason)) return null;
+					throw error;
+				}
 			}
 		}
 		const pos = this.position;
@@ -4114,7 +7973,7 @@ export class InklingRealEngine {
 
 		// 1. Update dynamic per-step uniform buffers ONCE before command encoding (zero hazards!)
 		// With feedback, only hiddenSize matters here; the token id is copied from argmaxTokenBuf on the GPU below.
-		this.device.queue.writeBuffer(this.embedParamsBuf, 0, bf16EmbedParams(feedback ? 0 : tokenId, H));
+		if (!embedding) this.device.queue.writeBuffer(this.embedParamsBuf, 0, bf16EmbedParams(feedback ? 0 : tokenId, H));
 		// This step's head picks the token at position pos + 1.
 		const sampled = !skipHead && this.sampling ? this.sampledPass1! : null;
 		if (sampled) this.device.queue.writeBuffer(sampled.params, 0, sampleParams(this.sampling!, pos + 1));
@@ -4137,52 +7996,66 @@ export class InklingRealEngine {
 					logNFloor: cfg.logScalingNFloor,
 				}),
 			);
-			this.device.queue.writeBuffer(
-				uniforms.attn,
-				0,
-				inklingAttentionParams(
-					{
-						seqLen,
-						window: isSliding ? cfg.slidingWindowSize : 0,
-						ring,
-						relExtent: isSliding ? cfg.slidingWindowSize : cfg.relExtent,
-						useSink: true,
-						useGate: true,
-					},
-					cfg.numKeyValueHeads,
-					CHUNK,
-				),
-			);
+			const attnStep = {
+				seqLen,
+				window: isSliding ? cfg.slidingWindowSize : 0,
+				ring,
+				relExtent: isSliding ? cfg.slidingWindowSize : cfg.relExtent,
+				useSink: true,
+				useGate: true,
+			};
+			const longScan = !isSliding && seqLen >= KV35_LONG_SCAN_MIN_POSITIONS ? this.kv35LongScan : null;
+			if (longScan) {
+				const { params } = kv35MultiAttnParams([attnStep], {
+					kvHeads: cfg.numKeyValueHeads,
+					numHeads: cfg.numAttentionHeads,
+					qStride: cfg.numAttentionHeads * cfg.headDim,
+					rStride: cfg.numAttentionHeads * cfg.dRel,
+					outStride: cfg.numAttentionHeads * cfg.headDim,
+					gateStride: cfg.numAttentionHeads * cfg.headDim,
+					chunkFor: kv35SharedChunk,
+				});
+				this.device.queue.writeBuffer(longScan.params, 0, params);
+			} else {
+				this.device.queue.writeBuffer(uniforms.attn, 0, inklingAttentionParams(attnStep, cfg.numKeyValueHeads, CHUNK));
+			}
 		}
 
 		const dynamicExperts = this.hasColdProgressiveExperts || this.hasBoundedExperts;
-		// Track 6e/6v: gate capped layers on the GPU. K-step experts issue their own indirect dispatches, so they keep readbacks.
-		const gate = pipelinedGate
-			? pipelinedGate.gate
-			: resume || (this.boundedIndirectGate && this.hasBoundedExperts && !this.hasColdProgressiveExperts && this.q3Kernel === "stream")
-				? this.ensureExpertGate()
-				: null;
-		// A resumed attempt re-encodes the token but drops every dispatch up to the halted visit's experts, which already ran.
+		// Track 6e/6v: gate capped layers on the GPU (streaming experts and K=1 trellis direct tiles; Q3/Q25 kstep still use GPU-written indirects).
+		const gateFrom = this.boundedIndirectGate && this.hasBoundedExperts && !this.hasColdProgressiveExperts && (this.q3Kernel === "stream" || this.moeFormat === "trellis")
+			? this.boundedGateStartVisit : -1;
+		let gate = pipelinedGate?.gate ?? (resume || gateFrom === 0 ? this.ensureExpertGate() : null);
+		// Walk the schedule to rebuild block indices, but only encode from the halted visit's experts onward.
 		let resumeSkipping = gate !== null && resume !== null;
 		let gateBegun = false;
 		let gatedPass: GPUComputePassEncoder | null = null;
 		let indirectDispatches = 0;
-		if (gate) {
-			// Primary gate owns `slotMapBuf`; chained gates share it and see 0 writes on unchanged slot tables.
-			this.syncDirtyGateSlots(this.expertGate!, this.boundedExperts!);
-		}
-		// Optional GPU timestamp query around the full 48-visit token pass
+		// Optional GPU timestamp query & per-token staging readbacks (freed in finally on every exit path).
 		let tsQuerySet: GPUQuerySet | null = null;
 		let tsResolveBuf: GPUBuffer | null = null;
 		let tsReadBuf: GPUBuffer | null = null;
+		let tokRead: GPUBuffer | null = null;
+		let earlyTapRead: GPUBuffer | null = null;
+		const onFinalTap = !skipHead && !pipelinedGate ? opts.onFinalTap : undefined;
+		if (onFinalTap !== undefined && typeof onFinalTap !== "function") {
+			throw new TypeError("onFinalTap must be a function");
+		}
+		const willUseHeadPreview = !dynamicExperts && !gate && !opts.readLogits && Boolean(this.headPreview?.ready(sampled !== null));
+		const maySplitFinalTap = onFinalTap !== undefined && !willUseHeadPreview;
+		// Detailed results share a mapping. Numeric keys identify the original tap visits.
+		type OutputField = { key: "token" | "logits" | "finalTap" | number; offset: number; bytes: number };
+		const outputReads = new Map<GPUBuffer, OutputField[]>();
 		const profileStages = !skipHead && !dynamicExperts && this.hasTimestampQuery && opts.profileStages === true;
 		const chunks = Math.floor(this.serialSubmitChunks);
 		const splitEvery = !skipHead && !feedback && !profileStages && !dynamicExperts && chunks > 1 ? Math.ceil(this.schedule.length / Math.min(chunks, this.schedule.length)) : 0;
+		const splitPassTimestamps = Boolean(splitEvery) || maySplitFinalTap;
 		let submits = 1;
 		const stageOrder: InklingGpuStage[] = [];
-		// At most eight profiled compute passes per visit, plus embedding and output.
-		const queryCount = profileStages ? 2 * (this.schedule.length * 8 + 2) : 2;
+		// At most eight profiled compute passes per visit, plus embedding and up to two output passes when splitting final tap.
+		const queryCount = profileStages ? 2 * (this.schedule.length * 8 + (maySplitFinalTap ? 3 : 2)) : 2;
 		if (profileStages && queryCount > 4096) throw new RangeError("Too many stages for WebGPU timestamp queries");
+		try {
 		if (!skipHead && !dynamicExperts && this.hasTimestampQuery && (this.timeTokens || profileStages)) {
 			tsQuerySet = this.device.createQuerySet({ type: "timestamp", count: queryCount });
 			tsResolveBuf = this.device.createBuffer({
@@ -4195,9 +8068,9 @@ export class InklingRealEngine {
 			});
 		}
 
-		let enc = this.device.createCommandEncoder();
+		let enc = this.device.createCommandEncoder({ label: "real_decode" });
 		if (feedback) enc.copyBufferToBuffer(this.argmaxTokenBuf, 0, this.embedParamsBuf, 0, 4);
-		const q4e = this.q4Embed;
+		const q4e = embedding ? null : this.q4Embed;
 		if (q4e) {
 			if (feedback) enc.copyBufferToBuffer(this.argmaxTokenBuf, 0, q4e.ids, 0, 4);
 			else this.device.queue.writeBuffer(q4e.ids, 0, new Uint32Array([tokenId]));
@@ -4231,43 +8104,84 @@ export class InklingRealEngine {
 		const needsLayerResolution = (layerIdx: number): boolean =>
 			(this.boundedExperts?.needsResolution(layerIdx) ?? false) ||
 			(this.progressiveExperts?.hasColdExperts(layerIdx) ?? false);
-		const flushAndEnsureLayerExperts = async (layerIdx: number): Promise<void> => {
+		/** Returns the picks whose experts still have to run, or null for all of them. */
+		const flushAndEnsureLayerExperts = async (layerIdx: number, earlyLw?: GpuLayerResources): Promise<number[] | null> => {
 			const useBounded = this.boundedExperts?.needsResolution(layerIdx) ?? false;
 			const useProgressive = !useBounded && (this.progressiveExperts?.hasColdExperts(layerIdx) ?? false);
-			if (!useBounded && !useProgressive) return;
+			if (!useBounded && !useProgressive) return null;
 			endSharedPass();
 			const readBuf = this.routerIdsReadBuf!;
 			const rbStart = useBounded ? performance.now() : 0;
 			enc.copyBufferToBuffer(this.routerIdsBuf, 0, readBuf, 0, topK * 4);
 			this.device.queue.submit([enc.finish()]);
 			submits++;
-			await readBuf.mapAsync(GPUMapMode.READ);
-			let picked: Uint32Array;
-			try {
-				picked = new Uint32Array(readBuf.getMappedRange()).slice(0, topK);
-			} finally {
-				readBuf.unmap();
+			const picksRead = readMappedU32(readBuf, topK, opts.signal);
+			const early = useBounded && earlyLw ? this.ensureEarlyExperts() : null;
+			if (early) {
+				// A submission of its own, so the picks still arrive as soon as the router is done.
+				const earlyEnc = this.device.createCommandEncoder({ label: "real_decode_early_experts" });
+				const pass = earlyEnc.beginComputePass();
+				pass.setPipeline(early.pipe);
+				pass.setBindGroup(0, this.bg(early.pipe, [[0, early.currentRow(layerIdx)], [1, this.routerIdsBuf]]));
+				pass.dispatchWorkgroups(1);
+				dispatches++;
+				encodeExperts(pass, earlyLw!);
+				pass.end();
+				this.device.queue.submit([earlyEnc.finish()]);
+				submits++;
 			}
+			const picked = await picksRead;
+			let redo: number[] | null = null;
+			let mapped: Uint32Array<ArrayBuffer> | null = null;
 			if (useBounded) {
 				this.boundedExperts!.recordReadback(performance.now() - rbStart);
-				const mapped = await this.boundedExperts!.ensureAndMapDecode(layerIdx, picked, { signal: opts.signal });
-				this.device.queue.writeBuffer(this.routerIdsBuf, 0, mapped as Uint32Array<ArrayBuffer>);
+				if (early) redo = early.notRun(layerIdx, picked);
+				mapped = (await this.boundedExperts!.ensureAndMapDecode(layerIdx, picked, { signal: opts.signal })) as Uint32Array<ArrayBuffer>;
+				opts.signal?.throwIfAborted();
 			} else {
 				await this.progressiveExperts!.ensureExperts(layerIdx, picked, { signal: opts.signal });
+				opts.signal?.throwIfAborted();
 			}
-			enc = this.device.createCommandEncoder();
+			enc = this.device.createCommandEncoder({ label: "real_decode" });
+			if (redo && redo.length * 2 <= topK) {
+				for (const i of redo) {
+					this.device.queue.writeBuffer(early!.redoSlots, i * REDO_STRIDE, mapped!, i, 1);
+					enc.copyBufferToBuffer(this.routerWtsBuf, i * 4, early!.redoWeights, i * REDO_STRIDE, 4);
+				}
+				return redo;
+			}
+			if (mapped) this.device.queue.writeBuffer(this.routerIdsBuf, 0, mapped);
+			return null;
 		};
-		// Track 6e replacement for flushAndEnsureLayerExperts: no readback, the GPU checks the experts and halts on a miss.
-		const gateVisitExperts = (v: number, layerIdx: number) => {
+		// A direct prefix can evict experts used again in the loop. Sync the slot map after those
+		// uploads and encode the initializer in the submission that consumes its indirect bounds.
+		const beginGate = (pass: GPUComputePassEncoder, g: BoundedIndirectGate) => {
+			if (!gateBegun) {
+				this.syncDirtyGateSlots(this.expertGate!, this.boundedExperts!);
+				if (pipelinedGate?.chainFrom) g.beginChainedSubmission(pass, pipelinedGate.chainFrom);
+				else g.beginSubmission(pass);
+				gateBegun = true;
+				dispatches++;
+			}
+			gatedPass = wrapGated(pass, g);
+		};
+		const needsExpertReadback = (v: number, layerIdx: number): boolean => {
 			if (resumeSkipping) {
 				// The CPU already loaded this visit's experts and wrote their slots into routerIdsBuf.
 				if (v === resume!.visit) resumeSkipping = false;
-				return;
+				return false;
 			}
-			if (!this.boundedExperts!.needsResolution(layerIdx)) return;
+			if (!needsLayerResolution(layerIdx)) return false;
+			if (!gate) {
+				if (gateFrom <= 0 || v < gateFrom) return true;
+				gate = this.ensureExpertGate();
+				if (!gate) return true;
+				beginGate(sharedPass!, gate); // the router just ran in this pass
+			}
 			dispatchCompute(() => {}); // opens the shared pass if this visit has none yet
-			gate!.encodeExpertGate(sharedPass!, v, layerIdx);
+			gate.encodeExpertGate(sharedPass!, v, layerIdx);
 			dispatches++;
+			return false;
 		};
 		// After the first gate, every dispatch reads its workgroup counts from the gate's indirect buffer.
 		// Pre-bind hot pass methods once per pass so dispatch/pipeline/bindGroup calls allocate nothing.
@@ -4299,44 +8213,34 @@ export class InklingRealEngine {
 			endSharedPass();
 			this.device.queue.submit([enc.finish()]);
 			submits++;
-			enc = this.device.createCommandEncoder();
+			enc = this.device.createCommandEncoder({ label: "real_decode" });
 		};
 		const dispatchCompute = (
 			fn: (pass: GPUComputePassEncoder, nextStage: (stage: InklingGpuStage) => GPUComputePassEncoder) => void,
 			tsStart = false,
 			tsEnd = false,
 		) => {
+			if (resumeSkipping) return;
 			if (!profileStages) {
 				if (!sharedPass) {
 					const desc: GPUComputePassDescriptor = {};
 					if (tsQuerySet && !tokenTimed) {
 						// A split token begins in its first pass and ends in its last (each later pass rewrites index 1).
-						desc.timestampWrites = splitEvery
+						desc.timestampWrites = splitPassTimestamps
 							? { querySet: tsQuerySet, beginningOfPassWriteIndex: 0 }
 							: { querySet: tsQuerySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 };
 						tokenTimed = true;
-					} else if (tsQuerySet && splitEvery) {
+					} else if (tsQuerySet && splitPassTimestamps) {
 						desc.timestampWrites = { querySet: tsQuerySet, endOfPassWriteIndex: 1 };
 					}
 					passes++;
 					sharedPass = enc.beginComputePass(desc);
-					if (gate) {
-						if (!gateBegun) {
-							if (pipelinedGate?.chainFrom) {
-								gate.beginChainedSubmission(sharedPass, pipelinedGate.chainFrom);
-							} else {
-								gate.beginSubmission(sharedPass);
-							}
-							gateBegun = true;
-							dispatches++;
-						}
-						gatedPass = wrapGated(sharedPass, gate);
-					}
+					if (gate) beginGate(sharedPass, gate);
 				}
 				const pass = gatedPass ?? sharedPass;
 				const ablate = this.debugAblateStages;
-				if (resumeSkipping || (ablate && ablate.size > 0)) {
-					const gated = gateDispatches(pass, () => resumeSkipping || (ablate?.has(stage) ?? false));
+				if (ablate && ablate.size > 0) {
+					const gated = gateDispatches(pass, () => ablate.has(stage));
 					fn(gated, (next) => {
 						stage = next;
 						return gated;
@@ -4381,7 +8285,10 @@ export class InklingRealEngine {
 
 		// Step 0: Embed gather + embed_norm -> xCurBuf
 		// Serial CPU decode submits each write before this token's pass and after the preceding token's submission.
-		if (this.cpuEmbedUploader && !resume) this.cpuEmbedUploader.uploadAndEncode([tokenId], this.xTmpBuf);
+		if (!resume) {
+			if (embedding) this.device.queue.writeBuffer(this.xTmpBuf, 0, embedding);
+			else this.cpuEmbedUploader?.uploadAndEncode([tokenId], this.xTmpBuf);
+		}
 		dispatchCompute((pass) => {
 			if (q4e) {
 				pass.setPipeline(q4e.pipe);
@@ -4389,7 +8296,7 @@ export class InklingRealEngine {
 				pass.dispatchWorkgroups(...q4EmbedGatherWorkgroups(H, 1));
 				dispatches++;
 			}
-			if (this.embedWeight) {
+			if (this.embedWeight && !embedding) {
 				pass.setPipeline(this.bf16Pipes.embed);
 				pass.setBindGroup(
 					0,
@@ -4432,47 +8339,154 @@ export class InklingRealEngine {
 			});
 		};
 		const copyH = (src: GPUBuffer, srcOff: number, dst: GPUBuffer, dstOff: number) => copyBytes(src, srcOff, dst, dstOff, H * 4);
+		// Uncached bind group so caller-owned tap buffers are never retained in `this.bindGroupCache`,
+		// and bound to `[0, H * 4)` so multi-row caller buffers stay within `maxStorageBufferBindingSize`.
+		const copyHToCallerTap = (src: GPUBuffer, dst: GPUBuffer) => {
+			if (resumeSkipping) return;
+			const encode = (pass: GPUComputePassEncoder) => {
+				pass.setPipeline(this.copyFillPipe);
+				pass.setBindGroup(
+					0,
+					this.device.createBindGroup({
+						layout: this.copyFillPipe.getBindGroupLayout(0),
+						entries: [
+							{ binding: 0, resource: { buffer: this.getCopyFillUniform(H * 4, 0, 0, false) } },
+							{ binding: 1, resource: { buffer: src } },
+							{ binding: 2, resource: { buffer: dst, offset: 0, size: H * 4 } },
+						],
+					}),
+				);
+				pass.dispatchWorkgroups(Math.ceil((H * 4) / 16 / 64));
+				dispatches++;
+			};
+			if (profileStages) {
+				passes++;
+				const pass = enc.beginComputePass();
+				encode(pass);
+				pass.end();
+				return;
+			}
+			dispatchCompute(encode);
+		};
 
-		const encodeExperts = (pass: GPUComputePassEncoder, lw: GpuLayerResources) => {
+		/** Run the experts of all picks, or only of `redo` (streaming Q3/Q25 kernels). The next step adds up all 8 outputs. */
+		const encodeExperts = (pass: GPUComputePassEncoder, lw: GpuLayerResources, redo: number[] | null = null) => {
 			const q3 = this.q3Moe;
 			if (q3) {
+				// A redo is one small dispatch per pick, with only that pick's part of each buffer bound. i = -1 is all picks at once.
+				const part = (buffer: GPUBuffer, i: number, bytes: number) => (i < 0 ? buffer : { buffer, offset: i * bytes, size: bytes });
+				const slots = (i: number) => (i < 0 ? this.routerIdsBuf : part(this.earlyExpertRun!.redoSlots, i, REDO_STRIDE));
+				const weights = (i: number) => (i < 0 ? this.routerWtsBuf : part(this.earlyExpertRun!.redoWeights, i, REDO_STRIDE));
+				const stream = (kernel: { pipe: GPUComputePipeline; wgX: number; wgY: number }, entries: (i: number) => BindGroupEntry[]) => {
+					pass.setPipeline(kernel.pipe);
+					for (const i of redo ?? [-1]) {
+						pass.setBindGroup(0, this.bg(kernel.pipe, entries(i)));
+						pass.dispatchWorkgroups(kernel.wgX, i < 0 ? kernel.wgY : 1);
+						dispatches++;
+					}
+				};
 				const q25 = this.q25Moe;
 				if (lw.expertFormat === "q25") {
 					if (!q25 || !lw.q25W13 || !lw.q25W2) throw new Error("Missing Q25_G64 expert weights");
-					pass.setPipeline(q25.gateUp.pipe);
-					pass.setBindGroup(0, this.bg(q25.gateUp.pipe, [
-						[0, lw.q25W13.packed], [1, lw.q25W13.scales], [2, this.mlpInBuf], [3, this.moeActBuf], [4, q25.gateUp.params],
-						[5, this.routerIdsBuf],
+					const w13 = lw.q25W13;
+					const w2 = lw.q25W2;
+					stream(q25.gateUp, (i) => [
+						[0, w13.packed], [1, w13.scales], [2, this.mlpInBuf], [3, part(this.moeActBuf, i, I * 4)], [4, q25.gateUp.params],
+						[5, slots(i)],
+					]);
+					stream(q25.down, (i) => [
+						[0, w2.packed], [1, w2.scales], [2, part(this.moeActBuf, i, I * 4)], [3, part(q3.pair, i, H * 4)], [4, q25.down.params],
+						[5, slots(i)], [6, weights(i)],
+					]);
+				} else if (lw.expertFormat === "cptc") {
+					const cptc = this.cptcMoe;
+					if (!cptc || !lw.cptcW13 || !lw.cptcW2) throw new Error("Missing CPTC expert weights");
+					if (cptc.usesPairLut && !this.cptcPairLutBuf) throw new Error("Missing CPTC pair LUT buffer");
+					if (cptc.usesLut4096 && !this.cptcLut4096Buf) throw new Error("Missing CPTC LUT4096 buffer");
+					const lutBuf = cptc.usesPairLut ? this.cptcPairLutBuf! : cptc.usesLut4096 ? this.cptcLut4096Buf! : null;
+					const w13 = lw.cptcW13;
+					const w2 = lw.cptcW2;
+					stream(cptc.gateUp, (i) => {
+						const entries: BindGroupEntry[] = [
+							[0, w13.packed], [1, w13.scales], [2, this.mlpInBuf], [3, part(this.moeActBuf, i, I * 4)], [4, cptc.gateUp.params],
+							[5, slots(i)],
+						];
+						if (lutBuf) entries.push([6, lutBuf]);
+						return entries;
+					});
+					stream(cptc.down, (i) => {
+						const entries: BindGroupEntry[] = [
+							[0, w2.packed], [1, w2.scales], [2, part(this.moeActBuf, i, I * 4)], [3, part(q3.pair, i, H * 4)], [4, cptc.down.params],
+							[5, slots(i)], [6, weights(i)],
+						];
+						if (lutBuf) entries.push([7, lutBuf]);
+						return entries;
+					});
+				} else if (lw.expertFormat === "trellis") {
+					const tm = this.trellisMoe;
+					if (!tm || !lw.trellis || !this.trellisCodebookBuf) throw new Error("Missing trellis expert weights");
+					const tr = lw.trellis;
+					pass.setPipeline(tm.buildTiles);
+					pass.setBindGroup(0, this.bg(tm.buildTiles, [
+						[0, tm.planU], [1, this.routerIdsBuf], [2, tm.tiles],
 					]));
-					pass.dispatchWorkgroups(q25.gateUp.wgX, q25.gateUp.wgY);
-					dispatches++;
-					pass.setPipeline(q25.down.pipe);
-					pass.setBindGroup(0, this.bg(q25.down.pipe, [
-						[0, lw.q25W2.packed], [1, lw.q25W2.scales], [2, this.moeActBuf], [3, q3.pair], [4, q25.down.params],
-						[5, this.routerIdsBuf], [6, this.routerWtsBuf],
+					pass.dispatchWorkgroups(1);
+					pass.setPipeline(tm.pipes.rotInGu);
+					pass.setBindGroup(0, this.bg(tm.pipes.rotInGu, [
+						[0, tm.rotInU], [1, this.mlpInBuf], [2, this.routerIdsBuf], [3, tr.meta], [4, tm.xRotGu],
 					]));
-					pass.dispatchWorkgroups(q25.down.wgX, q25.down.wgY);
-					dispatches++;
+					pass.dispatchWorkgroups(this.config.hiddenSize / 768, topK, 2);
+					const guEntries: BindGroupEntry[] = [
+						[0, tr.codes], [1, tr.pageTable], [2, tr.meta], [3, this.trellisCodebookBuf],
+						[4, tm.xRotGu], [5, tm.zGu], [6, tm.guU], [7, tm.tiles],
+					];
+					pass.setPipeline(tm.pipes.matvecFastM2);
+					pass.setBindGroup(0, this.bg(tm.pipes.matvecFastM2, guEntries));
+					pass.dispatchWorkgroups(tm.wgXGu, topK);
+					if (tr.hasRareGu ?? tr.hasRareFormats !== false) {
+						pass.setPipeline(tm.pipes.matvecRareM2);
+						pass.setBindGroup(0, this.bg(tm.pipes.matvecRareM2, guEntries));
+						pass.dispatchWorkgroups(tm.wgXGu, topK);
+						dispatches++;
+					}
+					pass.setPipeline(tm.pipes.swigluRotDn);
+					pass.setBindGroup(0, this.bg(tm.pipes.swigluRotDn, [
+						[0, tm.swiU], [1, tm.zGu], [2, this.routerIdsBuf], [3, tr.meta], [4, tm.xRotDn],
+					]));
+					pass.dispatchWorkgroups(this.config.intermediateSize / 384, topK);
+					const dnEntries: BindGroupEntry[] = [
+						[0, tr.codes], [1, tr.pageTable], [2, tr.meta], [3, this.trellisCodebookBuf],
+						[4, tm.xRotDn], [5, tm.zDn], [6, tm.dnU], [7, tm.tiles],
+					];
+					pass.setPipeline(tm.pipes.matvecFastM2);
+					pass.setBindGroup(0, this.bg(tm.pipes.matvecFastM2, dnEntries));
+					pass.dispatchWorkgroups(tm.wgXDn, topK);
+					if (tr.hasRareDn ?? tr.hasRareFormats !== false) {
+						pass.setPipeline(tm.pipes.matvecRareM2);
+						pass.setBindGroup(0, this.bg(tm.pipes.matvecRareM2, dnEntries));
+						pass.dispatchWorkgroups(tm.wgXDn, topK);
+						dispatches++;
+					}
+					pass.setPipeline(tm.pipes.rotOutDn);
+					pass.setBindGroup(0, this.bg(tm.pipes.rotOutDn, [
+						[0, tm.rotOutU], [1, tm.zDn], [2, this.routerIdsBuf], [3, this.routerWtsBuf], [4, tr.meta], [5, q3.pair],
+					]));
+					pass.dispatchWorkgroups(this.config.hiddenSize / 768, topK);
+					dispatches += 6;
 				} else if (!lw.q3W13 || !lw.q3W2) {
 					throw new Error("Missing Q3_G64 expert weights");
 				} else if (q3.kernel === "stream") {
 					if (!q3.gateUp || !q3.down) throw new Error("Missing Q3_G64 expert pipelines");
 					const w13 = lw.q3W13;
 					const w2 = lw.q3W2;
-					pass.setPipeline(q3.gateUp.pipe);
-					pass.setBindGroup(0, this.bg(q3.gateUp.pipe, [
-						[0, w13.lo], [1, w13.hi], [2, w13.scales], [3, this.mlpInBuf], [4, this.moeActBuf], [5, q3.gateUp.params],
-						[6, this.routerIdsBuf],
-					]));
-					pass.dispatchWorkgroups(q3.gateUp.wgX, q3.gateUp.wgY);
-					dispatches++;
-					pass.setPipeline(q3.down.pipe);
-					pass.setBindGroup(0, this.bg(q3.down.pipe, [
-						[0, w2.lo], [1, w2.hi], [2, w2.scales], [3, this.moeActBuf], [4, q3.pair], [5, q3.down.params],
-						[6, this.routerIdsBuf], [7, this.routerWtsBuf],
-					]));
-					pass.dispatchWorkgroups(q3.down.wgX, q3.down.wgY);
-					dispatches++;
+					stream(q3.gateUp, (i) => [
+						[0, w13.lo], [1, w13.hi], [2, w13.scales], [3, this.mlpInBuf], [4, part(this.moeActBuf, i, I * 4)], [5, q3.gateUp!.params],
+						[6, slots(i)],
+					]);
+					stream(q3.down, (i) => [
+						[0, w2.lo], [1, w2.hi], [2, w2.scales], [3, part(this.moeActBuf, i, I * 4)], [4, part(q3.pair, i, H * 4)], [5, q3.down!.params],
+						[6, slots(i)], [7, weights(i)],
+					]);
 				} else {
 					const w13 = lw.q3W13;
 					const w2 = lw.q3W2;
@@ -4601,6 +8615,8 @@ export class InklingRealEngine {
 				if (opts.captureTaps && this.tapScratchBufs.has(step.visit)) {
 					copyH(this.xCurBuf, 0, this.tapScratchBufs.get(step.visit)!, 0);
 				}
+				const gpuTapBuf = gpuTapOutputs?.get(step.visit);
+				if (gpuTapBuf) copyHToCallerTap(this.xCurBuf, gpuTapBuf);
 
 				const lw = this.layers[step.layerIdx]!;
 				const vc = this.visitCaches[step.cacheIdx]!;
@@ -4671,16 +8687,8 @@ export class InklingRealEngine {
 					: qInSlice;
 
 				stage = "attention";
-				const { chunks } = inklingAttentionSpan(
-					{
-						seqLen,
-						window: step.isSliding ? cfg.slidingWindowSize : 0,
-						ring: step.isSliding ? cfg.slidingWindowSize : 0,
-					},
-					CHUNK,
-				);
 				const { prep: prepCall, sdpa } = this.attentionEncodersFor(step, vc, lw);
-				const attnCall = (pass: GPUComputePassEncoder) => sdpa(pass, chunks);
+				const attnCall = (pass: GPUComputePassEncoder) => sdpa(pass, seqLen);
 
 				dispatchCompute((pass) => {
 					const mv = (params: GPUBuffer, w: GpuSliceBinding, x: GpuSliceBinding | GPUBuffer, y: GpuSliceBinding | GPUBuffer, rows: number) => {
@@ -4924,17 +8932,18 @@ export class InklingRealEngine {
 					pass.dispatchWorkgroups(1);
 					dispatches++;
 				});
-				if (gate) gateVisitExperts(v, step.layerIdx);
-				else if (needsLayerResolution(step.layerIdx)) {
-					await flushAndEnsureLayerExperts(step.layerIdx);
+				let redo: number[] | null = null;
+				if (needsExpertReadback(v, step.layerIdx)) {
+					redo = await flushAndEnsureLayerExperts(step.layerIdx, lw);
+					opts.signal?.throwIfAborted();
 				}
 				stage = "experts";
+				const nextStep = this.schedule[v + 1];
+				const nextIsPassTransition = nextStep !== undefined && nextStep.passIdx > prevPassIdx;
 				dispatchCompute((pass, nextStage) => {
-					encodeExperts(pass, lw);
+					if (!redo || redo.length > 0) encodeExperts(pass, lw, redo);
 
 					pass = nextStage("mlpConvolution");
-					const nextStep = this.schedule[v + 1];
-					const nextIsPassTransition = nextStep !== undefined && nextStep.passIdx > prevPassIdx;
 					if (nextStep !== undefined && !nextIsPassTransition) {
 						const nextLw = this.layers[nextStep.layerIdx]!;
 						const nextIsMsgPass = nextStep.loopOffset >= 0;
@@ -5010,14 +9019,11 @@ export class InklingRealEngine {
 						pass.dispatchWorkgroups(Math.ceil((H * 4) / 16 / 64));
 						dispatches++;
 
-						numBlocks = numPreBlocks;
-						prevPassIdx = nextStep.passIdx;
-
 						pass = nextStage("attentionInput");
 						const nextLw = this.layers[nextStep.layerIdx]!;
 						const nextIsMsgPass = nextStep.loopOffset >= 0;
 						const nextQ = nextLw.isSliding ? 1 : 3;
-						const resetTailU = this.getFusedTailUniform(numBlocks, nextQ, !nextIsMsgPass, false, true);
+						const resetTailU = this.getFusedTailUniform(numPreBlocks, nextQ, !nextIsMsgPass, false, true);
 						pass.setPipeline(tailPipe!);
 						pass.setBindGroup(0, this.bg(tailPipe!, [
 							[0, resetTailU],
@@ -5032,7 +9038,7 @@ export class InklingRealEngine {
 						]));
 						pass.dispatchWorkgroups(1);
 						dispatches++;
-					} else if (skipHead) {
+					} else if (skipHead && !needFinalGpuTap) {
 						pass.setPipeline(this.bf16Pipes.staticSconv);
 						pass.setBindGroup(
 							0,
@@ -5065,6 +9071,11 @@ export class InklingRealEngine {
 						dispatches++;
 					}
 				});
+				// Loop transitions still advance the CPU schedule when a resume skips this pass.
+				if (nextIsPassTransition) {
+					numBlocks = numPreBlocks;
+					prevPassIdx = nextStep.passIdx;
+				}
 			}
 		} else {
 		// Execute all 48 logical layer visits (baseline path for runtime A/B or ineligible geometry)
@@ -5109,6 +9120,8 @@ export class InklingRealEngine {
 			if (opts.captureTaps && this.tapScratchBufs.has(step.visit)) {
 				copyH(this.xCurBuf, 0, this.tapScratchBufs.get(step.visit)!, 0);
 			}
+			const gpuTapBuf = gpuTapOutputs?.get(step.visit);
+			if (gpuTapBuf) copyHToCallerTap(this.xCurBuf, gpuTapBuf);
 
 			const lw = this.layers[step.layerIdx]!;
 			const vc = this.visitCaches[step.cacheIdx]!;
@@ -5231,16 +9244,8 @@ export class InklingRealEngine {
 
 			stage = "attention";
 			// 2 & 3. Attention projections + KV short convolutions + prep + SDPA + O-proj + attn_sconv
-			const { chunks } = inklingAttentionSpan(
-				{
-					seqLen,
-					window: step.isSliding ? cfg.slidingWindowSize : 0,
-					ring: step.isSliding ? cfg.slidingWindowSize : 0,
-				},
-				CHUNK,
-			);
 			const { prep: prepCall, sdpa } = this.attentionEncodersFor(step, vc, lw);
-			const attnCall = (pass: GPUComputePassEncoder) => sdpa(pass, chunks);
+			const attnCall = (pass: GPUComputePassEncoder) => sdpa(pass, seqLen);
 
 			dispatchCompute((pass) => {
 				const mv = (params: GPUBuffer, w: GpuSliceBinding, x: GpuSliceBinding | GPUBuffer, y: GpuSliceBinding | GPUBuffer, rows: number) => {
@@ -5560,9 +9565,9 @@ export class InklingRealEngine {
 				pass.dispatchWorkgroups(1);
 				dispatches++;
 			});
-			if (gate) gateVisitExperts(v, step.layerIdx);
-			else if (needsLayerResolution(step.layerIdx)) {
+			if (needsExpertReadback(v, step.layerIdx)) {
 				await flushAndEnsureLayerExperts(step.layerIdx);
+				opts.signal?.throwIfAborted();
 			}
 			stage = "experts";
 			dispatchCompute((pass, nextStage) => {
@@ -5613,8 +9618,30 @@ export class InklingRealEngine {
 			this.lastTokenIndirectDispatches = (resume ? this.lastTokenIndirectDispatches : 0) + indirectDispatches;
 		};
 
-		// Earlier prompt tokens only need to populate KV and short-conv state.
+		// Earlier prompt tokens only need to populate KV and short-conv state (plus final hidden tap when requested).
 		if (skipHead) {
+			if (needFinalGpuTap) {
+				if (!runFusedVisit) {
+					copyH(this.xCurBuf, 0, this.blocksPoolBuf, numBlocks * H * 4);
+					const finalArU = this.getAttnResUniform(numBlocks + 1, 1, true);
+					dispatchCompute((pass) => {
+						pass.setPipeline(this.bf16Pipes.attnRes);
+						pass.setBindGroup(
+							0,
+							this.bg(this.bf16Pipes.attnRes, [
+								[0, finalArU],
+								[1, this.blocksPoolBuf],
+								[2, this.outputQuery],
+								[3, this.finalNormF32Buf],
+								[4, this.finalHiddenBuf],
+							]),
+						);
+						pass.dispatchWorkgroups(1);
+						dispatches++;
+					});
+				}
+				copyHToCallerTap(this.finalHiddenBuf, gpuTapOutputs!.get(totalV)!);
+			}
 			endSharedPass();
 			finishTokenStats();
 			const finished = enc.finish();
@@ -5622,7 +9649,7 @@ export class InklingRealEngine {
 			this.device.queue.submit([finished]);
 			if (gate) {
 				const settled = await this.settleExpertGate(gate, opts.signal);
-				if (settled.missVisit >= 0) return this.runToken(tokenId, opts, true, false, { visit: settled.missVisit, wallStart });
+				if (settled.missVisit >= 0) return this.runToken(input, opts, true, false, { visit: settled.missVisit, wallStart });
 			}
 			this.position++;
 			return null;
@@ -5634,9 +9661,13 @@ export class InklingRealEngine {
 			copyH(this.xCurBuf, 0, this.blocksPoolBuf, numBlocks * H * 4);
 		}
 		const finalArU = runFusedVisit ? null : this.getAttnResUniform(numBlocks + 1, 1, true);
-		dispatchCompute(
-			(pass) => {
-				if (finalArU) {
+		const useHeadPreview = !gate && !opts.readLogits && Boolean(this.headPreview?.ready(sampled !== null));
+		const splitFinalTap = onFinalTap !== undefined && !gate && !pipelinedGate && !useHeadPreview;
+		const usage = GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ;
+
+		if (splitFinalTap) {
+			if (finalArU) {
+				dispatchCompute((pass) => {
 					pass.setPipeline(this.bf16Pipes.attnRes);
 					pass.setBindGroup(
 						0,
@@ -5650,6 +9681,39 @@ export class InklingRealEngine {
 					);
 					pass.dispatchWorkgroups(1);
 					dispatches++;
+				});
+			}
+			endSharedPass();
+			earlyTapRead = this.device.createBuffer({ size: H * 4, usage });
+			enc.copyBufferToBuffer(this.finalHiddenBuf, 0, earlyTapRead, 0, H * 4);
+			this.device.queue.submit([enc.finish()]);
+			submits++;
+			enc = this.device.createCommandEncoder({ label: "real_decode_output" });
+		}
+
+		dispatchCompute(
+			(pass) => {
+				if (finalArU && !splitFinalTap) {
+					pass.setPipeline(this.bf16Pipes.attnRes);
+					pass.setBindGroup(
+						0,
+						this.bg(this.bf16Pipes.attnRes, [
+							[0, finalArU],
+							[1, this.blocksPoolBuf],
+							[2, this.outputQuery],
+							[3, this.finalNormF32Buf],
+							[4, this.finalHiddenBuf],
+						]),
+					);
+					pass.dispatchWorkgroups(1);
+					dispatches++;
+				}
+
+				// The preview's second step is an indirect dispatch of its own, which gated tokens cannot skip.
+				if (useHeadPreview) {
+					this.headPreview!.encode(pass, sampled !== null);
+					dispatches += InklingHeadPreview.DISPATCHES;
+					return;
 				}
 
 				dispatches++;
@@ -5699,34 +9763,51 @@ export class InklingRealEngine {
 			true,
 		);
 
-		const totalV = logicalVisits(cfg);
-		if (opts.captureTaps && this.tapScratchBufs.has(totalV)) {
+		if (opts.captureTaps && this.tapScratchBufs.has(totalV) && !splitFinalTap) {
 			copyH(this.finalHiddenBuf, 0, this.tapScratchBufs.get(totalV)!, 0);
+		}
+		if (needFinalGpuTap) {
+			copyHToCallerTap(this.finalHiddenBuf, gpuTapOutputs!.get(totalV)!);
 		}
 
 		endSharedPass();
-		// Staging readbacks (4-byte token + optional timestamps/logits/taps).
-		// On gated tokens, `argmaxTokenBuf` rides inside `gate.readbackBuf` (1 mapAsync total, 0 per-token tokRead alloc).
-		const tokRead = gate
-			? null
-			: this.device.createBuffer({ size: 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-		if (tokRead) enc.copyBufferToBuffer(this.argmaxTokenBuf, 0, tokRead, 0, 4);
-
-		let logitsRead: GPUBuffer | null = null;
-		if (opts.readLogits) {
-			logitsRead = this.device.createBuffer({
-				size: cfg.unpaddedVocabSize * 4,
-				usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-			});
-			enc.copyBufferToBuffer(this.logitsBuf, 0, logitsRead, 0, cfg.unpaddedVocabSize * 4);
-		}
-		const tapReads = new Map<number, GPUBuffer>();
+		// The expert gate already returns the token. Preserve the 4-byte ungated decode path.
+		const logitsBytes = opts.readLogits ? cfg.unpaddedVocabSize * 4 : 0;
+		const stagedTaps: Array<[number, GPUBuffer]> = [];
 		if (opts.captureTaps) {
-			for (const [tapV, buf] of this.tapScratchBufs) {
-				const st = this.device.createBuffer({ size: H * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-				enc.copyBufferToBuffer(buf, 0, st, 0, H * 4);
-				tapReads.set(tapV, st);
+			for (const [visit, buf] of this.tapScratchBufs) {
+				if (splitFinalTap && visit === totalV) continue;
+				stagedTaps.push([visit, buf]);
 			}
+		}
+		const needFallbackFinalTap =
+			onFinalTap !== undefined && !splitFinalTap && (!opts.captureTaps || !this.tapScratchBufs.has(totalV));
+		const tapCount = stagedTaps.length + (needFallbackFinalTap ? 1 : 0);
+		if (logitsBytes || tapCount) {
+			const total = (gate ? 0 : 4) + logitsBytes + tapCount * H * 4;
+			// A custom model can fit its fields individually but exceed the limit in aggregate.
+			const together = total <= this.device.limits.maxBufferSize;
+			const previous = resume?.staged?.keys();
+			let dst: GPUBuffer | undefined, offset = 0;
+			const stageOutput = (key: OutputField["key"], src: GPUBuffer, bytes: number) => {
+				if (!dst || !together) {
+					const size = together ? total : bytes;
+					const prior = previous?.next().value;
+					dst = prior?.size === size ? prior : this.device.createBuffer({ size, usage });
+					outputReads.set(dst, []);
+					offset = 0;
+				}
+				outputReads.get(dst)!.push({ key, offset, bytes });
+				enc.copyBufferToBuffer(src, 0, dst, offset, bytes);
+				offset += bytes;
+			};
+			if (!gate) stageOutput("token", this.argmaxTokenBuf, 4);
+			if (logitsBytes) stageOutput("logits", this.logitsBuf, logitsBytes);
+			for (const [visit, buf] of stagedTaps) stageOutput(visit, buf, H * 4);
+			if (needFallbackFinalTap) stageOutput("finalTap", this.finalHiddenBuf, H * 4);
+		} else if (!gate) {
+			tokRead = this.device.createBuffer({ size: 4, usage });
+			enc.copyBufferToBuffer(this.argmaxTokenBuf, 0, tokRead, 0, 4);
 		}
 		if (tsQuerySet && tsResolveBuf && tsReadBuf) {
 			const count = profileStages ? 2 * stageOrder.length : 2;
@@ -5751,23 +9832,86 @@ export class InklingRealEngine {
 		}
 		if (!gate) this.position++;
 
-		try {
-			let nextToken: number;
-			if (gate) {
-				const settled = await this.settleExpertGate(gate, opts.signal);
-				if (settled.missVisit >= 0) return await this.runToken(tokenId, opts, skipHead, feedback, { visit: settled.missVisit, wallStart });
-				this.position++;
-				nextToken = settled.extraToken;
-			} else {
-				await tokRead!.mapAsync(GPUMapMode.READ);
-				nextToken = new Uint32Array(tokRead!.getMappedRange())[0]!;
-				tokRead!.unmap();
+		// When splitting the final tap, start mapping both the body's early final-hidden buffer and the
+		// head's output buffers immediately so the GPU vocabulary projection overlaps CPU callback work.
+		const preStartedMaps = new Map<GPUBuffer, Promise<void>>();
+		const startMapEarly = (buf: GPUBuffer | null) => {
+			if (!buf) return;
+			const p = awaitMapRead(buf, opts.signal);
+			p.catch(() => {});
+			preStartedMaps.set(buf, p);
+		};
+		const settlePreStartedMaps = async () => {
+			if (preStartedMaps.size === 0) return;
+			await Promise.allSettled(preStartedMaps.values());
+			for (const buf of preStartedMaps.keys()) unmapBufferSafely(buf);
+			preStartedMaps.clear();
+		};
+		const awaitBufferMap = (buf: GPUBuffer): Promise<void> => {
+			const existing = preStartedMaps.get(buf);
+			if (existing) {
+				preStartedMaps.delete(buf);
+				return existing;
 			}
+			return awaitMapRead(buf, opts.signal);
+		};
 
-			let gpuMs: number | null = null;
-			let stageGpuMs: InklingGpuStepResult["stageGpuMs"];
-			if (tsReadBuf) {
-				await tsReadBuf.mapAsync(GPUMapMode.READ);
+		let earlyFinalTap: Float32Array | null = null;
+		let callbackError: { has: boolean; error: unknown } = { has: false, error: undefined };
+		if (earlyTapRead) {
+			startMapEarly(earlyTapRead);
+			startMapEarly(tokRead);
+			startMapEarly(tsReadBuf);
+			for (const st of outputReads.keys()) startMapEarly(st);
+			try {
+				await awaitBufferMap(earlyTapRead);
+				try {
+					earlyFinalTap = new Float32Array(earlyTapRead.getMappedRange().slice(0));
+				} finally {
+					unmapBufferSafely(earlyTapRead);
+				}
+				if (!opts.signal?.aborted) {
+					try {
+						onFinalTap!(earlyFinalTap.slice());
+					} catch (err) {
+						callbackError = { has: true, error: err };
+					}
+				}
+			} catch (err) {
+				await settlePreStartedMaps();
+				await drainQueueOnError(this.device, opts.signal);
+				throw err;
+			}
+			if (callbackError.has) {
+				await settlePreStartedMaps();
+				await drainQueueOnError(this.device, opts.signal);
+				throw callbackError.error;
+			}
+		}
+
+		let nextToken = -1;
+		if (gate) {
+			const settled = await this.settleExpertGate(gate, opts.signal);
+			if (settled.missVisit >= 0) {
+				// Status has settled. Reuse the unmapped outputs and await the retry before cleanup.
+				return await this.runToken(input, opts, skipHead, feedback, { visit: settled.missVisit, wallStart, staged: outputReads });
+			}
+			this.position++;
+			nextToken = settled.extraToken;
+		} else if (tokRead) {
+			await awaitBufferMap(tokRead);
+			try {
+				nextToken = new Uint32Array(tokRead.getMappedRange())[0]!;
+			} finally {
+				unmapBufferSafely(tokRead);
+			}
+		}
+
+		let gpuMs: number | null = null;
+		let stageGpuMs: InklingGpuStepResult["stageGpuMs"];
+		if (tsReadBuf) {
+			await awaitBufferMap(tsReadBuf);
+			try {
 				const ts = new BigUint64Array(tsReadBuf.getMappedRange());
 				const elapsed = (start: number, end: number) =>
 					ts[end]! >= ts[start]! ? Number(ts[end]! - ts[start]!) / 1e6 : 0;
@@ -5778,40 +9922,70 @@ export class InklingRealEngine {
 						stageGpuMs[name] = (stageGpuMs[name] ?? 0) + elapsed(2 * i, 2 * i + 1);
 					}
 				}
-				tsReadBuf.unmap();
+			} finally {
+				unmapBufferSafely(tsReadBuf);
 			}
-
-			let logits: Float32Array | null = null;
-			if (logitsRead) {
-				await logitsRead.mapAsync(GPUMapMode.READ);
-				logits = new Float32Array(logitsRead.getMappedRange().slice(0));
-				logitsRead.unmap();
-			}
-
-			const taps = new Map<number, Float32Array>();
-			for (const [tapV, st] of tapReads) {
-				await st.mapAsync(GPUMapMode.READ);
-				taps.set(tapV, new Float32Array(st.getMappedRange().slice(0)));
-				st.unmap();
-			}
-
-			return {
-				tokenId: feedback ? -1 : tokenId,
-				nextToken,
-				gpuMs,
-				...(stageGpuMs ? { stageGpuMs } : {}),
-				wallMs: performance.now() - wallStart,
-				logits,
-				taps,
-			};
-		} finally {
-			tokRead?.destroy();
-			logitsRead?.destroy();
-			for (const st of tapReads.values()) st.destroy();
-			tsReadBuf?.destroy();
-			tsResolveBuf?.destroy();
-			tsQuerySet?.destroy();
 		}
+
+		let logits: Float32Array | null = null;
+		let fallbackFinalTap: Float32Array | null = null;
+		const taps = new Map<number, Float32Array>();
+		for (const [st, fields] of outputReads) {
+			await awaitBufferMap(st);
+			try {
+				// Map at offset zero. Each returned array owns its bytes after unmapping.
+				const data = st.getMappedRange();
+				for (const { key, offset, bytes } of fields) {
+					if (key === "token") nextToken = new Uint32Array(data, offset, 1)[0]!;
+					else if (key === "finalTap") fallbackFinalTap = new Float32Array(data.slice(offset, offset + bytes));
+					else {
+						const values = new Float32Array(data.slice(offset, offset + bytes));
+						if (key === "logits") logits = values;
+						else taps.set(key, values);
+					}
+				}
+			} finally {
+				unmapBufferSafely(st);
+			}
+		}
+		if (earlyFinalTap && opts.captureTaps && this.tapScratchBufs.has(totalV)) {
+			taps.set(totalV, earlyFinalTap);
+		}
+		if (onFinalTap && !splitFinalTap && !opts.signal?.aborted) {
+			const hidden = fallbackFinalTap ?? taps.get(totalV)?.slice() ?? null;
+			if (hidden) onFinalTap(hidden);
+		}
+
+		return {
+			tokenId: feedback ? -1 : tokenId,
+			nextToken,
+			gpuMs,
+			...(stageGpuMs ? { stageGpuMs } : {}),
+			wallMs: performance.now() - wallStart,
+			logits,
+			taps,
+		};
+		} finally {
+			destroyResourceSafely(earlyTapRead);
+			destroyResourceSafely(tokRead);
+			for (const st of outputReads.keys()) {
+				if (!resume?.staged?.has(st)) destroyResourceSafely(st);
+			}
+			destroyResourceSafely(tsReadBuf);
+			destroyResourceSafely(tsResolveBuf);
+			destroyResourceSafely(tsQuerySet);
+		}
+	}
+
+	/** The early expert run for capped layers, created on first use; null when it is off or the expert kernels cannot redo one pick. */
+	private ensureEarlyExperts(): EarlyExperts | null {
+		if (!this.earlyExperts || this.q3Moe?.kernel !== "stream" || this.moeFormat === "trellis") return null;
+		if (!this.earlyExpertRun) {
+			const align = this.device.limits.minStorageBufferOffsetAlignment;
+			if ([REDO_STRIDE, this.config.hiddenSize * 4, this.config.intermediateSize * 4].some((bytes) => bytes % align !== 0)) return null;
+			this.earlyExpertRun = new EarlyExperts(this.device, this.boundedExperts!, this.config.numExpertsPerTok, (bytes) => this.makeStorageBytes(bytes));
+		}
+		return this.earlyExpertRun;
 	}
 
 	/** The Track 6e expert gate, created on first use; null when the schedule or top-k exceeds its fixed buffers. */
@@ -5896,9 +10070,11 @@ export class InklingRealEngine {
 			bounded.recordGpuDecodeHits(this.schedule[hit.visitIdx]!.layerIdx, hit.expertIds);
 		}
 		if (!status.halted) return { missVisit: -1, extraToken: status.extraToken };
+		signal?.throwIfAborted();
 		// Only a halt is a mid-token sync, so readbackCount stays comparable with the readback path.
 		bounded.recordReadback(performance.now() - waitStart);
 		const mapped = await bounded.ensureAndMapDecode(status.missLayer, status.missExperts, { signal });
+		signal?.throwIfAborted();
 		this.device.queue.writeBuffer(this.routerIdsBuf, 0, mapped as Uint32Array<ArrayBuffer>);
 		return { missVisit: status.missVisit, extraToken: status.extraToken };
 	}
@@ -6022,24 +10198,41 @@ export class InklingRealEngine {
 	destroy(): void {
 		if (this.destroyed) return;
 		this.destroyed = true;
-		this.destroyAbort.abort(new DOMException("InklingRealEngine destroyed", "AbortError"));
-		this.stateSnapshots?.destroyAll();
-		this.progressiveExperts?.stop();
+		runCleanupSafely(() => this.destroyAbort.abort(new DOMException("InklingRealEngine destroyed", "AbortError")));
+		runCleanupSafely(() => this.voiceHistory?.retire());
+		this.destroyVerifyCache();
+		const preview = this.headPreview;
+		this.headPreview = null;
+		this.headPreviewTableOnlyBuf = null;
+		this.sharedVerifyLogitsBuf = null;
+		runCleanupSafely(() => preview?.destroy());
+		const snapshots = this.stateSnapshots;
+		this.stateSnapshots = null;
+		runCleanupSafely(() => snapshots?.destroyAll());
+		const prog = this.progressiveExperts;
 		this.progressiveExperts = null;
-		this.boundedExperts?.stop();
+		runCleanupSafely(() => prog?.stop());
+		const bounded = this.boundedExperts;
 		this.boundedExperts = null;
-		this.expertGate2?.destroy();
+		runCleanupSafely(() => bounded?.stop());
+		const gate2 = this.expertGate2;
 		this.expertGate2 = null;
-		this.expertGate?.destroy();
+		runCleanupSafely(() => gate2?.destroy());
+		const gate1 = this.expertGate;
 		this.expertGate = null;
 		this.gateSyncedVersions = null;
-		this.cpuEmbedUploader?.destroy();
+		runCleanupSafely(() => gate1?.destroy());
+		const cpuUp = this.cpuEmbedUploader;
 		this.cpuEmbedUploader = null;
-		this.pagedCpuEmbed?.destroy();
+		runCleanupSafely(() => cpuUp?.destroy());
+		const paged = this.pagedCpuEmbed;
 		this.pagedCpuEmbed = null;
-		for (const b of this.ownedBuffers) b.destroy();
-		this.ownedBuffers.length = 0;
+		runCleanupSafely(() => paged?.destroy());
+		const owned = this.ownedBuffers.splice(0, this.ownedBuffers.length);
+		for (const b of owned) destroyResourceSafely(b);
 		this.bindGroupCache.clear();
+		this.attentionEncoders.clear();
+		this.q3RequantUniforms.clear();
 	}
 
 	// ---- Internal Helpers ----
@@ -6048,15 +10241,31 @@ export class InklingRealEngine {
 		this.assertIdle();
 		this.busy = true;
 		const prog = this.progressiveExperts;
-		if (prog?.pauseGpuUploads) prog.pauseGpuUploads();
-		else prog?.pauseBackground();
+		const uploads = this.boundedExperts?.backgroundUploads;
+		let paused = false;
 		try {
-			if (this.q4EmbedReady) await this.q4EmbedReady;
+			uploads?.pause();
+			if (prog?.pauseGpuUploads) {
+				prog.pauseGpuUploads();
+				paused = true;
+			} else if (prog) {
+				prog.pauseBackground();
+				paused = true;
+			}
+			if (this.q4EmbedReady) {
+				await this.q4EmbedReady;
+				this.assertAlive();
+			}
 			return await run();
 		} finally {
-			if (prog?.resumeGpuUploads) prog.resumeGpuUploads();
-			else prog?.resumeBackground();
 			this.busy = false;
+			uploads?.resume();
+			if (paused && !this.destroyed && prog) {
+				runCleanupSafely(() => {
+					if (prog.resumeGpuUploads) prog.resumeGpuUploads();
+					else prog.resumeBackground();
+				});
+			}
 		}
 	}
 
@@ -6082,7 +10291,7 @@ export class InklingRealEngine {
 			}
 			return buffers;
 		} catch (error) {
-			for (const buffer of buffers) buffer.destroy();
+			for (const buffer of buffers) destroyResourceSafely(buffer);
 			throw error;
 		}
 	}
@@ -6106,13 +10315,30 @@ export class InklingRealEngine {
 		return { m: m!, l: l!, o: o! };
 	}
 
+	private nextAllocatedGlobalPositions(required: number): number {
+		let next = this.allocatedGlobalPositions;
+		const maxStep = this.boundedExperts ? KV_GROWTH_STEP_POSITIONS_BOUNDED : KV_GROWTH_STEP_POSITIONS;
+		while (next < required) {
+			const step = Math.min(next, maxStep, this.maxGlobalPositions - next);
+			if (step <= 0) break;
+			next += step;
+		}
+		return next;
+	}
+
 	/**
 	 * Grow every global KV visit to hold `required` positions. Visits are resized one at a time (allocate, copy, wait,
 	 * free the old pair), so growing needs one visit's new pair on top of the cache, not a second copy of all of it.
 	 */
 	private async ensureGlobalPositions(required: number): Promise<void> {
+		this.assertAlive();
+		if (!Number.isSafeInteger(required) || required < 0 || required > this.maxGlobalPositions) {
+			throw new RangeError(`InklingRealEngine: required global positions (${required}) must be in 0..${this.maxGlobalPositions}`);
+		}
 		if (required <= this.allocatedGlobalPositions) return;
+		if (this.voiceHistory) throw new RangeError("Finish the voice history pair before growing the KV cache");
 		while (required > this.allocatedGlobalPositions) {
+			this.assertAlive();
 			if (!this.globalGrowth) {
 				this.globalGrowthEpoch++;
 				this.globalGrowth = this.growGlobalPositions(required);
@@ -6128,11 +10354,14 @@ export class InklingRealEngine {
 
 	private async growGlobalPositions(required: number): Promise<void> {
 		const current = this.allocatedGlobalPositions;
-		let next = current;
-		while (next < required) next += Math.min(next, KV_GROWTH_STEP_POSITIONS, this.maxGlobalPositions - next);
+		const next = this.nextAllocatedGlobalPositions(required);
 		const maxChunks = Math.max(1, Math.ceil(Math.max(this.config.slidingWindowSize, next) / CHUNK));
 		const visits = this.schedule.filter((step) => !step.isSliding).map((step) => this.visitCaches[step.cacheIdx]!);
-		const destroyScratch = (s: { m: GPUBuffer; l: GPUBuffer; o: GPUBuffer }) => [s.m, s.l, s.o].forEach((b) => b.destroy());
+		const destroyScratch = (s: { m: GPUBuffer; l: GPUBuffer; o: GPUBuffer }) => {
+			destroyResourceSafely(s.m);
+			destroyResourceSafely(s.l);
+			destroyResourceSafely(s.o);
+		};
 		let scratch: { m: GPUBuffer; l: GPUBuffer; o: GPUBuffer } | undefined;
 		let grown = 0;
 		try {
@@ -6151,6 +10380,7 @@ export class InklingRealEngine {
 			}
 			throw kvGrowthError(error, rollbackError, next);
 		} finally {
+			this.destroyVerifyCache();
 			this.attentionEncoders.clear();
 			this.bindGroupCache.clear();
 		}
@@ -6158,63 +10388,110 @@ export class InklingRealEngine {
 		for (let i = this.ownedBuffers.length - 1; i >= 0; i--) {
 			if (retired.includes(this.ownedBuffers[i]!)) this.ownedBuffers.splice(i, 1);
 		}
-		retired.forEach((b) => b.destroy());
 		this.attnScratch = scratch;
 		this.ownedBuffers.push(scratch.m, scratch.l, scratch.o);
 		this.allocatedGlobalPositions = next;
+		for (const b of retired) destroyResourceSafely(b);
 	}
 
 	/** Replace one global visit's KV pair with a pair for `slots` positions, keeping the positions both sizes hold. */
 	private async resizeVisitKv(vc: GpuVisitCacheResources, slots: number): Promise<void> {
+		const destroyPair = (pair: [GPUBuffer, GPUBuffer]): void => {
+			for (const buffer of pair) destroyResourceSafely(buffer);
+		};
 		const pair = await this.inGpuErrorScopes(() => {
 			const made = this.makeKvBuffers(slots);
-			const enc = this.device.createCommandEncoder();
-			enc.copyBufferToBuffer(vc.slotA, 0, made[0], 0, Math.min(vc.slotA.size, made[0].size));
-			enc.copyBufferToBuffer(vc.slotB, 0, made[1], 0, Math.min(vc.slotB.size, made[1].size));
-			this.device.queue.submit([enc.finish()]);
-			return made;
-		}, (made) => made.forEach((b) => b.destroy()));
-		for (const [old, fresh] of [[vc.slotA, pair[0]], [vc.slotB, pair[1]]] as const) {
+			try {
+				const enc = this.device.createCommandEncoder({ label: "real_kv_resize" });
+				enc.copyBufferToBuffer(vc.slotA, 0, made[0], 0, Math.min(vc.slotA.size, made[0].size));
+				enc.copyBufferToBuffer(vc.slotB, 0, made[1], 0, Math.min(vc.slotB.size, made[1].size));
+				this.device.queue.submit([enc.finish()]);
+				return made;
+			} catch (error) {
+				destroyPair(made);
+				throw error;
+			}
+		}, destroyPair);
+		const oldA = vc.slotA;
+		const oldB = vc.slotB;
+		for (const [old, fresh] of [[oldA, pair[0]], [oldB, pair[1]]] as const) {
 			const at = this.ownedBuffers.indexOf(old);
 			if (at >= 0) this.ownedBuffers[at] = fresh;
 			else this.ownedBuffers.push(fresh);
-			old.destroy();
 		}
 		vc.slotA = pair[0];
 		vc.slotB = pair[1];
 		vc.slots = slots;
+		this.destroyVerifyCache();
+		this.attentionEncoders.clear();
+		this.bindGroupCache.clear();
+		destroyResourceSafely(oldA);
+		destroyResourceSafely(oldB);
 	}
 
 	/** Run `build` inside out-of-memory and validation scopes and wait for the GPU; on any error, `undo` what it made. */
 	private async inGpuErrorScopes<T>(build: () => T, undo: (made: T) => void): Promise<T> {
-		this.device.pushErrorScope("validation");
-		this.device.pushErrorScope("out-of-memory");
+		let pushedScopes = 0;
 		let made: T | undefined;
 		let failure: unknown;
 		try {
+			this.device.pushErrorScope("validation");
+			pushedScopes++;
+			this.device.pushErrorScope("out-of-memory");
+			pushedScopes++;
 			made = build();
 		} catch (error) {
 			failure = error;
 		}
-		try {
-			const [outOfMemoryError, validationError] = await Promise.all([
-				this.device.popErrorScope(),
-				this.device.popErrorScope(),
-				this.device.queue.onSubmittedWorkDone(),
-			]);
-			failure ??= outOfMemoryError ?? validationError ?? undefined;
-			if (failure === undefined) this.assertAlive();
-		} catch (error) {
-			failure ??= error;
+		const pops: Promise<GPUError | null>[] = [];
+		for (let i = 0; i < pushedScopes; i++) {
+			try {
+				pops.push(Promise.resolve(this.device.popErrorScope()));
+			} catch (error) {
+				pops.push(Promise.reject(error));
+			}
+		}
+		let workDone: Promise<void>;
+		if (pushedScopes === 2) {
+			try {
+				workDone = Promise.resolve(this.device.queue.onSubmittedWorkDone());
+			} catch (error) {
+				workDone = Promise.reject(error);
+			}
+		} else {
+			workDone = Promise.resolve();
+		}
+		const settled = await Promise.allSettled([...pops, workDone]);
+		for (let i = 0; i < pops.length; i++) {
+			const res = settled[i]!;
+			if (res.status === "rejected") {
+				failure ??= res.reason;
+			} else if (res.value) {
+				failure ??= res.value;
+			}
+		}
+		const wdResult = settled[pops.length]!;
+		if (wdResult.status === "rejected") {
+			failure ??= wdResult.reason;
+		}
+		if (failure === undefined) {
+			try {
+				this.assertAlive();
+			} catch (error) {
+				failure = error;
+			}
 		}
 		if (failure !== undefined) {
-			if (made !== undefined) undo(made);
+			if (made !== undefined) runCleanupSafely(() => undo(made!));
 			throw failure;
 		}
 		return made!;
 	}
 
 	private assertCapacity(count: number): void {
+		if (this.voiceHistory && count > this.allocatedGlobalPositions - this.position) {
+			throw new RangeError("Request exceeds reserved voice history capacity");
+		}
 		if (count > this.maxGlobalPositions - this.position) {
 			throw new RangeError(`Sequence length ${this.position + count} exceeds maxGlobalPositions ${this.maxGlobalPositions}`);
 		}
@@ -6295,12 +10572,24 @@ export class InklingRealEngine {
 	lastTokenSubmits = 0;
 	/** Track 6e GPU expert gate on bounded decode (see `InklingRealEngineOptions.boundedIndirectGate`); safe to flip between tokens. */
 	boundedIndirectGate = false;
+	/** Run capped experts while their picks are read back (see `InklingRealEngineOptions.earlyExperts`); safe to flip between tokens. */
+	earlyExperts = true;
+	private earlyExpertRun: EarlyExperts | null = null;
+	private gateStartVisit = 0;
+	/** See `InklingRealEngineOptions.boundedGateStartVisit`. Change only between tokens. */
+	get boundedGateStartVisit(): number { return this.gateStartVisit; }
+	set boundedGateStartVisit(visit: number) {
+		if (!Number.isInteger(visit) || visit < 0 || visit >= this.schedule.length) {
+			throw new RangeError(`boundedGateStartVisit must be an integer in [0, ${this.schedule.length})`);
+		}
+		this.gateStartVisit = visit;
+	}
 	/** Indirect dispatches the gate issued for the most recent token, across resumes (Dawn validates each one). */
 	lastTokenIndirectDispatches = 0;
 	private expertGate: BoundedIndirectGate | null = null;
 	private expertGate2: BoundedIndirectGate | null = null;
 	private gateSyncedVersions: Int32Array | null = null;
-	private readonly bindGroupCache = new Map<GPUComputePipeline, Map<string, GPUBindGroup>>();
+	private readonly bindGroupCache = new Map<GPUComputePipeline, PipelineBindGroupCache>();
 	private readonly bufferIds = new WeakMap<GPUBuffer, number>();
 	private nextBufferId = 1;
 	private static readonly MAX_CACHED_GROUPS_PER_PIPELINE = 8192;
@@ -6308,7 +10597,7 @@ export class InklingRealEngine {
 	/** Number of cached bind groups (for leak checks: must stop growing after the first token at a given shape). */
 	get bindGroupCacheSize(): number {
 		let n = 0;
-		for (const m of this.bindGroupCache.values()) n += m.size;
+		for (const m of this.bindGroupCache.values()) n += m.byKey.size;
 		return n;
 	}
 
@@ -6337,15 +10626,22 @@ export class InklingRealEngine {
 			scratch: this.attnScratch,
 			out: this.attnOutBuf,
 		};
-		encoders = this.kv35Pipes
-			? {
-					prep: inklingPrepKv35Call(this.device, this.kv35Pipes, prepBindings, cfg.numAttentionHeads, cfg.numKeyValueHeads),
-					sdpa: inklingAttentionKv35Encoder(this.device, this.kv35Pipes, attnBindings, cfg.numKeyValueHeads),
-				}
-			: {
-					prep: inklingPrepCall(this.device, this.attnPipes!, prepBindings, cfg.numAttentionHeads, cfg.numKeyValueHeads),
-					sdpa: inklingAttentionEncoder(this.device, this.attnPipes!, attnBindings, cfg.numKeyValueHeads),
-				};
+		const scan = this.kv35Pipes
+			? inklingAttentionKv35Encoder(this.device, this.kv35Pipes, attnBindings, cfg.numKeyValueHeads)
+			: inklingAttentionEncoder(this.device, this.attnPipes!, attnBindings, cfg.numKeyValueHeads);
+		const longScan = this.kv35LongScan && !step.isSliding
+			? inklingAttentionKv35Encoder(this.device, this.kv35LongScan.pipes, { ...attnBindings, params: this.kv35LongScan.params }, cfg.numKeyValueHeads)
+			: null;
+		const window = step.isSliding ? cfg.slidingWindowSize : 0;
+		encoders = {
+			prep: this.kv35Pipes
+				? inklingPrepKv35Call(this.device, this.kv35Pipes, prepBindings, cfg.numAttentionHeads, cfg.numKeyValueHeads)
+				: inklingPrepCall(this.device, this.attnPipes!, prepBindings, cfg.numAttentionHeads, cfg.numKeyValueHeads),
+			sdpa: (pass, seqLen) =>
+				longScan && seqLen >= KV35_LONG_SCAN_MIN_POSITIONS
+					? longScan(pass, Math.ceil(seqLen / kv35SharedChunk(seqLen)))
+					: scan(pass, inklingAttentionSpan({ seqLen, window, ring: window }, CHUNK).chunks),
+		};
 		this.attentionEncoders.set(step, encoders);
 		return encoders;
 	}
@@ -6359,7 +10655,20 @@ export class InklingRealEngine {
 		return id;
 	}
 
-	private bg(pipeline: GPUComputePipeline, entries: Array<[number, GPUBuffer | GpuSliceBinding]>): GPUBindGroup {
+	private sameBindGroupSignature(signature: readonly number[], entries: BindGroupEntry[]): boolean {
+		if (signature.length !== entries.length * 4) return false;
+		for (let i = 0; i < entries.length; i++) {
+			const [binding, res] = entries[i]!;
+			const buffer = "buffer" in res ? res.buffer : res;
+			const offset = "buffer" in res ? res.offset : -1;
+			const size = "buffer" in res ? res.size : -1;
+			const j = i * 4;
+			if (signature[j] !== binding || signature[j + 1] !== this.bufferId(buffer) || signature[j + 2] !== offset || signature[j + 3] !== size) return false;
+		}
+		return true;
+	}
+
+	private bg(pipeline: GPUComputePipeline, entries: BindGroupEntry[]): GPUBindGroup {
 		const create = () =>
 			this.device.createBindGroup({
 				layout: pipeline.getBindGroupLayout(0),
@@ -6371,8 +10680,13 @@ export class InklingRealEngine {
 		if (!this.cacheBindGroups) return create();
 		let byPipeline = this.bindGroupCache.get(pipeline);
 		if (!byPipeline) {
-			byPipeline = new Map();
+			byPipeline = { byKey: new Map(), sequence: [], cursor: 0 };
 			this.bindGroupCache.set(pipeline, byPipeline);
+		}
+		const next = byPipeline.sequence[byPipeline.cursor];
+		if (next && this.sameBindGroupSignature(next.signature, entries)) {
+			byPipeline.cursor = (byPipeline.cursor + 1) % byPipeline.sequence.length;
+			return next.group;
 		}
 		let key = "";
 		for (const [binding, res] of entries) {
@@ -6380,14 +10694,25 @@ export class InklingRealEngine {
 				? `${binding}:${this.bufferId(res.buffer)}:${res.offset}:${res.size};`
 				: `${binding}:${this.bufferId(res)};`;
 		}
-		let group = byPipeline.get(key);
-		if (!group) {
-			// Bounded: a binding that varied every token would otherwise grow the cache without limit.
-			if (byPipeline.size >= InklingRealEngine.MAX_CACHED_GROUPS_PER_PIPELINE) byPipeline.clear();
-			group = create();
-			byPipeline.set(key, group);
+		const existing = byPipeline.byKey.get(key);
+		if (existing) {
+			byPipeline.cursor = (existing.index + 1) % byPipeline.sequence.length;
+			return existing.group;
 		}
-		return group;
+		// Bounded: a binding that varied every token would otherwise grow the cache without limit.
+		if (byPipeline.byKey.size >= InklingRealEngine.MAX_CACHED_GROUPS_PER_PIPELINE) {
+			byPipeline.byKey.clear();
+			byPipeline.sequence.length = 0;
+			byPipeline.cursor = 0;
+		}
+		const signature: number[] = [];
+		for (const [binding, res] of entries) {
+			signature.push(binding, this.bufferId("buffer" in res ? res.buffer : res), "buffer" in res ? res.offset : -1, "buffer" in res ? res.size : -1);
+		}
+		const cached = { signature, group: create(), index: byPipeline.sequence.length };
+		byPipeline.byKey.set(key, cached);
+		byPipeline.sequence.push(cached);
+		return cached.group;
 	}
 
 	private getDepthMixUniform(numBlocks: number, boundary: boolean, applyNorm: boolean): GPUBuffer {

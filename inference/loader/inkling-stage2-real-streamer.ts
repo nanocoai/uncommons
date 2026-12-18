@@ -458,7 +458,10 @@ export function createHttpRangeFetcher(
 	fetchFn: typeof fetch = fetch,
 	signal?: AbortSignal,
 ): RangeFetcher {
-	const doFetch: typeof fetch = signal ? (input, init) => fetchFn(input, { ...init, signal }) : fetchFn;
+	const doFetch: typeof fetch = signal
+		? (((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+				fetchFn(input, { ...init, signal })) as typeof fetch)
+		: fetchFn;
 	let checkpointBytes: number | undefined;
 	return async (fileStart: number, byteLength: number, key: string): Promise<Uint8Array> => {
 		assertSafeInt(`fileStart for ${key}`, fileStart, 0, Number.MAX_SAFE_INTEGER);
@@ -797,7 +800,7 @@ export class GpuRealExpertQuantizer {
 		}
 		const bg = this.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries });
 		const t0 = performance.now();
-		const enc = this.device.createCommandEncoder();
+		const enc = this.device.createCommandEncoder({ label: "stage2_quantize_q25" });
 		const pass = enc.beginComputePass();
 		pass.setPipeline(pipe);
 		pass.setBindGroup(0, bg);
@@ -852,7 +855,7 @@ export class GpuRealExpertQuantizer {
 		}
 		const bg = this.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries });
 		const t0 = performance.now();
-		const enc = this.device.createCommandEncoder();
+		const enc = this.device.createCommandEncoder({ label: "stage2_quantize_q3" });
 		const pass = enc.beginComputePass();
 		pass.setPipeline(pipe);
 		pass.setBindGroup(0, bg);
@@ -1170,6 +1173,13 @@ export function replayFull24LayerLooTraceStats(
 		steadyWarmupTokens?: number;
 	},
 ): Full24LayerLooSummary {
+	for (const trace of cases) {
+		const generatedPositions = trace.positions - trace.firstGeneratedPosition;
+		if (!Number.isSafeInteger(generatedPositions) || generatedPositions <= 0) {
+			throw new RangeError(`Replay case ${trace.caseId} has no generated positions`);
+		}
+	}
+
 	const layerFormats = balanced93GibLayerFormats();
 	const contextTokens = opts.contextTokens ?? 32768;
 	const denseFormat = opts.denseFormat ?? "q4";

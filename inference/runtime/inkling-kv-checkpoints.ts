@@ -55,8 +55,8 @@ class GpuStateSnapshot implements InklingStateSnapshot {
 		if (this.destroyed) return;
 		this.destroyed = true;
 		this.valid = false;
-		this.buffer.destroy();
 		this.owner.forget(this);
+		this.buffer.destroy();
 	}
 }
 
@@ -64,10 +64,80 @@ class GpuStateSnapshot implements InklingStateSnapshot {
 const COPY_BATCH_BYTES = 32 << 20;
 const MAX_TRACKED_REWINDS = 64;
 
+function destroyBufferSafely(buffer: GPUBuffer | null | undefined): void {
+	if (!buffer) return;
+	try {
+		buffer.destroy();
+	} catch {
+		// Best-effort GPU buffer teardown.
+	}
+}
+
+function writeBufferBytes(
+	device: GPUDevice,
+	buffer: GPUBuffer,
+	dstOffset: number,
+	bytes: Uint8Array,
+	srcOffset: number,
+	length: number,
+): void {
+	if (bytes.buffer instanceof ArrayBuffer) {
+		device.queue.writeBuffer(buffer, dstOffset, bytes.buffer, bytes.byteOffset + srcOffset, length);
+	} else {
+		const copy = bytes.slice(srcOffset, srcOffset + length);
+		device.queue.writeBuffer(buffer, dstOffset, copy.buffer, copy.byteOffset, length);
+	}
+}
+
+function pushDualErrorScopes(device: GPUDevice): void {
+	device.pushErrorScope("out-of-memory");
+	try {
+		device.pushErrorScope("validation");
+	} catch (err) {
+		try {
+			void device.popErrorScope().catch(() => {});
+		} catch {
+			// Best-effort cleanup of the outer out-of-memory scope.
+		}
+		throw err;
+	}
+}
+
+function popDualErrorScopes(device: GPUDevice): {
+	validation: Promise<GPUError | null>;
+	oom: Promise<GPUError | null>;
+} {
+	let validation!: Promise<GPUError | null>;
+	let validationErr: unknown;
+	let hasValidationErr = false;
+	try {
+		validation = device.popErrorScope();
+	} catch (err) {
+		hasValidationErr = true;
+		validationErr = err;
+	}
+	let oom!: Promise<GPUError | null>;
+	let oomErr: unknown;
+	let hasOomErr = false;
+	try {
+		oom = device.popErrorScope();
+	} catch (err) {
+		hasOomErr = true;
+		oomErr = err;
+	}
+	if (!hasValidationErr) void validation.catch(() => {});
+	if (!hasOomErr) void oom.catch(() => {});
+	if (hasValidationErr) throw validationErr;
+	if (hasOomErr) throw oomErr;
+	return { validation, oom };
+}
+
 /** Monotonic validity cursor proving whether global KV `[0..position)` stayed untouched since capture/import. */
 export interface InklingStatePrefixMark {
 	readonly generation: number;
 	readonly rewindSeq: number;
+	/** Starting generation of the failed stream that successfully cleared this generation. */
+	readonly rolledBackFrom?: number;
 }
 
 /** Shape header validated before streaming blocks into GPU KV buffers. */
@@ -81,8 +151,33 @@ export interface InklingStateImportHeader {
 
 /** Streaming sink for bounded-RAM block-by-block GPU state import. */
 export interface InklingStateStreamWriter {
-	writeGlobalSlice(partIndex: number, byteOffset: number, bytes: Uint8Array): Promise<void>;
+	writeGlobalSlice(partIndex: number, byteOffset: number, bytes: Uint8Array, signal?: AbortSignal): Promise<void>;
 	writeSnapshot(bytes: Uint8Array): Promise<void>;
+}
+
+// Only the prefix is immutable. The rounded end of a readback can contain later
+// tokens, even after a restore. Clear the CPU copy, never the live global buffers.
+function clearGlobalPadding(
+	parts: Uint8Array[],
+	globals: readonly { strideBytes?: number; blockHeads?: number }[],
+	positions: number,
+): void {
+	const used = positions % 8;
+	if (!used) return;
+	for (let i = 0; i < globals.length; i++) {
+		const { strideBytes, blockHeads = 1 } = globals[i]!;
+		if (strideBytes === undefined) continue;
+		// KV35 groups eight positions per head. Position-major formats form one group.
+		const width = strideBytes / blockHeads;
+		if (!Number.isSafeInteger(blockHeads) || blockHeads < 1 || !Number.isSafeInteger(width) || width < 1) {
+			throw new RangeError("Invalid global KV block geometry");
+		}
+		const base = (positions - used) * strideBytes;
+		for (let h = 0; h < blockHeads; h++) {
+			const start = base + h * 8 * width;
+			parts[i]!.fill(0, start + used * width, start + 8 * width);
+		}
+	}
 }
 
 /**
@@ -92,6 +187,8 @@ export interface InklingStateStreamWriter {
 export class InklingStateSnapshots {
 	private readonly live = new Set<GpuStateSnapshot>();
 	private generation = 0;
+	private activeStreams = 0;
+	private lastRollback?: { from: number; to: number };
 	private readonly rewinds: Array<{ seq: number; pos: number }> = [];
 	private rewindSeq = 0;
 
@@ -116,12 +213,13 @@ export class InklingStateSnapshots {
 		if (!Number.isSafeInteger(position) || position < 0) throw new RangeError(`${this.label}: invalid snapshot position ${position}`);
 		let bytes = 0;
 		for (const src of sources) {
-			if (src.size % 4 !== 0) throw new RangeError(`${this.label}: state buffer size ${src.size} is not a multiple of 4`);
+			if (!Number.isSafeInteger(src.size) || src.size < 0 || src.size % 4 !== 0) {
+				throw new RangeError(`${this.label}: state buffer size ${src.size} is not a multiple of 4`);
+			}
 			bytes += src.size;
 		}
 		const device = this.device;
-		device.pushErrorScope("out-of-memory");
-		device.pushErrorScope("validation");
+		pushDualErrorScopes(device);
 		let buffer: GPUBuffer | null = null;
 		let thrown: unknown = null;
 		try {
@@ -130,7 +228,7 @@ export class InklingStateSnapshots {
 				size: Math.max(4, bytes),
 				usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
 			});
-			const enc = device.createCommandEncoder();
+			const enc = device.createCommandEncoder({ label: "kv_snapshot_save" });
 			let off = 0;
 			for (const src of sources) {
 				enc.copyBufferToBuffer(src, 0, buffer, off, src.size);
@@ -140,12 +238,16 @@ export class InklingStateSnapshots {
 		} catch (err) {
 			thrown = err;
 		}
-		const validation = device.popErrorScope();
-		const oom = device.popErrorScope();
+		let validation: Promise<GPUError | null>;
+		let oom: Promise<GPUError | null>;
+		try {
+			({ validation, oom } = popDualErrorScopes(device));
+		} catch (err) {
+			destroyBufferSafely(buffer);
+			throw thrown ?? err;
+		}
 		if (thrown !== null || buffer === null) {
-			buffer?.destroy();
-			void validation.catch(() => {});
-			void oom.catch(() => {});
+			destroyBufferSafely(buffer);
 			throw thrown instanceof Error ? thrown : new Error(`${this.label}: state snapshot failed`);
 		}
 		const snap = new GpuStateSnapshot(this, position, sources, buffer, bytes);
@@ -175,7 +277,7 @@ export class InklingStateSnapshots {
 	/** Copy a settled, valid snapshot back into its source buffers and return its position. */
 	restore(snapshot: InklingStateSnapshot): number {
 		this.validateRestore(snapshot);
-		const enc = this.device.createCommandEncoder();
+		const enc = this.device.createCommandEncoder({ label: "kv_snapshot_restore" });
 		let off = 0;
 		for (const src of snapshot.sources) {
 			enc.copyBufferToBuffer(snapshot.buffer, off, src, 0, src.size);
@@ -212,11 +314,12 @@ export class InklingStateSnapshots {
 		}
 	}
 
-	private keepPositionForImport(
-		position: number,
-		blockedBy8: boolean,
-		preserveSnapshotsThrough?: number,
-	): number {
+	/**
+	 * No rounding to whole blocks of 8 for KV35: each position has its own data and scale slot, so the import writes
+	 * the same tokens' values below the shared length either way. Agent preambles rarely end on a multiple of 8, and
+	 * rounding down dropped the branch checkpoint at the exact shared length.
+	 */
+	private keepPositionForImport(position: number, preserveSnapshotsThrough?: number): number {
 		if (
 			preserveSnapshotsThrough === undefined ||
 			!Number.isSafeInteger(preserveSnapshotsThrough) ||
@@ -224,20 +327,37 @@ export class InklingStateSnapshots {
 		) {
 			return 0;
 		}
-		const rawKeep = Math.min(preserveSnapshotsThrough, position);
-		return blockedBy8 ? Math.floor(rawKeep / 8) * 8 : rawKeep;
+		return Math.min(preserveSnapshotsThrough, position);
 	}
 
 	destroyAll(): void {
 		this.generation++;
 		this.rewinds.length = 0;
 		this.rewindSeq = 0;
-		for (const s of [...this.live]) s.destroy();
+		for (const s of [...this.live]) {
+			try {
+				s.destroy();
+			} catch {
+				// Best-effort teardown so remaining snapshots are always released.
+			}
+		}
+	}
+
+	/** A history switch preserves its own snapshots but breaks the chain of incremental exports.
+	 * Start above both generations so a cursor from either history fails closed.
+	 */
+	resumeAfterSwitch(previous: InklingStateSnapshots): void {
+		this.generation = Math.max(this.generation, previous.generation) + 1;
+		this.rewindSeq = 0;
+		this.rewinds.length = 0;
 	}
 
 	/** Capture a monotonic cursor for checking whether global KV `[0..position)` remains untouched. */
 	getPrefixMark(): InklingStatePrefixMark {
-		return { generation: this.generation, rewindSeq: this.rewindSeq };
+		const mark = { generation: this.generation, rewindSeq: this.rewindSeq };
+		return this.lastRollback?.to === this.generation && this.rewindSeq === 0
+			? { ...mark, rolledBackFrom: this.lastRollback.from }
+			: mark;
 	}
 
 	/** True iff no reset, import, or rewind below `position` has occurred since `mark`. */
@@ -262,7 +382,7 @@ export class InklingStateSnapshots {
 	async exportSnapshot(
 		snapshot: InklingStateSnapshot,
 		layout: string,
-		globals: readonly { buffer: GPUBuffer; bytes: number; strideBytes?: number }[],
+		globals: readonly { buffer: GPUBuffer; bytes: number; strideBytes?: number; blockHeads?: number }[],
 		onBatchCheck?: () => void,
 	): Promise<InklingExportedState> {
 		if (!(snapshot instanceof GpuStateSnapshot) || snapshot.owner !== this) {
@@ -276,6 +396,7 @@ export class InklingStateSnapshots {
 		const batchCheck = onBatchCheck ? () => { check(); onBatchCheck(); } : check;
 		const parts = await readGpuRanges(this.device, [...globals, { buffer: snapshot.buffer, bytes: snapshot.bytes }], batchCheck);
 		check();
+		clearGlobalPadding(parts, globals, snapshot.position);
 		const hasStrides =
 			globals.length > 0 && globals.every((g) => Number.isSafeInteger(g.strideBytes) && (g.strideBytes as number) >= 1);
 		return {
@@ -294,7 +415,7 @@ export class InklingStateSnapshots {
 	async exportSnapshotRange(
 		snapshot: InklingStateSnapshot,
 		layout: string,
-		globals: readonly { buffer: GPUBuffer; offset: number; bytes: number; fullBytes: number; strideBytes: number }[],
+		globals: readonly { buffer: GPUBuffer; offset: number; bytes: number; fullBytes: number; strideBytes: number; blockHeads?: number }[],
 		startPosition: number,
 		onBatchCheck?: () => void,
 	): Promise<InklingDeltaExportedState> {
@@ -326,6 +447,7 @@ export class InklingStateSnapshots {
 			batchCheck,
 		);
 		check();
+		clearGlobalPadding(parts, globals, snapshot.position - startPosition);
 		return {
 			engine: this.label,
 			layout,
@@ -344,17 +466,26 @@ export class InklingStateSnapshots {
 		sources: readonly GPUBuffer[],
 		geometry: { slots: number; blockedBy8: boolean },
 	): number {
+		if (!Number.isSafeInteger(geometry.slots) || geometry.slots < 1) {
+			throw new RangeError(`KV slots (${geometry.slots}) must be a positive integer`);
+		}
 		if (header.engine !== this.label || header.layout !== layout) {
 			throw new Error(`${this.label}: exported state is for a different engine or layout`);
 		}
 		if (header.partLengths.length !== globals.length + 1) {
 			throw new Error(`${this.label}: exported state has ${header.partLengths.length} parts`);
 		}
-		const expectedSnap = sources.reduce((s, b) => s + b.size, 0);
+		let expectedSnap = 0;
+		for (const b of sources) {
+			if (!Number.isSafeInteger(b.size) || b.size < 0 || b.size % 4 !== 0) {
+				throw new RangeError(`${this.label}: state buffer size ${b.size} is not a multiple of 4`);
+			}
+			expectedSnap += b.size;
+		}
 		if (header.partLengths[globals.length] !== expectedSnap) {
 			throw new Error(`${this.label}: exported state bytes do not match the engine`);
 		}
-		if (!Number.isInteger(header.position) || header.position < 0 || header.position > geometry.slots) {
+		if (!Number.isSafeInteger(header.position) || header.position < 0 || header.position > geometry.slots) {
 			throw new Error(`${this.label}: exported state position ${header.position} exceeds the destination capacity ${geometry.slots}`);
 		}
 		globals.forEach((buffer, i) => {
@@ -418,7 +549,7 @@ export class InklingStateSnapshots {
 			geometry,
 		);
 		const snapBytes = state.parts[globals.length]!;
-		this.invalidateAbove(this.keepPositionForImport(state.position, geometry.blockedBy8, preserveSnapshotsThrough));
+		this.invalidateAbove(this.keepPositionForImport(state.position, preserveSnapshotsThrough));
 		const writes = globals.map((buffer, i) => ({ buffer, bytes: state.parts[i]!.subarray(0, buffer.size) }));
 		let start = 0;
 		for (const buffer of sources) writes.push({ buffer, bytes: snapBytes.subarray(start, (start += buffer.size)) });
@@ -430,7 +561,7 @@ export class InklingStateSnapshots {
 					queued = 0;
 				}
 				const n = Math.min(bytes.byteLength - off, COPY_BATCH_BYTES - queued);
-				this.device.queue.writeBuffer(buffer, off, bytes.buffer as ArrayBuffer, bytes.byteOffset + off, n);
+				writeBufferBytes(this.device, buffer, off, bytes, off, n);
 				off += n;
 				queued += n;
 			}
@@ -451,43 +582,77 @@ export class InklingStateSnapshots {
 		const device = this.device;
 		const initialGeneration = this.generation;
 		const steps = this.importSteps(state, layout, globals, sources, geometry, preserveSnapshotsThrough);
-		for (;;) {
-			device.pushErrorScope("out-of-memory");
-			device.pushErrorScope("validation");
-			let step: IteratorResult<void, number> | undefined;
-			let thrown: unknown;
-			let failed = false;
-			try {
-				step = steps.next();
-			} catch (err) {
-				failed = true;
-				thrown = err;
+		let batchGeneration = initialGeneration;
+		let rolledBack = false;
+		const rollbackOnce = (generation: number) => {
+			if (rolledBack) return;
+			if (generation !== initialGeneration && generation === this.generation) {
+				rolledBack = true;
+				try {
+					rollback();
+				} catch {
+					// Best-effort rollback; never mask the primary import error.
+				}
 			}
-			const generation = this.generation;
-			const validation = device.popErrorScope();
-			const oom = device.popErrorScope();
-			let v: GPUError | null = null;
-			let o: GPUError | null = null;
-			let scopeThrown: unknown;
-			let scopeFailed = false;
-			try {
-				[v, o] = await Promise.all([validation, oom]);
-				if (!v && !o && step && !step.done) await device.queue.onSubmittedWorkDone();
-			} catch (err) {
-				scopeFailed = true;
-				scopeThrown = err;
+		};
+		try {
+			for (;;) {
+				pushDualErrorScopes(device);
+				let step: IteratorResult<void, number> | undefined;
+				let thrown: unknown;
+				let failed = false;
+				try {
+					step = steps.next();
+				} catch (err) {
+					failed = true;
+					thrown = err;
+				}
+				const generation = this.generation;
+				batchGeneration = generation;
+				let validation: Promise<GPUError | null>;
+				let oom: Promise<GPUError | null>;
+				try {
+					({ validation, oom } = popDualErrorScopes(device));
+				} catch (err) {
+					if (!failed) {
+						failed = true;
+						thrown = err;
+					}
+					rollbackOnce(generation);
+					throw thrown;
+				}
+				let v: GPUError | null = null;
+				let o: GPUError | null = null;
+				let scopeThrown: unknown;
+				let scopeFailed = false;
+				try {
+					[v, o] = await Promise.all([validation, oom]);
+					if (!v && !o && step && !step.done) await device.queue.onSubmittedWorkDone();
+				} catch (err) {
+					scopeFailed = true;
+					scopeThrown = err;
+				}
+				const invalidated = generation !== this.generation;
+				if ((failed || scopeFailed || v || o) && !invalidated) rollbackOnce(generation);
+				if (failed) throw thrown;
+				if (scopeFailed) throw scopeThrown;
+				if (o) throw new Error(`${this.label}: WebGPU out of memory importing KV state: ${o.message}`, { cause: o });
+				if (v) throw v;
+				if (invalidated) throw new Error(`${this.label}: state import was invalidated`);
+				if (step?.done) {
+					// Publish before yielding so a later reset cannot be overwritten by the caller's continuation.
+					publish(step.value);
+					return;
+				}
 			}
-			const invalidated = generation !== this.generation;
-			if ((failed || scopeFailed || v || o) && generation !== initialGeneration && !invalidated) rollback();
-			if (failed) throw thrown;
-			if (scopeFailed) throw scopeThrown;
-			if (o) throw new Error(`${this.label}: WebGPU out of memory importing KV state: ${o.message}`, { cause: o });
-			if (v) throw v;
-			if (invalidated) throw new Error(`${this.label}: state import was invalidated`);
-			if (step?.done) {
-				// Publish before yielding so a later reset cannot be overwritten by the caller's continuation.
-				publish(step.value);
-				return;
+		} catch (err) {
+			rollbackOnce(batchGeneration);
+			throw err;
+		} finally {
+			try {
+				steps.return(0);
+			} catch {
+				// Best-effort generator cleanup.
 			}
 		}
 	}
@@ -512,29 +677,45 @@ export class InklingStateSnapshots {
 		const device = this.device;
 		const label = this.label;
 		const initialGeneration = this.generation;
-		this.invalidateAbove(this.keepPositionForImport(header.position, geometry.blockedBy8, preserveSnapshotsThrough));
-		const generation = this.generation;
+		const keep = this.keepPositionForImport(header.position, preserveSnapshotsThrough);
+		let generation = initialGeneration;
+		// Reading or verifying the first block may fail without touching the live KV.
+		// Invalidate before the first write, including a write that queues data and then throws.
+		const beginReplacement = () => {
+			if (generation !== initialGeneration) return;
+			this.invalidateAbove(keep);
+			generation = this.generation;
+		};
 		const nextGlobalOffset = new Array<number>(globals.length).fill(0);
 		let snapshotWritten = false;
 		let queued = 0;
-		let scopeOpen = false;
+		let writerClosed = false;
+		let writerInFlight = false;
+		let hasWriterError = false;
+		let writerError: unknown = null;
 		const pendingScopes: Promise<PromiseSettledResult<GPUError | null>[]>[] = [];
 
-		const openScope = () => {
-			if (scopeOpen) return;
-			device.pushErrorScope("out-of-memory");
-			device.pushErrorScope("validation");
-			scopeOpen = true;
-		};
-
-		const closeScope = () => {
-			if (!scopeOpen) return;
-			scopeOpen = false;
-			pendingScopes.push(Promise.allSettled([device.popErrorScope(), device.popErrorScope()]));
+		// Push and pop error scopes synchronously around each write so no scope stays open across external awaits.
+		const writeScoped = (write: () => void) => {
+			pushDualErrorScopes(device);
+			let writeThrown: unknown;
+			let hasWriteThrown = false;
+			try {
+				write();
+			} catch (err) {
+				hasWriteThrown = true;
+				writeThrown = err;
+			}
+			try {
+				const { validation, oom } = popDualErrorScopes(device);
+				pendingScopes.push(Promise.allSettled([validation, oom]));
+			} catch (popErr) {
+				if (!hasWriteThrown) throw popErr;
+			}
+			if (hasWriteThrown) throw writeThrown;
 		};
 
 		const flushBatch = async (waitFence: boolean) => {
-			closeScope();
 			for (const scopes of await Promise.all(pendingScopes.splice(0))) {
 				const [validationScope, oomScope] = scopes;
 				if (oomScope?.status === "fulfilled" && oomScope.value) {
@@ -544,59 +725,98 @@ export class InklingStateSnapshots {
 				if (validationScope?.status === "rejected") throw validationScope.reason;
 				if (validationScope?.status === "fulfilled" && validationScope.value) throw validationScope.value;
 			}
+			if (writerClosed || this.generation !== generation) throw new Error(`${this.label}: state import was invalidated`);
 			if (waitFence) await device.queue.onSubmittedWorkDone();
-			if (this.generation !== generation) throw new Error(`${this.label}: state import was invalidated`);
+			if (writerClosed || this.generation !== generation) throw new Error(`${this.label}: state import was invalidated`);
 			if (waitFence) queued = 0;
 		};
 
-		const writeBounded = async (buffer: GPUBuffer, dstStart: number, bytes: Uint8Array) => {
-			if (this.generation !== generation) throw new Error(`${this.label}: state import was invalidated`);
+		const writeBounded = async (buffer: GPUBuffer, dstStart: number, bytes: Uint8Array, signal?: AbortSignal) => {
+			if (writerClosed || this.generation !== generation) throw new Error(`${this.label}: state import was invalidated`);
 			for (let off = 0; off < bytes.byteLength; ) {
 				if (queued >= COPY_BATCH_BYTES) await flushBatch(true);
+				if (writerClosed || this.generation !== generation) throw new Error(`${this.label}: state import was invalidated`);
+				signal?.throwIfAborted();
 				const n = Math.min(bytes.byteLength - off, COPY_BATCH_BYTES - queued);
-				openScope();
-				if (bytes.buffer instanceof ArrayBuffer) {
-					device.queue.writeBuffer(buffer, dstStart + off, bytes.buffer, bytes.byteOffset + off, n);
-				} else {
-					const copy = bytes.slice(off, off + n);
-					device.queue.writeBuffer(buffer, dstStart + off, copy.buffer, copy.byteOffset, n);
-				}
+				beginReplacement();
+				writeScoped(() => writeBufferBytes(device, buffer, dstStart + off, bytes, off, n));
 				off += n;
 				queued += n;
 			}
 		};
 
+		const assertWriterActive = () => {
+			if (writerClosed || this.generation !== generation) {
+				throw new Error(`${label}: state import stream is no longer active`);
+			}
+			if (hasWriterError) {
+				throw writerError instanceof Error ? writerError : new Error(`${label}: state import stream already failed`);
+			}
+			if (writerInFlight) {
+				throw new Error(`${label}: concurrent writes on state import stream are not supported`);
+			}
+		};
+
 		const writer: InklingStateStreamWriter = {
-			writeGlobalSlice: async (partIndex: number, byteOffset: number, bytes: Uint8Array) => {
+			writeGlobalSlice: async (partIndex: number, byteOffset: number, bytes: Uint8Array, signal?: AbortSignal) => {
+				assertWriterActive();
 				if (!Number.isInteger(partIndex) || partIndex < 0 || partIndex >= globals.length) {
 					throw new RangeError(`${label}: invalid global partIndex ${partIndex}`);
+				}
+				if (!Number.isSafeInteger(byteOffset) || byteOffset % 4 !== 0 || bytes.byteLength % 4 !== 0) {
+					throw new RangeError(`${label}: global slice offset and length must be multiples of 4`);
 				}
 				const expectedLen = header.partLengths[partIndex]!;
 				if (byteOffset !== nextGlobalOffset[partIndex] || byteOffset + bytes.byteLength > expectedLen) {
 					throw new RangeError(`${label}: out-of-order or oversized global slice for part ${partIndex}`);
 				}
-				nextGlobalOffset[partIndex] = byteOffset + bytes.byteLength;
-				const buffer = globals[partIndex]!;
-				const writable = Math.min(bytes.byteLength, Math.max(0, buffer.size - byteOffset));
-				if (writable > 0) await writeBounded(buffer, byteOffset, bytes.subarray(0, writable));
-				// Close each block before external reads without adding a GPU wait or resetting backpressure.
-				if (partIndex === globals.length - 1) closeScope();
+				writerInFlight = true;
+				try {
+					const buffer = globals[partIndex]!;
+					const writable = Math.min(bytes.byteLength, Math.max(0, buffer.size - byteOffset));
+					if (writable > 0) await writeBounded(buffer, byteOffset, bytes.subarray(0, writable), signal);
+					nextGlobalOffset[partIndex] = byteOffset + bytes.byteLength;
+				} catch (err) {
+					if (!hasWriterError) {
+						hasWriterError = true;
+						writerError = err;
+					}
+					throw err;
+				} finally {
+					writerInFlight = false;
+				}
 			},
 			writeSnapshot: async (bytes: Uint8Array) => {
+				assertWriterActive();
 				if (snapshotWritten || bytes.byteLength !== expectedSnap) {
 					throw new RangeError(`${label}: snapshot bytes do not match declared engine snapshot size`);
 				}
-				snapshotWritten = true;
-				let off = 0;
-				for (const buffer of sources) {
-					await writeBounded(buffer, 0, bytes.subarray(off, off + buffer.size));
-					off += buffer.size;
+				writerInFlight = true;
+				try {
+					let off = 0;
+					for (const buffer of sources) {
+						await writeBounded(buffer, 0, bytes.subarray(off, off + buffer.size));
+						off += buffer.size;
+					}
+					snapshotWritten = true;
+				} catch (err) {
+					if (!hasWriterError) {
+						hasWriterError = true;
+						writerError = err;
+					}
+					throw err;
+				} finally {
+					writerInFlight = false;
 				}
 			},
 		};
 
+		this.activeStreams++;
 		try {
+			// A newer stream must still supersede an older reader or partially written import.
+			if (this.activeStreams > 1) beginReplacement();
 			await stream(writer);
+			if (hasWriterError) throw writerError;
 			for (let i = 0; i < globals.length; i++) {
 				if (nextGlobalOffset[i] !== header.partLengths[i]) {
 					throw new Error(`${this.label}: incomplete streamed global KV part ${i}`);
@@ -605,15 +825,24 @@ export class InklingStateSnapshots {
 			if (!snapshotWritten) throw new Error(`${this.label}: missing streamed snapshot bytes`);
 			await flushBatch(false);
 			if (this.generation !== generation) throw new Error(`${this.label}: state import was invalidated`);
+			beginReplacement(); // Even a zero-byte import supersedes the old state on success.
+			writerClosed = true;
 			publish(header.position);
 		} catch (err) {
-			if (scopeOpen) {
-				scopeOpen = false;
-				void device.popErrorScope().catch(() => {});
-				void device.popErrorScope().catch(() => {});
+			writerClosed = true;
+			if (generation !== initialGeneration && this.generation === generation) {
+				try {
+					rollback();
+					// A failed reset can move the cursor to zero before queue.submit throws.
+					if (this.generation !== generation) this.lastRollback = { from: initialGeneration, to: this.generation };
+				} catch {
+					// Best-effort rollback; never mask the primary import error.
+				}
 			}
-			if (generation !== initialGeneration && this.generation === generation) rollback();
 			throw err;
+		} finally {
+			this.activeStreams--;
+			writerClosed = true;
 		}
 	}
 }
@@ -652,7 +881,7 @@ export interface InklingDeltaExportedState {
 
 /**
  * Read `bytes` bytes starting at `offset` (default `0`) of each buffer, as consecutive views of one array
- * (which the KV store hashes in place). `check` runs before each batch after the first and can throw to stop.
+ * (which the KV store hashes in place). `check` runs before encoding each batch and can throw to stop.
  */
 export async function readGpuRanges(
 	device: GPUDevice,
@@ -665,45 +894,63 @@ export async function readGpuRanges(
 		if (
 			!Number.isSafeInteger(offset) || offset < 0 || offset % 4 !== 0 ||
 			!Number.isSafeInteger(r.bytes) || r.bytes % 4 !== 0 || r.bytes < 0 ||
+			!Number.isSafeInteger(offset + r.bytes) ||
 			offset + r.bytes > r.buffer.size
 		) {
 			throw new RangeError(`readGpuRanges: invalid range offset=${offset} bytes=${r.bytes}`);
 		}
 		total += r.bytes;
+		if (!Number.isSafeInteger(total)) {
+			throw new RangeError(`readGpuRanges: total read size exceeds safe integer limit`);
+		}
 	}
-	if (total === 0) return ranges.map(() => new Uint8Array(0));
+	if (total === 0) {
+		check?.();
+		return ranges.map(() => new Uint8Array(0));
+	}
 	const all = new Uint8Array(total);
 	const out: Uint8Array[] = [];
 	// Two staging buffers when there is more than one batch: batch k+1 copies on the GPU while batch k maps.
 	const stagingSize = Math.max(4, Math.min(total, COPY_BATCH_BYTES));
 	const staging: GPUBuffer[] = [];
 	const destroyStaging = () => {
-		for (const b of staging) b.destroy();
+		for (const b of staging) destroyBufferSafely(b);
+		staging.length = 0;
 	};
 	const allocateStaging = async (required: boolean) => {
-		device.pushErrorScope("out-of-memory");
-		device.pushErrorScope("validation");
+		pushDualErrorScopes(device);
 		let buffer: GPUBuffer | null = null;
 		let createThrown: unknown;
+		let hasCreateThrown = false;
 		try {
 			buffer = device.createBuffer({ size: stagingSize, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
 		} catch (error) {
+			hasCreateThrown = true;
 			createThrown = error;
 		}
-		const validation = device.popErrorScope();
-		const oom = device.popErrorScope();
 		try {
+			let validation: Promise<GPUError | null>;
+			let oom: Promise<GPUError | null>;
+			try {
+				({ validation, oom } = popDualErrorScopes(device));
+			} catch (popErr) {
+				if (!required) return;
+				throw hasCreateThrown ? createThrown : popErr;
+			}
 			const [validationError, oomError] = await Promise.all([validation, oom]);
 			if (validationError) throw validationError;
 			if (oomError) {
-				if (!required && buffer) return;
+				if (!required) return;
 				throw new Error(`readGpuRanges: WebGPU out of memory allocating staging buffer: ${oomError.message}`, { cause: oomError });
 			}
-			if (!buffer) throw createThrown instanceof Error ? createThrown : new Error("readGpuRanges: failed to allocate staging buffer");
+			if (!buffer) {
+				if (!required) return;
+				throw hasCreateThrown ? createThrown : new Error("readGpuRanges: failed to allocate staging buffer");
+			}
 			staging.push(buffer);
 			buffer = null; // ownership transferred to staging
 		} finally {
-			buffer?.destroy();
+			destroyBufferSafely(buffer);
 		}
 	};
 	try {
@@ -714,28 +961,36 @@ export async function readGpuRanges(
 		destroyStaging();
 		throw error;
 	}
-	type Batch = { buf: GPUBuffer; at: number; filled: number; done: Promise<[undefined, GPUError | null, GPUError | null]> };
+	type Batch = { buf: GPUBuffer; at: number; filled: number; done: Promise<[void, GPUError | null, GPUError | null]> };
 	let pending: Batch | null = null;
 	try {
+		// Staging allocation awaits error scopes, so a cache grow may already have retired the source buffers.
+		check?.();
 		let slot = 0;
-		let enc = device.createCommandEncoder();
+		let enc = device.createCommandEncoder({ label: "kv_read_ranges" });
 		let queuedAt = 0;
 		let filled = 0;
 		const submit = (): Batch => {
 			// Push and pop in the same task: scopes are one stack per device, and generation may use it between awaits.
 			// Copy errors surface at finish()/submit, so this scope sees them.
-			device.pushErrorScope("out-of-memory");
-			device.pushErrorScope("validation");
-			let valP: Promise<GPUError | null>;
-			let oomP: Promise<GPUError | null>;
+			pushDualErrorScopes(device);
+			let valP!: Promise<GPUError | null>;
+			let oomP!: Promise<GPUError | null>;
+			let submitThrown: unknown;
+			let hasSubmitThrown = false;
 			try {
-				device.queue.submit([enc.finish()]);
-			} finally {
-				valP = device.popErrorScope();
-				oomP = device.popErrorScope();
-				valP.catch(() => {});
-				oomP.catch(() => {});
+				// Other work may be submitted while this batch is open, so it carries its own label.
+				device.queue.submit([enc.finish({ label: enc.label })]);
+			} catch (err) {
+				hasSubmitThrown = true;
+				submitThrown = err;
 			}
+			try {
+				({ validation: valP, oom: oomP } = popDualErrorScopes(device));
+			} catch (err) {
+				throw hasSubmitThrown ? submitThrown : err;
+			}
+			if (hasSubmitThrown) throw submitThrown;
 			const buf = staging[slot];
 			const done = Promise.all([buf.mapAsync(GPUMapMode.READ, 0, filled), valP, oomP]);
 			done.catch(() => {});
@@ -743,7 +998,7 @@ export async function readGpuRanges(
 			queuedAt += filled;
 			filled = 0;
 			slot = (slot + 1) % staging.length;
-			enc = device.createCommandEncoder();
+			enc = device.createCommandEncoder({ label: "kv_read_ranges" });
 			return batch;
 		};
 		const drain = async (b: Batch) => {
@@ -800,7 +1055,13 @@ export function kvPrefixBytes(buffer: GPUBuffer, slots: number, position: number
 
 /** Snapshot of several checkpointable parts (for example a speculative target and its drafter) at one position. */
 export function combineStateSnapshots(position: number, parts: readonly InklingStateSnapshot[]): InklingStateSnapshot {
+	if (!Number.isSafeInteger(position) || position < 0) {
+		throw new RangeError(`Invalid combined snapshot position ${position}`);
+	}
 	let destroyed = false;
+	const ready = Promise.all(parts.map((p) => p.ready)).then(() => undefined);
+	// Avoid unhandled rejection if the combined snapshot is discarded before callers await `ready`.
+	ready.catch(() => {});
 	return {
 		position,
 		get bytes() {
@@ -809,10 +1070,17 @@ export function combineStateSnapshots(position: number, parts: readonly InklingS
 		get valid() {
 			return !destroyed && parts.every((p) => p.valid);
 		},
-		ready: Promise.all(parts.map((p) => p.ready)).then(() => undefined),
+		ready,
 		destroy() {
+			if (destroyed) return;
 			destroyed = true;
-			for (const p of parts) p.destroy();
+			for (const p of parts) {
+				try {
+					p.destroy();
+				} catch {
+					// Best-effort teardown so remaining parts are always released.
+				}
+			}
 		},
 		parts,
 	} as InklingStateSnapshot & { parts: readonly InklingStateSnapshot[] };
@@ -900,6 +1168,7 @@ export class InklingKvCheckpoints {
 	 * `save("periodic")`, plus any `extra` positions in that range (for `save("branch")`), ascending and unique.
 	 */
 	splitPoints(start: number, end: number, extra: readonly number[] = []): number[] {
+		if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start) return [];
 		const points = new Set<number>();
 		if (this.interval > 0) {
 			for (let p = (Math.floor(start / this.interval) + 1) * this.interval; p < end; p += this.interval) points.add(p);
@@ -911,7 +1180,7 @@ export class InklingKvCheckpoints {
 	/** Capture the target's state at its current position; returns false when skipped (position 0 or no room). */
 	save(kind: InklingCheckpointKind): boolean {
 		const position = this.target.currentPosition;
-		if (position <= 0) return false;
+		if (!Number.isSafeInteger(position) || position <= 0) return false;
 		this.prune();
 		const same = this.entries.find((e) => e.snap.position === position);
 		const oldTurns = kind === "turn" ? this.entries.filter((entry) => entry.kind === "turn" && entry !== same) : [];
@@ -955,9 +1224,23 @@ export class InklingKvCheckpoints {
 			if (retainOldTurn) this.holdOldTurn = false;
 			return false;
 		}
-		if (!snap.valid || snap.bytes > this.maxBytes) {
+		const destroySafely = (s: InklingStateSnapshot) => {
+			try {
+				s.destroy();
+			} catch {
+				// Best-effort teardown of rejected snapshots.
+			}
+		};
+		if (
+			!snap.valid ||
+			!Number.isSafeInteger(snap.position) ||
+			snap.position <= 0 ||
+			!Number.isFinite(snap.bytes) ||
+			snap.bytes < 0 ||
+			snap.bytes > this.maxBytes
+		) {
 			if (retainOldTurn && !snap.valid) this.holdOldTurn = false;
-			snap.destroy();
+			destroySafely(snap);
 			return false;
 		}
 		if (retainOldTurn && this.bytes + snap.bytes > this.maxBytes) {
@@ -965,7 +1248,7 @@ export class InklingKvCheckpoints {
 		}
 		while (this.bytes + snap.bytes > this.maxBytes) {
 			if (!this.evictOne()) {
-				snap.destroy();
+				destroySafely(snap);
 				return false;
 			}
 		}
@@ -980,6 +1263,7 @@ export class InklingKvCheckpoints {
 	 * above it. Returns 0 (state untouched) when none is usable; the caller then resets.
 	 */
 	async rewindTo(position: number): Promise<number> {
+		if (!Number.isSafeInteger(position) || position <= 0) return 0;
 		this.prune();
 		const candidates = this.entries.filter((e) => e.snap.position <= position).sort((a, b) => b.snap.position - a.snap.position);
 		for (const c of candidates) {
@@ -989,7 +1273,7 @@ export class InklingKvCheckpoints {
 				if (this.entries.includes(c)) this.drop(c);
 				continue;
 			}
-			if (!c.snap.valid) {
+			if (!c.snap.valid || !this.entries.includes(c)) {
 				if (this.entries.includes(c)) this.drop(c);
 				continue;
 			}
@@ -1003,9 +1287,16 @@ export class InklingKvCheckpoints {
 
 	/** Destroy every checkpoint (for example after the KV caches were reset). */
 	clear(): void {
-		for (const e of this.entries) e.snap.destroy();
+		const prev = this.entries;
 		this.entries = [];
 		this.holdOldTurn = true;
+		for (const e of prev) {
+			try {
+				e.snap.destroy();
+			} catch {
+				// Best-effort teardown so remaining checkpoints are always released.
+			}
+		}
 	}
 
 	/**
@@ -1030,8 +1321,12 @@ export class InklingKvCheckpoints {
 	}
 
 	private drop(e: CheckpointEntry): void {
-		e.snap.destroy();
 		this.entries = this.entries.filter((x) => x !== e);
+		try {
+			e.snap.destroy();
+		} catch {
+			// Best-effort teardown so callers always finish cleanup.
+		}
 	}
 
 	/**

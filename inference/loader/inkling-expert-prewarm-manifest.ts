@@ -158,7 +158,7 @@ function decodeDefaultInkling2MiniPrewarmOrder(): readonly Uint8Array[] {
 	return perLayer;
 }
 
-/** True iff `cfg` matches the published Inkling 2 Mini MoE geometry (24L x 128E, H=2304, I=1152, loop 6..18). */
+/** True iff `cfg` matches the published Inkling 2 Mini physical MoE geometry (24L x 128E, H=2304, I=1152, loop 6..18). */
 export function isInkling2MiniPublishedGeometry(cfg: {
 	readonly hiddenSize: number;
 	readonly numHiddenLayers: number;
@@ -172,7 +172,6 @@ export function isInkling2MiniPublishedGeometry(cfg: {
 		cfg.hiddenSize === 2304 &&
 		cfg.numHiddenLayers === INKLING_2_MINI_DEFAULT_PREWARM_LAYERS &&
 		cfg.nRoutedExperts === INKLING_2_MINI_DEFAULT_PREWARM_EXPERTS &&
-		cfg.numExpertsPerTok === 8 &&
 		cfg.intermediateSize === 1152 &&
 		cfg.loopStart === 6 &&
 		cfg.loopEnd === 18

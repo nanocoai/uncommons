@@ -6,27 +6,178 @@ type WorkletEvent =
   | Capture
   | { type: "played"; row: number; endSample: number }
   | { type: "flushed"; row: number; dropped: number }
-  | { type: "rejected"; row: number };
+  | { type: "rejected"; row: number }
+  | { type: "dropped"; row: number };
 type Trace = string;
 type Backend = {
   receive(frame: Capture, playback: (pcm: Float32Array, trace: Trace) => void): void;
   close?: () => void;
 };
 
-type Mode = "loopback" | "mic" | "duplex";
+type Mode = "loopback" | "mic" | "duplex" | "native";
 
-const loop = document.querySelector<HTMLButtonElement>("#loop")!;
-const mic = document.querySelector<HTMLButtonElement>("#mic")!;
-const duplex = document.querySelector<HTMLButtonElement>("#duplex")!;
-const stop = document.querySelector<HTMLButtonElement>("#stop")!;
-const endpointInput = document.querySelector<HTMLInputElement>("#endpoint");
-const budgetSelect = document.querySelector<HTMLSelectElement>("#budget");
-const speechBox = document.querySelector<HTMLInputElement>("#speech");
-const status = document.querySelector<HTMLParagraphElement>("#status")!;
-const replyBox = document.querySelector<HTMLPreElement>("#reply");
-const trace = document.querySelector<HTMLPreElement>("#trace")!;
+const nativeBtn = typeof document !== "undefined" ? document.querySelector<HTMLButtonElement>("#native") : null;
+const loop = typeof document !== "undefined" ? document.querySelector<HTMLButtonElement>("#loop") : null;
+const mic = typeof document !== "undefined" ? document.querySelector<HTMLButtonElement>("#mic") : null;
+const duplex = typeof document !== "undefined" ? document.querySelector<HTMLButtonElement>("#duplex") : null;
+const stop = typeof document !== "undefined" ? document.querySelector<HTMLButtonElement>("#stop") : null;
+const endpointInput = typeof document !== "undefined" ? document.querySelector<HTMLInputElement>("#endpoint") : null;
+const budgetSelect = typeof document !== "undefined" ? document.querySelector<HTMLSelectElement>("#budget") : null;
+const speechBox = typeof document !== "undefined" ? document.querySelector<HTMLInputElement>("#speech") : null;
+const status = typeof document !== "undefined" ? document.querySelector<HTMLParagraphElement>("#status") : null;
+const replyBox = typeof document !== "undefined" ? document.querySelector<HTMLPreElement>("#reply") : null;
+const trace = typeof document !== "undefined" ? document.querySelector<HTMLPreElement>("#trace") : null;
 
 let close: (() => void) | undefined;
+
+const NATIVE_MIMI_RATE = 24000;
+const NATIVE_MIMI_SAMPLES = 1920;
+
+/** Strictly causal within-row linear resampler between AudioContext rate and 24 kHz Mimi grid. */
+export function resampleLinear(input: Float32Array, outLen: number): Float32Array {
+  if (input.length === outLen) return input.slice();
+  const out = new Float32Array(outLen);
+  if (input.length === 0 || outLen === 0) return out;
+  const ratio = input.length / outLen;
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const i0 = Math.min(input.length - 1, Math.floor(pos));
+    const i1 = Math.min(input.length - 1, i0 + 1);
+    const frac = pos - i0;
+    out[i] = input[i0]! * (1 - frac) + input[i1]! * frac;
+  }
+  return out;
+}
+
+export function float32ToPcm16Base64(pcm: Float32Array): string {
+  const bytes = new Uint8Array(pcm.length * 2);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < pcm.length; i++) {
+    const s = Math.max(-1, Math.min(1, pcm[i]!));
+    view.setInt16(i * 2, Math.round(s * 32767), true);
+  }
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]!);
+  return btoa(bin);
+}
+
+export function pcm16Base64ToFloat32(b64: string, expectedSamples: number): Float32Array {
+  const bin = atob(b64);
+  if (bin.length !== expectedSamples * 2) {
+    throw new Error(`Expected ${expectedSamples * 2} PCM16 bytes, got ${bin.length}`);
+  }
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const view = new DataView(bytes.buffer);
+  const out = new Float32Array(expectedSamples);
+  for (let i = 0; i < expectedSamples; i++) out[i] = view.getInt16(i * 2, true) / 32768;
+  return out;
+}
+
+type NativeStepResponse = {
+  ok: boolean;
+  row?: number;
+  text_token?: number;
+  audio_codes?: number[];
+  yield_prob?: number;
+  yielded?: boolean;
+  mimi_decoded?: boolean;
+  out_rms?: number;
+  step_ms?: number;
+  pcm16_b64?: string;
+  error?: string;
+};
+
+/** Native 80 ms audio-in -> audio-out bridge (zero Web Speech STT, zero browser speechSynthesis TTS). */
+function createNativeDuplexBackend(
+  rate: number,
+  frameSamples: number,
+  workletPort: MessagePort,
+  onMeta: (summary: string, detailText: string) => void,
+): Backend {
+  const controller = new DuplexController({ sampleRate: rate });
+  const abortController = new AbortController();
+  let inFlight = false;
+  let playbackEpoch = 0;
+  let stepped = 0;
+  let skipped = 0;
+  let yieldedCount = 0;
+  let lastStepMs = 0;
+  let lastYieldProb = 0;
+  let lastRms = 0;
+  let lastCodes = "";
+  let lastError = "";
+  let closed = false;
+
+  return {
+    receive(frame, playback) {
+      if (closed) return;
+      const ctrlStep = controller.step(frame.pcm);
+      if (ctrlStep.flushPlayback) {
+        playbackEpoch++;
+        workletPort.postMessage({ type: "flush", row: frame.row });
+      }
+      if (inFlight) {
+        skipped++;
+        onMeta(
+          `native=busy · stepped=${stepped} · skipped=${skipped} · yielded=${yieldedCount} · last=${lastStepMs.toFixed(1)} ms`,
+          `Native 80 ms audio-in -> audio-out (zero STT/TTS)\nlast codes=[${lastCodes}] · yield_prob=${lastYieldProb.toFixed(3)} · out_rms=${lastRms.toFixed(4)}${lastError ? `\nerror=${lastError}` : ""}`,
+        );
+        return;
+      }
+      inFlight = true;
+      const requestEpoch = playbackEpoch;
+      const pcm24k = resampleLinear(frame.pcm, NATIVE_MIMI_SAMPLES);
+      const pcm16_b64 = float32ToPcm16Base64(pcm24k);
+      void fetch("./native-duplex/step", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        signal: abortController.signal,
+        body: JSON.stringify({ pcm16_b64, reset_on_yield: true }),
+      })
+        .then(async (res) => {
+          const data = (await res.json()) as NativeStepResponse;
+          // A local barge-in invalidates replies that were already in flight.
+          if (closed || requestEpoch !== playbackEpoch) return;
+          if (!res.ok || !data.ok || !data.pcm16_b64) {
+            throw new Error(data.error ?? `Missing native audio (HTTP ${res.status})`);
+          }
+          const out24k = pcm16Base64ToFloat32(data.pcm16_b64, NATIVE_MIMI_SAMPLES);
+          stepped++;
+          lastStepMs = data.step_ms ?? 0;
+          lastYieldProb = data.yield_prob ?? 0;
+          lastRms = data.out_rms ?? 0;
+          lastCodes = (data.audio_codes ?? []).join(",");
+          lastError = "";
+          if (data.yielded) {
+            yieldedCount++;
+            workletPort.postMessage({ type: "flush", row: frame.row });
+          }
+          const outNative = resampleLinear(out24k, frameSamples);
+          const tag = data.yielded
+            ? `NATIVE_YIELD (p=${lastYieldProb.toFixed(2)}, ${lastStepMs.toFixed(1)} ms)`
+            : `NATIVE_ROW #${data.row ?? stepped} (mimi=${data.mimi_decoded ? "on" : "off"}, rms=${lastRms.toFixed(4)}, ${lastStepMs.toFixed(1)} ms)`;
+          onMeta(
+            `native=ok · stepped=${stepped} · skipped=${skipped} · yielded=${yieldedCount} · row=${lastStepMs.toFixed(1)} ms · mimi=${data.mimi_decoded ? "on" : "off"}`,
+            `Native 80 ms audio-in -> audio-out (zero STT/TTS · ${NATIVE_MIMI_RATE} Hz Mimi)\nmodel_row=${data.row ?? 0} · text_id=${data.text_token ?? -1} · yield_prob=${lastYieldProb.toFixed(3)} · out_rms=${lastRms.toFixed(4)}\ncodes=[${lastCodes}]`,
+          );
+          playback(outNative, tag);
+        })
+        .catch((err) => {
+          if (closed || abortController.signal.aborted) return;
+          lastError = err instanceof Error ? err.message : String(err);
+          onMeta(`native=err · ${lastError}`, `Native bridge error: ${lastError}`);
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    },
+    close() {
+      closed = true;
+      abortController.abort();
+    },
+  };
+}
 
 /** Calibrated spoken token cap: ~3.2 spoken words/s (~4.5 tokens/s) under the turn-length ceiling. */
 export function calibratedMaxTokensForTurnMs(maxTurnMs: number): number {
@@ -217,6 +368,8 @@ function createDuplexBackend(
 }
 
 async function start(mode: Mode) {
+  if (!loop || !mic || !duplex || !stop || !status || !trace) return;
+  if (nativeBtn) nativeBtn.disabled = true;
   loop.disabled = mic.disabled = duplex.disabled = true;
   status.textContent = "Starting audio";
   trace.textContent = "";
@@ -239,11 +392,25 @@ async function start(mode: Mode) {
     }
     stream?.getTracks().forEach((track) => track.stop());
     if (context) void context.close();
+    if (nativeBtn) nativeBtn.disabled = false;
     loop.disabled = mic.disabled = duplex.disabled = false;
     stop.disabled = true;
     close = undefined;
   };
   try {
+    if (mode === "native") {
+      const stRes = await fetch("./native-duplex/status", { cache: "no-store" });
+      const st = (await stRes.json()) as { configured?: boolean; ready?: boolean; error?: string; backbone?: string; backbone_mode?: string; mimi_loaded?: boolean };
+      if (!st.configured) {
+        throw new Error("Native duplex server not configured. Start serve.ts with --native-url http://127.0.0.1:4197.");
+      }
+      if (st.error) throw new Error(`Native duplex worker error: ${st.error}`);
+      if (!st.ready) throw new Error("Native worker is still loading. Try again when ready.");
+      if (!st.mimi_loaded) throw new Error("Native audio requires Mimi. Start the worker with --mimi <mimi-dir>.");
+      status.textContent = `Native worker ready (${st.backbone ?? "duplex"}, ${st.backbone_mode ?? "mode unknown"}, mimi=true); resetting session`;
+      const resetRes = await fetch("./native-duplex/reset", { method: "POST" });
+      if (!resetRes.ok) throw new Error(`Native duplex reset failed: HTTP ${resetRes.status}`);
+    }
     if (mode === "duplex" && speechBox?.checked) {
       speech = await createOnDeviceSpeech((note) => { status.textContent = note; });
       status.textContent = speech.note;
@@ -264,7 +431,7 @@ async function start(mode: Mode) {
     });
     workletPort = worklet.port;
     const output = context.createGain();
-    output.gain.value = mode === "duplex" ? 0.25 : 0;
+    output.gain.value = mode === "duplex" || mode === "native" ? 0.5 : 0;
     const rate = context.sampleRate;
     const frameSamples = Math.round(rate * 0.08);
     let captured = 0;
@@ -272,6 +439,12 @@ async function start(mode: Mode) {
     let flushed = 0;
     let gaps = 0;
     let rejected = 0;
+    let dropped = 0;
+    const droppedRows: number[] = [];
+    // Underrun silence, per sedge's art_ee5ba5ab9f rule: the gap between one played row's end and the next row's start,
+    // within a flush epoch. Priming before the first row and drain after the last are not counted.
+    let lastPlayedEnd: number | undefined;
+    let underrunSamples = 0;
     let lastEnd: number | undefined;
     let maxTransitMs = 0;
     let previousArrival: number | undefined;
@@ -282,16 +455,21 @@ async function start(mode: Mode) {
     const endpoint = endpointInput?.value.trim() || "./inkling";
     const maxTurnMs = Number(budgetSelect?.value ?? "12") * 1000;
     activeBackend =
-      mode === "duplex"
-        ? createDuplexBackend(rate, frameSamples, worklet.port, endpoint, maxTurnMs, (meta, replyText) => {
+      mode === "native"
+        ? createNativeDuplexBackend(rate, frameSamples, worklet.port, (meta, detailText) => {
             duplexMeta = meta;
-            if (replyBox) replyBox.textContent = replyText;
-          }, speech)
-        : { receive: (frame, playback) => playback(frame.pcm, frame.row ? "loopback" : "ONSET") };
+            if (replyBox) replyBox.textContent = detailText;
+          })
+        : mode === "duplex"
+          ? createDuplexBackend(rate, frameSamples, worklet.port, endpoint, maxTurnMs, (meta, replyText) => {
+              duplexMeta = meta;
+              if (replyBox) replyBox.textContent = replyText;
+            }, speech)
+          : { receive: (frame, playback) => playback(frame.pcm, frame.row ? "loopback" : "ONSET") };
 
     let settings = "";
     let hasSignal = false;
-    if (mode === "mic" || mode === "duplex") {
+    if (mode === "mic" || mode === "duplex" || mode === "native") {
       stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: { exact: true } } });
       settings = "AEC setting " + String(stream.getAudioTracks()[0]?.getSettings().echoCancellation);
       context.createMediaStreamSource(stream).connect(worklet);
@@ -325,23 +503,37 @@ async function start(mode: Mode) {
       } else if (data.type === "played") {
         if (mode === "loopback" && data.row !== played) gaps++;
         played++;
+        const startSample = data.endSample - frameSamples;
+        // Overlapping rows can't come from this worklet; report n/a rather than clamp to zero.
+        if (lastPlayedEnd !== undefined) underrunSamples += startSample >= lastPlayedEnd ? startSample - lastPlayedEnd : NaN;
+        lastPlayedEnd = data.endSample;
         // Output completion includes one frame of playback.
         maxTransitMs = Math.max(maxTransitMs, ((data.endSample - lastEnd! + (captured - played) * frameSamples) * 1000) / rate);
       } else if (data.type === "flushed") {
         flushed += data.dropped;
+        lastPlayedEnd = undefined;
+      } else if (data.type === "dropped") {
+        // Stall recovery skipped a late row. Loopback requires every row, so it still fails below.
+        dropped++;
+        if (mode === "loopback") droppedRows.push(data.row);
       } else {
         rejected++;
       }
       trace.textContent = recent.join("\n");
       if (mode === "mic") {
         status.textContent = `${settings} · ${captured} frames · Mic signal ${hasSignal ? "detected" : "pending"}`;
-      } else if (mode === "duplex") {
-        status.textContent = `${settings} · ${captured} rows · flushed ${flushed} · ${duplexMeta}`;
+      } else if (mode === "duplex" || mode === "native") {
+        status.textContent = `${settings} · ${captured} rows · played ${played} · flushed ${flushed}${dropped ? ` · dropped ${dropped}` : ""} · ${duplexMeta}`;
       } else {
-        status.textContent = `${captured}/750 captured · ${played} played · ${gaps} gaps · ${rejected} rejected`;
+        const rows = dropped ? ` (row${dropped > 1 ? "s" : ""} ${droppedRows.join(", ")})` : "";
+        const underrun = Number.isNaN(underrunSamples) ? "n/a" : `${((underrunSamples * 1000) / rate).toFixed(1)} ms`;
+        status.textContent = `${captured}/750 captured · ${played} played · ${gaps} gaps · ${rejected} rejected${dropped ? ` · ${dropped} dropped${rows}` : ""} · underrun ${underrun}`;
       }
-      if (mode === "loopback" && played === 750) {
-        status.textContent += ` · ${rate} Hz · Max delivery jitter ${maxDeliveryJitterMs.toFixed(1)} ms · Max capture-to-play end ${maxTransitMs.toFixed(1)} ms · ${gaps || rejected ? "FAIL" : "PASS"}`;
+      if (mode === "loopback" && (gaps || rejected || dropped)) {
+        status.textContent += " · FAIL";
+        close?.();
+      } else if (mode === "loopback" && played === 750) {
+        status.textContent += ` · ${rate} Hz · Max delivery jitter ${maxDeliveryJitterMs.toFixed(1)} ms · Max capture-to-play end ${maxTransitMs.toFixed(1)} ms · PASS`;
         recent.push("YIELD");
         trace.textContent = recent.join("\n");
         close?.();
@@ -361,10 +553,13 @@ async function start(mode: Mode) {
   }
 }
 
-loop.onclick = () => void start("loopback");
-mic.onclick = () => void start("mic");
-duplex.onclick = () => void start("duplex");
-stop.onclick = () => {
-  status.textContent += " · Stopped";
-  close?.();
-};
+if (nativeBtn) nativeBtn.onclick = () => void start("native");
+if (loop) loop.onclick = () => void start("loopback");
+if (mic) mic.onclick = () => void start("mic");
+if (duplex) duplex.onclick = () => void start("duplex");
+if (stop && status) {
+  stop.onclick = () => {
+    status.textContent += " · Stopped";
+    close?.();
+  };
+}

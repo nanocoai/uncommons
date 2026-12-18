@@ -5,7 +5,7 @@
 //   bun open-yap.ts check [--out DIR]
 //   bun open-yap.ts gaps [--out DIR]   (needs only the JSON: fetch --json-only)
 //
-// fetch: range-reads the pinned tar's headers, then downloads only the members it needs
+// fetch: uses the pinned tar layout to download only the members it needs
 //        (a.flac, b.flac, json; previews are skipped by default). Resumable: partial files
 //        continue from their size, finished files of the right size are skipped.
 // check: verifies each conversation from local files (FLAC headers: 48 kHz, mono, a and b the
@@ -45,20 +45,39 @@ async function range(start: number, end: number): Promise<Response> {
   }
 }
 
-async function indexTar(): Promise<Member[]> {
+// Member sizes in archive order for REV, read from the 64 tar headers.
+// Each conversation has a preview, speaker A, speaker B and metadata.
+// Update alongside REV and TAR_BYTES when changing the pinned sample.
+const SIZES: [string, number, number, number, number][] = [
+  ["conv_bcff0c2a0be7", 34610349, 58510280, 43209043, 957126],
+  ["conv_756ee444d825", 70715949, 120701480, 91087896, 1937410],
+  ["conv_d4005da6db98", 27467181, 34155437, 27268780, 594979],
+  ["conv_31bedfc99b53", 22147245, 24209988, 21767472, 445594],
+  ["conv_cb37687ec915", 40927149, 75776645, 43887047, 960061],
+  ["conv_0c917fc63b3b", 18934701, 13386691, 25722873, 355478],
+  ["conv_10cf7f6ff081", 22031277, 15191972, 29755499, 398623],
+  ["conv_e11edcca8521", 25210029, 47074390, 27011655, 583631],
+  ["conv_04692967d40e", 16245549, 23190185, 10497644, 321481],
+  ["conv_5a798c657bb0", 20370093, 33667724, 26672113, 545331],
+  ["conv_2e4aec4666d8", 16040109, 21094901, 10699842, 339442],
+  ["conv_aa4777220a1e", 57672621, 102193419, 72228704, 1505998],
+  ["conv_b98b64206aee", 16246701, 21776533, 11756233, 342391],
+  ["conv_31982da49c73", 43595949, 84445664, 44908352, 1128646],
+  ["conv_14f897f75018", 22434093, 20800343, 26055706, 451996],
+  ["conv_f5c0b02f01e2", 59291565, 98973868, 83419992, 1128396],
+];
+
+function indexTar(): Member[] {
   const out: Member[] = [];
-  const str = (h: Uint8Array, a: number, l: number) => new TextDecoder().decode(h.subarray(a, a + l)).replace(/\0[\s\S]*$/, "");
-  for (let off = 0; off < TAR_BYTES; ) {
-    const h = new Uint8Array(await (await range(off, off + 511)).arrayBuffer());
-    if (h.every((b) => b === 0)) break;
-    const prefix = str(h, 345, 155);
-    const name = (prefix ? prefix + "/" : "") + str(h, 0, 100);
-    const size = parseInt(str(h, 124, 12).trim(), 8);
-    const type = str(h, 156, 1) || "0";
-    if (type !== "0") throw new Error(`unexpected tar entry type ${type} for ${name}`);
-    out.push({ name, offset: off + 512, size });
-    off += 512 + Math.ceil(size / 512) * 512;
+  let offset = 0;
+  for (const [id, ...sizes] of SIZES) {
+    for (const [i, ext] of ["preview.mp3", "a.flac", "b.flac", "json"].entries()) {
+      const size = sizes[i];
+      out.push({ name: id + "." + ext, offset: offset + 512, size });
+      offset += 512 + Math.ceil(size / 512) * 512;
+    }
   }
+  if (offset + 1024 !== TAR_BYTES) throw new Error("Open Yap member sizes do not match the pinned tar");
   return out;
 }
 
@@ -87,7 +106,7 @@ async function download(m: Member, dir: string) {
 async function cmdFetch() {
   mkdirSync(OUT, { recursive: true });
   const only = opt("--only")?.split(",");
-  const members = (await indexTar()).filter((m) =>
+  const members = indexTar().filter((m) =>
     (args.includes("--with-preview") || !m.name.endsWith(".preview.mp3")) &&
     (!args.includes("--json-only") || m.name.endsWith(".json")) &&
     (!only || only.some((k) => m.name.startsWith(k + "."))));

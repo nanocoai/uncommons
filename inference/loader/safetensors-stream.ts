@@ -228,6 +228,90 @@ function spanHashName(span: SafetensorsRangeSpan): string {
 	return `span_${String(span.index).padStart(5, "0")}_${span.fileStart}_${span.byteLength}.sha256`;
 }
 
+function abortReason(signal: AbortSignal): unknown {
+	return signal.reason !== undefined ? signal.reason : new DOMException("The operation was aborted.", "AbortError");
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return promise;
+	if (signal.aborted) {
+		promise.catch(() => {});
+		return Promise.reject(abortReason(signal));
+	}
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => {
+			promise.catch(() => {});
+			reject(abortReason(signal));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(err) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(err);
+			},
+		);
+	});
+}
+
+function pushDualScopes(device: GPUDevice): void {
+	device.pushErrorScope("out-of-memory");
+	try {
+		device.pushErrorScope("validation");
+	} catch (err) {
+		try {
+			device.popErrorScope().catch(() => {});
+		} catch {
+			// Best-effort unwind of outer out-of-memory scope.
+		}
+		throw err;
+	}
+}
+
+function popDualScopes(
+	device: GPUDevice,
+	suppressPopThrow: boolean,
+): { valP: Promise<GPUError | null>; oomP: Promise<GPUError | null> } {
+	let valP: Promise<GPUError | null> | null = null;
+	let oomP: Promise<GPUError | null> | null = null;
+	let firstErr: unknown;
+	let hasErr = false;
+	try {
+		valP = device.popErrorScope();
+		valP.catch(() => {});
+	} catch (err) {
+		firstErr = err;
+		hasErr = true;
+	}
+	try {
+		oomP = device.popErrorScope();
+		oomP.catch(() => {});
+	} catch (err) {
+		if (!hasErr) {
+			firstErr = err;
+			hasErr = true;
+		}
+	}
+	if (hasErr && !suppressPopThrow) throw firstErr;
+	return {
+		valP: valP ?? Promise.resolve(null),
+		oomP: oomP ?? Promise.resolve(null),
+	};
+}
+
+function destroyBuffers(buffers: readonly GPUBuffer[]): void {
+	for (const b of buffers) {
+		try {
+			b.destroy();
+		} catch {
+			// Isolate teardown so one failing destroy() never leaks remaining banks or masks primary errors.
+		}
+	}
+}
+
 async function readOpfsSpan(
 	dir: FileSystemDirectoryHandle,
 	span: SafetensorsRangeSpan,
@@ -242,6 +326,7 @@ async function readOpfsSpan(
 	}
 	if (file.size !== span.byteLength) return { bytes: null, corrupted: true };
 	const bytes = new Uint8Array(await file.arrayBuffer());
+	if (bytes.byteLength !== span.byteLength) return { bytes: null, corrupted: true };
 	if (!verifySha256) return { bytes, corrupted: false };
 
 	let expectedDigest: string;
@@ -264,41 +349,59 @@ async function writeOpfsSpan(
 	span: SafetensorsRangeSpan,
 	bytes: Uint8Array<ArrayBuffer>,
 	writeHash: boolean,
+	signal?: AbortSignal,
 ): Promise<void> {
+	signal?.throwIfAborted();
 	const binName = spanFileName(span);
 	const hashName = spanHashName(span);
 	const cleanupPartial = async () => {
 		await dir.removeEntry(hashName).catch(() => {});
 		await dir.removeEntry(binName).catch(() => {});
 	};
-	if (writeHash) {
-		await dir.removeEntry(hashName).catch(() => {});
-	}
+	await awaitWithAbort(dir.removeEntry(hashName).catch(() => {}), signal);
+	let activeWriter: FileSystemWritableFileStream | null = null;
+	const onAbort = () => {
+		const w = activeWriter;
+		activeWriter = null;
+		if (w) void w.abort().catch(() => {});
+	};
+	signal?.addEventListener("abort", onAbort, { once: true });
 	try {
-		const fh = await dir.getFileHandle(binName, { create: true });
-		const writer = await fh.createWritable();
+		const fh = await awaitWithAbort(dir.getFileHandle(binName, { create: true }), signal);
+		const writer = await awaitWithAbort(fh.createWritable(), signal);
+		activeWriter = writer;
 		try {
-			await writer.write(bytes);
-			await writer.close();
+			await awaitWithAbort(writer.write(bytes), signal);
+			await awaitWithAbort(writer.close(), signal);
+			activeWriter = null;
 		} catch (err) {
-			await writer.abort().catch(() => {});
+			activeWriter = null;
+			const abortP = writer.abort().catch(() => {});
+			if (!signal?.aborted) await abortP;
 			throw err;
 		}
 		if (writeHash) {
-			const digest = await sha256Hex(bytes);
-			const hh = await dir.getFileHandle(hashName, { create: true });
-			const hw = await hh.createWritable();
+			const digest = await awaitWithAbort(sha256Hex(bytes), signal);
+			const hh = await awaitWithAbort(dir.getFileHandle(hashName, { create: true }), signal);
+			const hw = await awaitWithAbort(hh.createWritable(), signal);
+			activeWriter = hw;
 			try {
-				await hw.write(digest);
-				await hw.close();
+				await awaitWithAbort(hw.write(digest), signal);
+				await awaitWithAbort(hw.close(), signal);
+				activeWriter = null;
 			} catch (err) {
-				await hw.abort().catch(() => {});
+				activeWriter = null;
+				const abortP = hw.abort().catch(() => {});
+				if (!signal?.aborted) await abortP;
 				throw err;
 			}
 		}
 	} catch (err) {
-		await cleanupPartial();
+		const cleanP = cleanupPartial();
+		if (!signal?.aborted) await cleanP;
 		throw err;
+	} finally {
+		signal?.removeEventListener("abort", onAbort);
 	}
 }
 
@@ -309,10 +412,31 @@ async function fetchRangeSpan(
 	fetchFn: typeof fetch,
 	signal?: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
-	const response = await fetchFn(url, {
-		headers: { Range: `bytes=${span.fileStart}-${span.fileEnd}` },
-		signal,
-	});
+	signal?.throwIfAborted();
+	let abortedBeforeFetch = false;
+	const onFetchAbort = () => {
+		abortedBeforeFetch = true;
+	};
+	signal?.addEventListener("abort", onFetchAbort, { once: true });
+	let response: Response;
+	try {
+		const fetchP = fetchFn(url, {
+			headers: { Range: `bytes=${span.fileStart}-${span.fileEnd}` },
+			signal,
+		});
+		fetchP.then(
+			(lateRes) => {
+				if (abortedBeforeFetch && lateRes?.body && !lateRes.body.locked) {
+					void lateRes.body.cancel(signal?.reason).catch(() => {});
+				}
+			},
+			() => {},
+		);
+		response = await awaitWithAbort(fetchP, signal);
+	} finally {
+		signal?.removeEventListener("abort", onFetchAbort);
+	}
+	let bodyHasReader = false;
 	try {
 		if (response.status !== 206) {
 			throw new Error(`Expected HTTP 206 for span ${span.index} (${span.fileStart}-${span.fileEnd}), got ${response.status}`);
@@ -340,31 +464,63 @@ async function fetchRangeSpan(
 		if (!response.body) throw new Error(`Missing response body for span ${span.index}`);
 		const out = new Uint8Array(span.byteLength);
 		const reader = response.body.getReader();
+		bodyHasReader = true;
 		let received = 0;
 		let complete = false;
+		let readerCancelled = false;
+		const triggerCancel = () => {
+			if (readerCancelled) return;
+			readerCancelled = true;
+			void reader.cancel(signal?.aborted ? signal.reason : undefined).catch(() => {});
+		};
+		const onAbort = () => {
+			void triggerCancel();
+		};
+		if (signal) {
+			if (signal.aborted) {
+				void triggerCancel();
+				try {
+					reader.releaseLock();
+				} catch {
+					// Best-effort lock release.
+				}
+				throw abortReason(signal);
+			}
+			signal.addEventListener("abort", onAbort, { once: true });
+		}
 		try {
 			while (true) {
-				const next = await reader.read();
+				const next = await awaitWithAbort(reader.read(), signal);
 				if (next.done) {
 					complete = true;
 					break;
 				}
-				if (next.value.byteLength > span.byteLength - received) {
+				const chunk = next.value;
+				if (!chunk || chunk.byteLength === 0) continue;
+				if (chunk.byteLength > span.byteLength - received) {
 					throw new Error(`Span ${span.index} response exceeded ${span.byteLength} bytes`);
 				}
-				out.set(next.value, received);
-				received += next.value.byteLength;
+				out.set(chunk, received);
+				received += chunk.byteLength;
 			}
 		} finally {
-			if (!complete) await reader.cancel().catch(() => {});
-			reader.releaseLock();
+			signal?.removeEventListener("abort", onAbort);
+			// Cancellation may stall. Release the reader so the loader can destroy its GPU banks.
+			if (!complete) triggerCancel();
+			try {
+				reader.releaseLock();
+			} catch {
+				// Best-effort lock release; never mask primary error.
+			}
 		}
 		if (received !== span.byteLength) {
 			throw new Error(`Span ${span.index} truncated: got ${received}/${span.byteLength} bytes`);
 		}
 		return out;
 	} catch (err) {
-		if (response.body && !response.body.locked) await response.body.cancel().catch(() => {});
+		if (!bodyHasReader && response.body && !response.body.locked) {
+			void response.body.cancel(signal?.aborted ? signal.reason : undefined).catch(() => {});
+		}
 		throw err;
 	}
 }
@@ -452,16 +608,18 @@ export async function streamSafetensorsToGpu(
 	signal?.throwIfAborted();
 	const mergeGapBytes = opts.mergeGapBytes ?? 0;
 	const spans = planSafetensorsRanges(plan, { maxChunkBytes, mergeGapBytes });
-	const cacheKey = opts.cacheKey ?? (await computeSafetensorsCacheKey(url, header, plan, maxChunkBytes, mergeGapBytes));
+	const cacheKey =
+		opts.cacheKey ?? (await awaitWithAbort(computeSafetensorsCacheKey(url, header, plan, maxChunkBytes, mergeGapBytes), signal));
 
 	const wantOpfs = opts.useOpfs ?? (typeof navigator !== "undefined" && typeof navigator.storage?.getDirectory === "function");
 	let cacheDir: FileSystemDirectoryHandle | null = null;
 	if (wantOpfs) {
 		assertSafeCacheKey(cacheKey);
-		const root = opts.directory ?? (await navigator.storage.getDirectory());
-		const parent = await root.getDirectoryHandle("safetensors-cache", { create: true });
-		cacheDir = await parent.getDirectoryHandle(cacheKey, { create: true });
+		const root = opts.directory ?? (await awaitWithAbort(navigator.storage.getDirectory(), signal));
+		const parent = await awaitWithAbort(root.getDirectoryHandle("safetensors-cache", { create: true }), signal);
+		cacheDir = await awaitWithAbort(parent.getDirectoryHandle(cacheKey, { create: true }), signal);
 	}
+	signal?.throwIfAborted();
 
 	const buffers: GPUBuffer[] = [];
 	const file = { total: header.totalFileBytes };
@@ -472,10 +630,9 @@ export async function streamSafetensorsToGpu(
 				throw new RangeError(`Bank ${bank.bankIndex} (${bank.byteLength} B) exceeds device limit (${maxBuf} B)`);
 			}
 		}
-		device.pushErrorScope("out-of-memory");
-		device.pushErrorScope("validation");
-		let allocValP: Promise<GPUError | null>;
-		let allocOomP: Promise<GPUError | null>;
+		pushDualScopes(device);
+		let allocPrimaryThrown = false;
+		let allocScopes!: { valP: Promise<GPUError | null>; oomP: Promise<GPUError | null> };
 		try {
 			for (const bank of plan.banks) {
 				const size = Math.max(4, Math.ceil(bank.byteLength / 4) * 4);
@@ -487,13 +644,13 @@ export async function streamSafetensorsToGpu(
 					}),
 				);
 			}
+		} catch (err) {
+			allocPrimaryThrown = true;
+			throw err;
 		} finally {
-			allocValP = device.popErrorScope();
-			allocOomP = device.popErrorScope();
-			allocValP.catch(() => {});
-			allocOomP.catch(() => {});
+			allocScopes = popDualScopes(device, allocPrimaryThrown);
 		}
-		const [allocValErr, allocOomErr] = await Promise.all([allocValP, allocOomP]);
+		const [allocValErr, allocOomErr] = await awaitWithAbort(Promise.all([allocScopes.valP, allocScopes.oomP]), signal);
 		const allocErr = allocOomErr ?? allocValErr;
 		if (allocErr) throw new Error(`GPU bank allocation failed: ${allocErr.message}`);
 		signal?.throwIfAborted();
@@ -513,10 +670,11 @@ export async function streamSafetensorsToGpu(
 			let wasCorrupted = false;
 			if (cacheDir) {
 				try {
-					const cached = await readOpfsSpan(cacheDir, span, verifySha256);
+					const cached = await awaitWithAbort(readOpfsSpan(cacheDir, span, verifySha256), signal);
 					wasCorrupted = cached.corrupted;
 					bytes = cached.bytes;
-				} catch {
+				} catch (err) {
+					if (signal?.aborted) throw err;
 					// Transient OPFS read/lock error: fall back cleanly to HTTP Range.
 					bytes = null;
 				}
@@ -529,36 +687,37 @@ export async function streamSafetensorsToGpu(
 				signal?.throwIfAborted();
 				if (cacheDir) {
 					try {
-						await writeOpfsSpan(cacheDir, span, bytes, verifySha256);
-					} catch {
+						await writeOpfsSpan(cacheDir, span, bytes, verifySha256, signal);
+					} catch (err) {
+						if (signal?.aborted) throw err;
 						// QuotaExceededError or OPFS lock failure: continue uploading to GPU without failing load.
 						cacheDir = null;
 					}
 				}
-				if (wasCorrupted) spansHealed++;
+				if (wasCorrupted && cacheDir !== null) spansHealed++;
 				downloadedBytes += span.byteLength;
 				spansDownloaded++;
 			}
 
 			// Push and pop GPU error scopes synchronously around scatterSpanToGpu only so network/OPFS/fence awaits
 			// never hold scopes open on the shared device stack or let unrelated GPU errors mask client aborts.
-			device.pushErrorScope("out-of-memory");
-			device.pushErrorScope("validation");
-			let uploadValP: Promise<GPUError | null>;
-			let uploadOomP: Promise<GPUError | null>;
+			pushDualScopes(device);
+			let uploadPrimaryThrown = false;
+			let uploadScopes!: { valP: Promise<GPUError | null>; oomP: Promise<GPUError | null> };
 			try {
 				scatterSpanToGpu(device, buffers, span, bytes);
+			} catch (err) {
+				uploadPrimaryThrown = true;
+				throw err;
 			} finally {
-				uploadValP = device.popErrorScope();
-				uploadOomP = device.popErrorScope();
-				uploadValP.catch(() => {});
-				uploadOomP.catch(() => {});
+				uploadScopes = popDualScopes(device, uploadPrimaryThrown);
 			}
-			const [, uploadValErr, uploadOomErr] = await Promise.all([
-				device.queue.onSubmittedWorkDone(),
-				uploadValP,
-				uploadOomP,
-			]);
+			const workDoneP = device.queue.onSubmittedWorkDone();
+			workDoneP.catch(() => {});
+			const [, uploadValErr, uploadOomErr] = await awaitWithAbort(
+				Promise.all([workDoneP, uploadScopes.valP, uploadScopes.oomP]),
+				signal,
+			);
 			const uploadErr = uploadOomErr ?? uploadValErr;
 			if (uploadErr) throw new Error(`GPU bank upload failed: ${uploadErr.message}`);
 			signal?.throwIfAborted();
@@ -607,11 +766,11 @@ export async function streamSafetensorsToGpu(
 			destroy() {
 				if (destroyed) return;
 				destroyed = true;
-				for (const b of buffers) b.destroy();
+				destroyBuffers(buffers);
 			},
 		};
 	} catch (err) {
-		for (const b of buffers) b.destroy();
+		destroyBuffers(buffers);
 		throw err;
 	}
 }

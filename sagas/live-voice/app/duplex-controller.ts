@@ -45,9 +45,9 @@ export interface DuplexControllerOptions {
   eotHangoverMs?: number;
   /** Cumulative barge-in evidence threshold to yield the floor (default 3.6). */
   yieldThreshold?: number;
-  /** Hard turn-length ceiling in ms (0 disables cap; default 0 for open-ended eval, >0 for capped turns). */
+  /** Hard ceiling in ms, rounded down to whole rows. Must fit at least one row; 0 (default) disables the cap. */
   maxTurnMs?: number;
-  /** Fraction of maxTurnMs at which WIND_DOWN is emitted for graceful sentence wrap-up (default 0.75). */
+  /** After this fraction of maxTurnMs, emit WIND_DOWN on the first non-overlap speaking row (default 0.75). */
   softLimitFraction?: number;
 }
 
@@ -265,7 +265,10 @@ export class DuplexController {
     this.yieldThreshold = opts.yieldThreshold ?? 3.6;
 
     const maxTurnMs = opts.maxTurnMs ?? 0;
-    this.hardTurnLimitRows = maxTurnMs > 0 ? Math.max(1, Math.round(maxTurnMs / this.rowMs)) : 0;
+    if (!Number.isFinite(maxTurnMs) || (maxTurnMs !== 0 && maxTurnMs < this.rowMs)) {
+      throw new RangeError(`maxTurnMs (${maxTurnMs}) must be 0 or at least one row (${this.rowMs} ms)`);
+    }
+    this.hardTurnLimitRows = Math.floor(maxTurnMs / this.rowMs);
     const softFrac = Math.min(0.95, Math.max(0.25, opts.softLimitFraction ?? 0.75));
     this.softTurnLimitRows = this.hardTurnLimitRows > 0 ? Math.max(1, Math.floor(this.hardTurnLimitRows * softFrac)) : 0;
   }
@@ -386,8 +389,6 @@ export class DuplexController {
         event = "TURN_END";
       } else {
         windingDown = this.softTurnLimitRows > 0 && this.speakingRows >= this.softTurnLimitRows;
-        const justHitSoftLimit = windingDown && !this.windDownEmitted;
-        if (justHitSoftLimit) this.windDownEmitted = true;
 
         const overlapFloor = Math.max(vadDb, this.userSpeechDb - 18);
         const overlapActive = features.activeSubframes >= 1 && features.peakSubframeDb > overlapFloor;
@@ -426,7 +427,8 @@ export class DuplexController {
           }
         } else {
           this.bargeEvidence = Math.max(0, this.bargeEvidence - 0.8);
-          event = justHitSoftLimit ? "WIND_DOWN" : "SPEAKING";
+          event = windingDown && !this.windDownEmitted ? "WIND_DOWN" : "SPEAKING";
+          if (event === "WIND_DOWN") this.windDownEmitted = true;
         }
       }
     }

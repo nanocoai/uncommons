@@ -1,0 +1,3067 @@
+{
+  "schema_version": 0,
+  "note": "Wave 1 v0 model catalog grounded in the live Inkling 2 Mini WebGPU runtime. Schema v1 will be derived empirically once a second distinct runtime runs end-to-end.",
+  "cdn_base_url": "https://models.uncommons-sandbox.dev",
+  "fallback_mirror_prefix": "/mirror",
+  "models": [
+    {
+      "model_id": "inkling-2-mini",
+      "display_name": "Inkling 2 Mini",
+      "family": "inkling",
+      "runtime": "inkling-webgpu-v1",
+      "architecture": "looped-moe-gqa-sliding-global",
+      "modalities": [
+        "text"
+      ],
+      "languages": [
+        "en",
+        "code"
+      ],
+      "hf_source": "https://huggingface.co/thinkingmachines/Inkling-2-Mini",
+      "hf_revision": "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
+      "profiles": [
+        {
+          "profile_id": "16gb-q25-v1",
+          "display_name": "16 GB Laptop (Q2.5 MoE + Q3A Dense)",
+          "engine_kind": "real",
+          "min_ram_gb": 16,
+          "recommended_expert_cap_gib": 6,
+          "default_context_window": 131072,
+          "max_context_window": 1048576,
+          "pack_manifest_path": "models/inkling-2-mini/16gb-q25-v1/manifest.json",
+          "pack_manifest_sha256": "9b0a2c6ac9240dbe2605d5dcd2c3d938ae4dc914d13c929b3807a0350228e9c4",
+          "boot_storage_bytes": 1569969260,
+          "full_storage_bytes": 9978503276,
+          "shard_bytes": 67108864,
+          "shard_count": 149,
+          "components": [
+            {
+              "slot": "config",
+              "role": "config",
+              "path": "models/inkling-2-mini/16gb-q25-v1/config.json",
+              "bytes": 2722,
+              "sha256": "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "tokenizer",
+              "role": "tokenizer",
+              "path": "models/inkling-2-mini/16gb-q25-v1/tokenizer.json",
+              "bytes": 26178678,
+              "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "quant_config",
+              "role": "quantization_config",
+              "path": "models/inkling-2-mini/16gb-q25-v1/hf_quant_config.json",
+              "bytes": 67924,
+              "sha256": "7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "backbone_dense",
+              "role": "dense_weights",
+              "path": "models/inkling-2-mini/16gb-q25-v1/manifest.json",
+              "bytes": 1543719936,
+              "sha256": "9b0a2c6ac9240dbe2605d5dcd2c3d938ae4dc914d13c929b3807a0350228e9c4",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "moe_experts",
+              "role": "moe_expert_banks",
+              "path": "models/inkling-2-mini/16gb-q25-v1/manifest.json",
+              "bytes": 8408530944,
+              "sha256": "9b0a2c6ac9240dbe2605d5dcd2c3d938ae4dc914d13c929b3807a0350228e9c4",
+              "required_for_boot": false,
+              "affects_kv_state": true
+            }
+          ],
+          "prefix_state": {
+            "supported": true,
+            "state_format": "inkling-kv35-merkle-v3",
+            "kv_format_key": "kv35_hadamard",
+            "replay_semantics": "causal_blocks",
+            "block_tokens": 64,
+            "max_entry_bytes": 134217728,
+            "seed_index_path": "models/inkling-2-mini/16gb-q25-v1/kv-prefix/index.json"
+          }
+        },
+        {
+          "profile_id": "m5-spec-v1",
+          "display_name": "32 GB+ / Apple Silicon High Speed (Q3 MoE + Q4 Dense + DSpark)",
+          "engine_kind": "spec",
+          "min_ram_gb": 32,
+          "recommended_expert_cap_gib": null,
+          "default_context_window": 1048576,
+          "max_context_window": 1048576,
+          "pack_manifest_path": "models/inkling-2-mini/m5-spec-v1/manifest.json",
+          "pack_manifest_sha256": "a418f5de74072a9dc860f2f61380783faafabd92bb08ba4e0c6c8f13755e56e0",
+          "boot_storage_bytes": 1650719852,
+          "full_storage_bytes": 11847418476,
+          "shard_bytes": 67108864,
+          "shard_count": 177,
+          "components": [
+            {
+              "slot": "config",
+              "role": "config",
+              "path": "models/inkling-2-mini/m5-spec-v1/config.json",
+              "bytes": 2722,
+              "sha256": "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "tokenizer",
+              "role": "tokenizer",
+              "path": "models/inkling-2-mini/m5-spec-v1/tokenizer.json",
+              "bytes": 26178678,
+              "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "quant_config",
+              "role": "quantization_config",
+              "path": "models/inkling-2-mini/m5-spec-v1/hf_quant_config.json",
+              "bytes": 67924,
+              "sha256": "7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "backbone_dense",
+              "role": "dense_weights",
+              "path": "models/inkling-2-mini/m5-spec-v1/manifest.json",
+              "bytes": 1624470528,
+              "sha256": "a418f5de74072a9dc860f2f61380783faafabd92bb08ba4e0c6c8f13755e56e0",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "moe_experts",
+              "role": "moe_expert_banks",
+              "path": "models/inkling-2-mini/m5-spec-v1/manifest.json",
+              "bytes": 9937354752,
+              "sha256": "a418f5de74072a9dc860f2f61380783faafabd92bb08ba4e0c6c8f13755e56e0",
+              "required_for_boot": false,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "spec_drafter",
+              "role": "speculative_drafter",
+              "path": "models/inkling-2-mini/m5-spec-v1/manifest.json",
+              "bytes": 259340576,
+              "sha256": "a418f5de74072a9dc860f2f61380783faafabd92bb08ba4e0c6c8f13755e56e0",
+              "required_for_boot": false,
+              "affects_kv_state": false
+            }
+          ],
+          "prefix_state": {
+            "supported": true,
+            "state_format": "inkling-f16-merkle-v3",
+            "kv_format_key": "f16",
+            "replay_semantics": "causal_blocks",
+            "block_tokens": 64,
+            "max_entry_bytes": 268435456,
+            "seed_index_path": "models/inkling-2-mini/m5-spec-v1/kv-prefix/index.json"
+          }
+        },
+        {
+          "profile_id": "8gb-majorana1s-v2",
+          "display_name": "8–16 GB Majorana-1S (1.5bpw Trellis MoE + Q4 Dense)",
+          "engine_kind": "real",
+          "min_ram_gb": 8,
+          "recommended_expert_cap_gib": 3,
+          "default_context_window": 131072,
+          "max_context_window": 1048576,
+          "pack_manifest_path": "models/packs/pack_a2e541b6f640/manifest.json",
+          "pack_manifest_sha256": "19850068110b38f94ece52a3d1c9a3559518ac566f587a312aab844c69ebfa24",
+          "boot_storage_bytes": 1651267446,
+          "full_storage_bytes": 5934179190,
+          "shard_bytes": 67108864,
+          "shard_count": 89,
+          "components": [
+            {
+              "slot": "manifest",
+              "role": "manifest",
+              "path": "models/packs/pack_a2e541b6f640/chunks/b0998ce933d0c7c5479d5aacca295bafb5c022a1fc6403966f28250f0144ce40",
+              "bytes": 547594,
+              "sha256": "b0998ce933d0c7c5479d5aacca295bafb5c022a1fc6403966f28250f0144ce40",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "config",
+              "role": "config",
+              "path": "models/packs/pack_a2e541b6f640/chunks/a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+              "bytes": 2722,
+              "sha256": "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "tokenizer",
+              "role": "tokenizer",
+              "path": "models/packs/pack_a2e541b6f640/chunks/7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+              "bytes": 26178678,
+              "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "quant_config",
+              "role": "quantization_config",
+              "path": "models/packs/pack_a2e541b6f640/chunks/7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143",
+              "bytes": 67924,
+              "sha256": "7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "backbone_dense",
+              "role": "dense_weights",
+              "path": "models/packs/pack_a2e541b6f640/chunks/b0998ce933d0c7c5479d5aacca295bafb5c022a1fc6403966f28250f0144ce40",
+              "bytes": 1624470528,
+              "sha256": "b0998ce933d0c7c5479d5aacca295bafb5c022a1fc6403966f28250f0144ce40",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "moe_experts",
+              "role": "moe_expert_banks",
+              "path": "models/packs/pack_a2e541b6f640/chunks/b0998ce933d0c7c5479d5aacca295bafb5c022a1fc6403966f28250f0144ce40",
+              "bytes": 4282908672,
+              "sha256": "b0998ce933d0c7c5479d5aacca295bafb5c022a1fc6403966f28250f0144ce40",
+              "required_for_boot": false,
+              "affects_kv_state": true
+            }
+          ],
+          "prefix_state": {
+            "supported": true,
+            "state_format": "inkling-kv35-merkle-v3",
+            "kv_format_key": "kv35_hadamard",
+            "replay_semantics": "causal_blocks",
+            "block_tokens": 64,
+            "max_entry_bytes": 134217728,
+            "seed_index_path": "models/inkling-2-mini/8gb-majorana1s-v2/kv-prefix/index.json"
+          },
+          "checkpoint_pack_id": "pack_a2e541b6f640",
+          "training_receipt_sha256": "cf631eabbc6c0930025110065e0d49445d4d311f2de32bb877da2b3c5de56faf"
+        },
+        {
+          "profile_id": "16gb-q25-swift-v2.1",
+          "display_name": "inkling-2-mini (16gb-q25-swift-v2.1)",
+          "engine_kind": "real",
+          "min_ram_gb": 16,
+          "recommended_expert_cap_gib": null,
+          "default_context_window": 32768,
+          "max_context_window": 32768,
+          "pack_manifest_path": "models/packs/pack_a352dbe00955/manifest.json",
+          "pack_manifest_sha256": "7fd655299f9c37c5d4033f10a9188838b7ec4265e51fbdc4794c3c7b1d0936d4",
+          "boot_storage_bytes": 9979735974,
+          "full_storage_bytes": 9979735974,
+          "shard_bytes": 67108864,
+          "shard_count": 153,
+          "components": [
+            {
+              "slot": "manifest_0",
+              "role": "manifest",
+              "path": "models/packs/pack_a352dbe00955/chunks/bfb6f541f548e1982f1a21041636043a9e97462303cfec4180053564e7e9d5be",
+              "bytes": 1232698,
+              "sha256": "bfb6f541f548e1982f1a21041636043a9e97462303cfec4180053564e7e9d5be",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "config_1",
+              "role": "config",
+              "path": "models/packs/pack_a352dbe00955/chunks/a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+              "bytes": 2722,
+              "sha256": "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "tokenizer_2",
+              "role": "tokenizer",
+              "path": "models/packs/pack_a352dbe00955/chunks/7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+              "bytes": 26178678,
+              "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "quant_config_3",
+              "role": "quant_config",
+              "path": "models/packs/pack_a352dbe00955/chunks/7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143",
+              "bytes": 67924,
+              "sha256": "7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_4",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/6a142c4bf8fd72797894664a9db0954b0ed7306c143cb8178d9fd1c82357c6d6",
+              "bytes": 67108864,
+              "sha256": "6a142c4bf8fd72797894664a9db0954b0ed7306c143cb8178d9fd1c82357c6d6",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_5",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/775453ce47d6dfac9ce64738c9441f2afd4c5cecd7d30aea31bd6c86520bc878",
+              "bytes": 67108864,
+              "sha256": "775453ce47d6dfac9ce64738c9441f2afd4c5cecd7d30aea31bd6c86520bc878",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_6",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/1513e5852af3c885155ba297d6319c4ef6536b3bac1d1437f3e77f7d2e0180ba",
+              "bytes": 67108864,
+              "sha256": "1513e5852af3c885155ba297d6319c4ef6536b3bac1d1437f3e77f7d2e0180ba",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_7",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/2bcdb4957c4db1321e734f7722ac1673232b8714aee1e101e713465caf577635",
+              "bytes": 67108864,
+              "sha256": "2bcdb4957c4db1321e734f7722ac1673232b8714aee1e101e713465caf577635",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_8",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/a90df904abfb0f43743a79b589a1b62856421524e370e29eb5847b65822bbea0",
+              "bytes": 67108864,
+              "sha256": "a90df904abfb0f43743a79b589a1b62856421524e370e29eb5847b65822bbea0",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_9",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/a60533a959912d408e99c47016814aba7357ecc206d455dde1927666bc2bb024",
+              "bytes": 67108864,
+              "sha256": "a60533a959912d408e99c47016814aba7357ecc206d455dde1927666bc2bb024",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_10",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/014f99f39bb2a36bc99458fdb8a3e5ed00b613f9310704611222a19b2b94b3f1",
+              "bytes": 67108864,
+              "sha256": "014f99f39bb2a36bc99458fdb8a3e5ed00b613f9310704611222a19b2b94b3f1",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_11",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/b648e9ebb502c02e76af56819d03be121d340b93b7c6a2678f7c16a60018310f",
+              "bytes": 67108864,
+              "sha256": "b648e9ebb502c02e76af56819d03be121d340b93b7c6a2678f7c16a60018310f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_12",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/802065aae964c884f64143b8e9847d9e2316a36a18e7d77e7653476611e84e5b",
+              "bytes": 67108864,
+              "sha256": "802065aae964c884f64143b8e9847d9e2316a36a18e7d77e7653476611e84e5b",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_13",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/6abb29aae9f8bca8241ec7ff04a269aec502299fa1f4e8bcc7746de7438cca68",
+              "bytes": 67108864,
+              "sha256": "6abb29aae9f8bca8241ec7ff04a269aec502299fa1f4e8bcc7746de7438cca68",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_14",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/b04d885715cba3f0a5e8dfbb2eefa936029facad531746bb0cc375b388ae9fe3",
+              "bytes": 67108864,
+              "sha256": "b04d885715cba3f0a5e8dfbb2eefa936029facad531746bb0cc375b388ae9fe3",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_15",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/8fd1e3f858f3352a7ffacf26821e9d4b1858d6163b6d861195a99873af0e4004",
+              "bytes": 67108864,
+              "sha256": "8fd1e3f858f3352a7ffacf26821e9d4b1858d6163b6d861195a99873af0e4004",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_16",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/0eaed333c8985944d1851b272e620bb328770f35c7f68b179f8db5c1e8a1d99d",
+              "bytes": 67108864,
+              "sha256": "0eaed333c8985944d1851b272e620bb328770f35c7f68b179f8db5c1e8a1d99d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_17",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/5ff5e244dcdd362b0f6544d271d960bc9f654ba3074aca875451c623dae0a528",
+              "bytes": 67108864,
+              "sha256": "5ff5e244dcdd362b0f6544d271d960bc9f654ba3074aca875451c623dae0a528",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_18",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/86b097941ada73d10b09b80073693f5031dca6e614441f2bb02505914ae9c42f",
+              "bytes": 67108864,
+              "sha256": "86b097941ada73d10b09b80073693f5031dca6e614441f2bb02505914ae9c42f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_19",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/e0ad1876e55e97f5c2a688f512606f682347f845380ac1db29a503933cceaf38",
+              "bytes": 67108864,
+              "sha256": "e0ad1876e55e97f5c2a688f512606f682347f845380ac1db29a503933cceaf38",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_20",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/b299911a4fdfebaec974176297aa8ebe73a94548d4e88cbcc68c97ad99a06f1e",
+              "bytes": 67108864,
+              "sha256": "b299911a4fdfebaec974176297aa8ebe73a94548d4e88cbcc68c97ad99a06f1e",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_21",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/ca77c3bca86dafeb333f3f03c0fa9f2300ff5eef8ec8d3265b5ec67b7dcd28f7",
+              "bytes": 67108864,
+              "sha256": "ca77c3bca86dafeb333f3f03c0fa9f2300ff5eef8ec8d3265b5ec67b7dcd28f7",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_22",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/bf2b8b142b0ec72ddec1138288852b8d8a2f8da69f0f06926d48439adcf66d55",
+              "bytes": 67108864,
+              "sha256": "bf2b8b142b0ec72ddec1138288852b8d8a2f8da69f0f06926d48439adcf66d55",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_23",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/0a8b036db42b2c8d541b3c615997d9085fa217ccdd990e0bb4ff1d1fbdd74183",
+              "bytes": 67108864,
+              "sha256": "0a8b036db42b2c8d541b3c615997d9085fa217ccdd990e0bb4ff1d1fbdd74183",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_24",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/c4183405e565123bedc4514c3c75ae619a430e9ef686fd2d85e03cae567f379d",
+              "bytes": 67108864,
+              "sha256": "c4183405e565123bedc4514c3c75ae619a430e9ef686fd2d85e03cae567f379d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_25",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/890de86f9d1666fe43822fd63583e192ce365793dacd00a6b75d614d74b1b4b9",
+              "bytes": 67108864,
+              "sha256": "890de86f9d1666fe43822fd63583e192ce365793dacd00a6b75d614d74b1b4b9",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_26",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/efd12e9cdc3327a081696d713cfecd3606df8536942a251f021bc41343803017",
+              "bytes": 67108864,
+              "sha256": "efd12e9cdc3327a081696d713cfecd3606df8536942a251f021bc41343803017",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_27",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/375475d234197e2d7fa80e6c050c7256fcb8a306e1d366aab5c2ac2be8f67b91",
+              "bytes": 67108864,
+              "sha256": "375475d234197e2d7fa80e6c050c7256fcb8a306e1d366aab5c2ac2be8f67b91",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_28",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/99c62789b10d203ba512a9fd1ad18523cd2653f42dc2e3beb888907703b0a584",
+              "bytes": 67108864,
+              "sha256": "99c62789b10d203ba512a9fd1ad18523cd2653f42dc2e3beb888907703b0a584",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_29",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/17e3c29bc5fb768ce4a11a2430599b130631422d91053fa0e213994a75d1ea32",
+              "bytes": 67108864,
+              "sha256": "17e3c29bc5fb768ce4a11a2430599b130631422d91053fa0e213994a75d1ea32",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_30",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/c9ee30cc16ff5d9e39ad839abd481503828962f51d75445b3bf6f8e3a758cf9f",
+              "bytes": 67108864,
+              "sha256": "c9ee30cc16ff5d9e39ad839abd481503828962f51d75445b3bf6f8e3a758cf9f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_31",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/d4633fc9ee66cbd2253abe5e53f77e1f3a464e13833a4f179133074fdcb2f044",
+              "bytes": 67108864,
+              "sha256": "d4633fc9ee66cbd2253abe5e53f77e1f3a464e13833a4f179133074fdcb2f044",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_32",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/5bb18a9c0bdc1d89ac17c5f20ca6a744623a8d2f3a12fcda94825d2a108478df",
+              "bytes": 67108864,
+              "sha256": "5bb18a9c0bdc1d89ac17c5f20ca6a744623a8d2f3a12fcda94825d2a108478df",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_33",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/85be4ceb86540127861718ab65f821f49ecd7247a5e2cb3243d0425f3fb4d56e",
+              "bytes": 67108864,
+              "sha256": "85be4ceb86540127861718ab65f821f49ecd7247a5e2cb3243d0425f3fb4d56e",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_34",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/3e6d0a6e850fa54ad5917fcec51a837104b70ae10972747bcfe64e2059db61c5",
+              "bytes": 67108864,
+              "sha256": "3e6d0a6e850fa54ad5917fcec51a837104b70ae10972747bcfe64e2059db61c5",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_35",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/61a7c6307258e1c13c15fb90cd686bfaf161dbea1987b917aa5636bde5749f37",
+              "bytes": 67108864,
+              "sha256": "61a7c6307258e1c13c15fb90cd686bfaf161dbea1987b917aa5636bde5749f37",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_36",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/14148d1580e0161f2b0a10dfd0aafc0a3bea08a5496d2268dcc4bb1e0b49b535",
+              "bytes": 67108864,
+              "sha256": "14148d1580e0161f2b0a10dfd0aafc0a3bea08a5496d2268dcc4bb1e0b49b535",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_37",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/83e3c84bc772da85f81934c65aab50398c06f755263a4973458e55089735e910",
+              "bytes": 67108864,
+              "sha256": "83e3c84bc772da85f81934c65aab50398c06f755263a4973458e55089735e910",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_38",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/16fa4719d3ef951b0f7e4cdc98219e6b38e3919c80dd068387dc4a9afbeba02b",
+              "bytes": 67108864,
+              "sha256": "16fa4719d3ef951b0f7e4cdc98219e6b38e3919c80dd068387dc4a9afbeba02b",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_39",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/a545451a3df1a2f065fd2a5e50fa4743d3aa0ba682f280011dba910d7003f17f",
+              "bytes": 67108864,
+              "sha256": "a545451a3df1a2f065fd2a5e50fa4743d3aa0ba682f280011dba910d7003f17f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_40",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/36700b39e881879f21c3f33d0e58a149ce27da3dd2d6ff1b4a7ccc662fdbe80a",
+              "bytes": 67108864,
+              "sha256": "36700b39e881879f21c3f33d0e58a149ce27da3dd2d6ff1b4a7ccc662fdbe80a",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_41",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/109790bf9b70d8ba4d5b7cca99c510882698ad7287a3bdb66f4de874cfa698d5",
+              "bytes": 67108864,
+              "sha256": "109790bf9b70d8ba4d5b7cca99c510882698ad7287a3bdb66f4de874cfa698d5",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_42",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/49eb37548dedaa9898a4767144d63717b8a489df9dfba796f705188f644cbc5d",
+              "bytes": 67108864,
+              "sha256": "49eb37548dedaa9898a4767144d63717b8a489df9dfba796f705188f644cbc5d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_43",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/ede4323854e54f451bced69775af58b00e7c6a44b2ee0509db629463fd9e641d",
+              "bytes": 67108864,
+              "sha256": "ede4323854e54f451bced69775af58b00e7c6a44b2ee0509db629463fd9e641d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_44",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/32cb12d0fbd59003f131722e42ca7ddd0603abcac662d497e41ff3255f67260e",
+              "bytes": 67108864,
+              "sha256": "32cb12d0fbd59003f131722e42ca7ddd0603abcac662d497e41ff3255f67260e",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_45",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/f1ecd8dcf0a5925c57c2d3e08c582c039eed5f4e2afa1d945c1fed84b88cf68d",
+              "bytes": 67108864,
+              "sha256": "f1ecd8dcf0a5925c57c2d3e08c582c039eed5f4e2afa1d945c1fed84b88cf68d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_46",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/a71c84d96af5289e3ebfc1bb18182eccb42e362dd4b662d68b7f0676b86a269f",
+              "bytes": 67108864,
+              "sha256": "a71c84d96af5289e3ebfc1bb18182eccb42e362dd4b662d68b7f0676b86a269f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_47",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/ab7bbd32e77e5aaf835b67477e0599ff58b3a8a00dffea6ad61ff45e9290647d",
+              "bytes": 67108864,
+              "sha256": "ab7bbd32e77e5aaf835b67477e0599ff58b3a8a00dffea6ad61ff45e9290647d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_48",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/98ec7d8586baa4367783498f2112e58ee843e93a7dcbe5d7c72c451f2e8b4a0b",
+              "bytes": 67108864,
+              "sha256": "98ec7d8586baa4367783498f2112e58ee843e93a7dcbe5d7c72c451f2e8b4a0b",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_49",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/ab613fcf5033a19a8d566f88550101c13bbeefd78731253e60389a424ddd66e7",
+              "bytes": 67108864,
+              "sha256": "ab613fcf5033a19a8d566f88550101c13bbeefd78731253e60389a424ddd66e7",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_50",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/348ed9fb73f6ee49eec2a33bc560f184f44cc5ce66a32226cb9c922d5af5806f",
+              "bytes": 67108864,
+              "sha256": "348ed9fb73f6ee49eec2a33bc560f184f44cc5ce66a32226cb9c922d5af5806f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_51",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/7ba240266b719bdc49fe1f9305bdc1d84be498b206001396846521642313922d",
+              "bytes": 67108864,
+              "sha256": "7ba240266b719bdc49fe1f9305bdc1d84be498b206001396846521642313922d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_52",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/8b3e1c8e758a041a72e0a65de027842d78c63993f68f45d8b6010bbe810b315a",
+              "bytes": 67108864,
+              "sha256": "8b3e1c8e758a041a72e0a65de027842d78c63993f68f45d8b6010bbe810b315a",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_53",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/80e9b6544ddf74de448cb9f977a72977a05a784e710c74633bd1411c1766fe61",
+              "bytes": 67108864,
+              "sha256": "80e9b6544ddf74de448cb9f977a72977a05a784e710c74633bd1411c1766fe61",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_54",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/92470cda1d8dc98bfa512e511e00c2e80efd47a3131b9d5bcbc73ebea37ce6a2",
+              "bytes": 67108864,
+              "sha256": "92470cda1d8dc98bfa512e511e00c2e80efd47a3131b9d5bcbc73ebea37ce6a2",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_55",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/1191543aaea4a7f8cbd008a8ba5bc5a51bc87f59e5084c7b2ae7b09815e621fd",
+              "bytes": 67108864,
+              "sha256": "1191543aaea4a7f8cbd008a8ba5bc5a51bc87f59e5084c7b2ae7b09815e621fd",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_56",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/eadc005499204d39ec7e94fb6dc18f7dabc4cc0df1c3c36ac3502be4bd95c628",
+              "bytes": 67108864,
+              "sha256": "eadc005499204d39ec7e94fb6dc18f7dabc4cc0df1c3c36ac3502be4bd95c628",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_57",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/e0568b41e6a5b698c2add3c00129026d07d08a2f185d0b41540f50f1f0b112e7",
+              "bytes": 67108864,
+              "sha256": "e0568b41e6a5b698c2add3c00129026d07d08a2f185d0b41540f50f1f0b112e7",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_58",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/a7b8232ff9365e182324bce7d196f4728a19c0ca26b035554fd6a59635304e85",
+              "bytes": 67108864,
+              "sha256": "a7b8232ff9365e182324bce7d196f4728a19c0ca26b035554fd6a59635304e85",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_59",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/bc98211bbc5b417cc60acea048efa3a4feee1787e0b3e532f853bbfe8e6fd159",
+              "bytes": 67108864,
+              "sha256": "bc98211bbc5b417cc60acea048efa3a4feee1787e0b3e532f853bbfe8e6fd159",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_60",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/8c8870287d5bbea27131cf894a91b7ecb09bbdba9f19e5cf2ee621da665e91f3",
+              "bytes": 67108864,
+              "sha256": "8c8870287d5bbea27131cf894a91b7ecb09bbdba9f19e5cf2ee621da665e91f3",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_61",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/83b282cbc0ce905443138514498160eec3a2c1e889f871e571b08c760b1efd2e",
+              "bytes": 67108864,
+              "sha256": "83b282cbc0ce905443138514498160eec3a2c1e889f871e571b08c760b1efd2e",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_62",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/f652df3c87e5802f919d47ca4c4080362ca08fa12e94d88c05db93c0e63c98bd",
+              "bytes": 67108864,
+              "sha256": "f652df3c87e5802f919d47ca4c4080362ca08fa12e94d88c05db93c0e63c98bd",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_63",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/4c6512a170be3b8de1db742d8faf06c8395dcc551c1f7156f18098433cfdd693",
+              "bytes": 67108864,
+              "sha256": "4c6512a170be3b8de1db742d8faf06c8395dcc551c1f7156f18098433cfdd693",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_64",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/a12b3fd454745f697d50e3bad063d89acb2ed07bda6f4bc163d44bc70820dff0",
+              "bytes": 67108864,
+              "sha256": "a12b3fd454745f697d50e3bad063d89acb2ed07bda6f4bc163d44bc70820dff0",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_65",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/762372ed4cd241d6ce3881af5aaeb6e87e448a4cdc9616bf4b77648d6edd310a",
+              "bytes": 67108864,
+              "sha256": "762372ed4cd241d6ce3881af5aaeb6e87e448a4cdc9616bf4b77648d6edd310a",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_66",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/47b6e9ed4f5c01e04fa392ed3f94424b3caf00ac64a91714cd57833116c3de92",
+              "bytes": 67108864,
+              "sha256": "47b6e9ed4f5c01e04fa392ed3f94424b3caf00ac64a91714cd57833116c3de92",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_67",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/11d62b00fcd8c12e5598305857dd8ca2d714bc3790eeeb0b1feb171816b0c4c8",
+              "bytes": 67108864,
+              "sha256": "11d62b00fcd8c12e5598305857dd8ca2d714bc3790eeeb0b1feb171816b0c4c8",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_68",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/57bb20a906a99e97a4df6b372dc724abcb18a2e05291ca6646e081853e1059de",
+              "bytes": 67108864,
+              "sha256": "57bb20a906a99e97a4df6b372dc724abcb18a2e05291ca6646e081853e1059de",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_69",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/4d4e36158628931e2c7943305214dc38cd153a82d30b8bb9e287dcf4f84ca3f1",
+              "bytes": 67108864,
+              "sha256": "4d4e36158628931e2c7943305214dc38cd153a82d30b8bb9e287dcf4f84ca3f1",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_70",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/6f1c1e803b61c30a8c4ef14a2d27dda8f7c705611a2526b5db2f2e6fd49262a8",
+              "bytes": 67108864,
+              "sha256": "6f1c1e803b61c30a8c4ef14a2d27dda8f7c705611a2526b5db2f2e6fd49262a8",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_71",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/850e3a6cf54971faa2cecd3fa3e8d876eb4f89650816ba804aec56f100f2ae07",
+              "bytes": 67108864,
+              "sha256": "850e3a6cf54971faa2cecd3fa3e8d876eb4f89650816ba804aec56f100f2ae07",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_72",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/5cb07fe35b586e9135d21d9797d35ab27eb8f561b1872522a9e1bd76befa0aa3",
+              "bytes": 67108864,
+              "sha256": "5cb07fe35b586e9135d21d9797d35ab27eb8f561b1872522a9e1bd76befa0aa3",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_73",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/16496eefea942532d9b5d2a0bf47d9b2956c60ecf8b5fba036cf9a6f1e758874",
+              "bytes": 67108864,
+              "sha256": "16496eefea942532d9b5d2a0bf47d9b2956c60ecf8b5fba036cf9a6f1e758874",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_74",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/ec5b979876deeb7a5064948b5213c73c3b84d6b55c855543de426d8f7158c78a",
+              "bytes": 67108864,
+              "sha256": "ec5b979876deeb7a5064948b5213c73c3b84d6b55c855543de426d8f7158c78a",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_75",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/48514fa0871c759e5df172c41ed4855d2d701d6d5c2f427a0eede54d3711288e",
+              "bytes": 67108864,
+              "sha256": "48514fa0871c759e5df172c41ed4855d2d701d6d5c2f427a0eede54d3711288e",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_76",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/1a6b77bc989d222f372d58de0fe047189b702bbff3e0bba2e216f97abbaeb595",
+              "bytes": 67108864,
+              "sha256": "1a6b77bc989d222f372d58de0fe047189b702bbff3e0bba2e216f97abbaeb595",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_77",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/7df2a6afcd1118b7e0afdf3dcef2337baf43fe1827a4d3d21c5568b0ca9141b9",
+              "bytes": 67108864,
+              "sha256": "7df2a6afcd1118b7e0afdf3dcef2337baf43fe1827a4d3d21c5568b0ca9141b9",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_78",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/657794a0a2b9755e8193f9de05edd1a01101187a5e590136f21c5b21563312fc",
+              "bytes": 67108864,
+              "sha256": "657794a0a2b9755e8193f9de05edd1a01101187a5e590136f21c5b21563312fc",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_79",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/98e479d900200ebfb45a39a22175b59806b15be0f6c0705cdc52911d2316b2b1",
+              "bytes": 67108864,
+              "sha256": "98e479d900200ebfb45a39a22175b59806b15be0f6c0705cdc52911d2316b2b1",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_80",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/2e928edd6ac22d02d532c26c7787f8e889a44baa37fbc46fd3aa243aba62eca0",
+              "bytes": 67108864,
+              "sha256": "2e928edd6ac22d02d532c26c7787f8e889a44baa37fbc46fd3aa243aba62eca0",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_81",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/7def679ba20524feec5128c25757c429b7de893cf1479d7e285a99d40c66d92f",
+              "bytes": 67108864,
+              "sha256": "7def679ba20524feec5128c25757c429b7de893cf1479d7e285a99d40c66d92f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_82",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/1aea13f1d321ed3616ebc613f30da1d1c153a116b48eb5dd6ff09ed2b1c13432",
+              "bytes": 67108864,
+              "sha256": "1aea13f1d321ed3616ebc613f30da1d1c153a116b48eb5dd6ff09ed2b1c13432",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_83",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/e59e67bb3a03d8b55de2e5db4d46a10e9fd848e60038023d838108bcf664880e",
+              "bytes": 67108864,
+              "sha256": "e59e67bb3a03d8b55de2e5db4d46a10e9fd848e60038023d838108bcf664880e",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_84",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/231755d11ac1c8a5fccb97de45aeaaac009fdd022b64cbc64b29407ec5e281c7",
+              "bytes": 67108864,
+              "sha256": "231755d11ac1c8a5fccb97de45aeaaac009fdd022b64cbc64b29407ec5e281c7",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_85",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/26236cb63594aaf73b695d9274d8bc2728790f25846da4f2f6941ce5e14af07b",
+              "bytes": 67108864,
+              "sha256": "26236cb63594aaf73b695d9274d8bc2728790f25846da4f2f6941ce5e14af07b",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_86",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/9c31196b8eed0ac4040a5958734fc4ae22c64d57682a031fc5231df5410d9dad",
+              "bytes": 67108864,
+              "sha256": "9c31196b8eed0ac4040a5958734fc4ae22c64d57682a031fc5231df5410d9dad",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_87",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/6a3119f9c2b47045ad95ea10742843a616e7c3edfec58ded20e2b55ba5df8b7a",
+              "bytes": 67108864,
+              "sha256": "6a3119f9c2b47045ad95ea10742843a616e7c3edfec58ded20e2b55ba5df8b7a",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_88",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/e7b171318eff8893e2a62fe84886730dca219488c9bd8990fa9bd0f3b6ecded3",
+              "bytes": 67108864,
+              "sha256": "e7b171318eff8893e2a62fe84886730dca219488c9bd8990fa9bd0f3b6ecded3",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_89",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/b8ee3b731df1e89e6dca5cd02b8087026cbbfe7b1a8d00e90d58fe813d4c6a9b",
+              "bytes": 67108864,
+              "sha256": "b8ee3b731df1e89e6dca5cd02b8087026cbbfe7b1a8d00e90d58fe813d4c6a9b",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_90",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/f195a369322ee612fbcfcf399a2f3a854e43b47b1f995c7d360b6bd052627e41",
+              "bytes": 67108864,
+              "sha256": "f195a369322ee612fbcfcf399a2f3a854e43b47b1f995c7d360b6bd052627e41",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_91",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/dca38f1a9c2c5b2fb46ff1e3007c70d983915a1fe51f9bafd11b1deb6bebe4ac",
+              "bytes": 67108864,
+              "sha256": "dca38f1a9c2c5b2fb46ff1e3007c70d983915a1fe51f9bafd11b1deb6bebe4ac",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_92",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/3ac1f301f91ea4a8fed1e801adb9050bb623af88e4228f3effd9211120332fff",
+              "bytes": 67108864,
+              "sha256": "3ac1f301f91ea4a8fed1e801adb9050bb623af88e4228f3effd9211120332fff",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_93",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/0c192bcdc2fbe08e5b197bc4bd156fbfbd34b9f5effe51558e3737301f09282d",
+              "bytes": 67108864,
+              "sha256": "0c192bcdc2fbe08e5b197bc4bd156fbfbd34b9f5effe51558e3737301f09282d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_94",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/6e89d3f24d4c6b995c883c73ec41729a9a8813fbe1a93c68ac7248f95031f302",
+              "bytes": 67108864,
+              "sha256": "6e89d3f24d4c6b995c883c73ec41729a9a8813fbe1a93c68ac7248f95031f302",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_95",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/1934fee916660730abf0d4183b76056f6d94e2c7e964982303752c0ffcd7c86f",
+              "bytes": 67108864,
+              "sha256": "1934fee916660730abf0d4183b76056f6d94e2c7e964982303752c0ffcd7c86f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_96",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/d1e7a0f270632818ac2f0fd7a822a45f970c375107509d6722366d1390fa76dc",
+              "bytes": 67108864,
+              "sha256": "d1e7a0f270632818ac2f0fd7a822a45f970c375107509d6722366d1390fa76dc",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_97",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/b140c81507f1dc77c88f7035a38b0704106441b84823b1d0482fa974204a5073",
+              "bytes": 67108864,
+              "sha256": "b140c81507f1dc77c88f7035a38b0704106441b84823b1d0482fa974204a5073",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_98",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/5cba4d3e2563f5d7ab4561aff16c314a994c0c8183cbed6b076e14c679ece348",
+              "bytes": 67108864,
+              "sha256": "5cba4d3e2563f5d7ab4561aff16c314a994c0c8183cbed6b076e14c679ece348",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_99",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/12a3ac176fa2b13946ca68162c5d592c944e62ebf83ba98e02c2e2be82493549",
+              "bytes": 67108864,
+              "sha256": "12a3ac176fa2b13946ca68162c5d592c944e62ebf83ba98e02c2e2be82493549",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_100",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/0525af5d32cd51c64e93102581ad0c413a16d18b5109ccb9b09892c87a5a11b2",
+              "bytes": 67108864,
+              "sha256": "0525af5d32cd51c64e93102581ad0c413a16d18b5109ccb9b09892c87a5a11b2",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_101",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/3b29312e656cbfd1a9bd9de352caa5d14795faa6f64aeff2c03298f989a6c161",
+              "bytes": 67108864,
+              "sha256": "3b29312e656cbfd1a9bd9de352caa5d14795faa6f64aeff2c03298f989a6c161",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_102",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/20e974e6538d6741b497ac09204f10380a5cb99c9e871fd23b04ffe33fd55b6a",
+              "bytes": 67108864,
+              "sha256": "20e974e6538d6741b497ac09204f10380a5cb99c9e871fd23b04ffe33fd55b6a",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_103",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/45936ca13a90856458a1e4b11c51ae434726907a8383caea909f8ce6d9170744",
+              "bytes": 67108864,
+              "sha256": "45936ca13a90856458a1e4b11c51ae434726907a8383caea909f8ce6d9170744",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_104",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/b366f07e324697b556370330ca90230062e48a7abb438106b5e156d7644a9fbb",
+              "bytes": 67108864,
+              "sha256": "b366f07e324697b556370330ca90230062e48a7abb438106b5e156d7644a9fbb",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_105",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/ff134dcf43db79a434f20fcfec82482ff22a95694ecf4aecf52f1a3e33ff5c31",
+              "bytes": 67108864,
+              "sha256": "ff134dcf43db79a434f20fcfec82482ff22a95694ecf4aecf52f1a3e33ff5c31",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_106",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/e7f9e939d62631f3bd582891c5e68c5a953e51da3875ecc2fc6be476a022dced",
+              "bytes": 67108864,
+              "sha256": "e7f9e939d62631f3bd582891c5e68c5a953e51da3875ecc2fc6be476a022dced",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_107",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/8b57febe27a6f0e87a4e7f1ea260381d6f9cc6306af2cef1cf6291acc1ecb7d3",
+              "bytes": 67108864,
+              "sha256": "8b57febe27a6f0e87a4e7f1ea260381d6f9cc6306af2cef1cf6291acc1ecb7d3",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_108",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/0bd03fc9a9c68d2857e8c4ab736b7e8434433c52ff7ed34288230371d9dfb207",
+              "bytes": 67108864,
+              "sha256": "0bd03fc9a9c68d2857e8c4ab736b7e8434433c52ff7ed34288230371d9dfb207",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_109",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/8b78ef5e28a45a4e29c455b1a6bcf56eb4b043e62f9457421a9661c70870a339",
+              "bytes": 67108864,
+              "sha256": "8b78ef5e28a45a4e29c455b1a6bcf56eb4b043e62f9457421a9661c70870a339",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_110",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/91dc7dcd8038ff280d5aea0f80967d0efed090c77b096b87df90099dd0221481",
+              "bytes": 67108864,
+              "sha256": "91dc7dcd8038ff280d5aea0f80967d0efed090c77b096b87df90099dd0221481",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_111",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/fc6974a026a849ad4de58ef85a28c944021d7d739d043f62c9afab395a1750d1",
+              "bytes": 67108864,
+              "sha256": "fc6974a026a849ad4de58ef85a28c944021d7d739d043f62c9afab395a1750d1",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_112",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/835acfc3a37ec4f88c76977c630389573e8de5aac6a775d46a9c229b243f1d12",
+              "bytes": 67108864,
+              "sha256": "835acfc3a37ec4f88c76977c630389573e8de5aac6a775d46a9c229b243f1d12",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_113",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/392520235f0d2f3b117eb94011a8649de8ce5ba26c8b299a2b046fbc69926df8",
+              "bytes": 67108864,
+              "sha256": "392520235f0d2f3b117eb94011a8649de8ce5ba26c8b299a2b046fbc69926df8",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_114",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/21d33b2f9aa269392b2790ff1009bcc2fdc5c87192eb154f819fd86aefb6692c",
+              "bytes": 67108864,
+              "sha256": "21d33b2f9aa269392b2790ff1009bcc2fdc5c87192eb154f819fd86aefb6692c",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_115",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/f8be1f9a71c2fd781598fafdc429f692bac06a2dc70ce62fd5dec49e29e6dbfa",
+              "bytes": 67108864,
+              "sha256": "f8be1f9a71c2fd781598fafdc429f692bac06a2dc70ce62fd5dec49e29e6dbfa",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_116",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/a33d251a933a993d9d995a8db88bbdd60783fcea3532f9dff94d47e6de632caf",
+              "bytes": 67108864,
+              "sha256": "a33d251a933a993d9d995a8db88bbdd60783fcea3532f9dff94d47e6de632caf",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_117",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/b5f3d050af73094ba000693e54ddbfe196536d40248b097802cfaa9948b93776",
+              "bytes": 67108864,
+              "sha256": "b5f3d050af73094ba000693e54ddbfe196536d40248b097802cfaa9948b93776",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_118",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/77c4c2503ebd48b399352de7a06a1a7b932c73a38bd532cd1639f51c2de4f9a7",
+              "bytes": 67108864,
+              "sha256": "77c4c2503ebd48b399352de7a06a1a7b932c73a38bd532cd1639f51c2de4f9a7",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_119",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/ff318a6f397080b31875c6e0b53a2ddb2cbf78522f6666af7deb33b13ad7cba3",
+              "bytes": 67108864,
+              "sha256": "ff318a6f397080b31875c6e0b53a2ddb2cbf78522f6666af7deb33b13ad7cba3",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_120",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/6bf10fefbb211ddb119543dffbaccf84d2e4046b7456f7e2ea1e51f189725a7d",
+              "bytes": 67108864,
+              "sha256": "6bf10fefbb211ddb119543dffbaccf84d2e4046b7456f7e2ea1e51f189725a7d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_121",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/acabb3aed78457e8fed32590f3d6c887f93d6ced045c3c836ff94e6453c0dedf",
+              "bytes": 67108864,
+              "sha256": "acabb3aed78457e8fed32590f3d6c887f93d6ced045c3c836ff94e6453c0dedf",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_122",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/dd3083637716c060ca4c8ade1005803e2b8aea6f57928f797a11ae7abd3e4edb",
+              "bytes": 67108864,
+              "sha256": "dd3083637716c060ca4c8ade1005803e2b8aea6f57928f797a11ae7abd3e4edb",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_123",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/7f021c90ff2ceb61f887be086ab8af3759d37cb6f8c2504758a1e02120e699ef",
+              "bytes": 67108864,
+              "sha256": "7f021c90ff2ceb61f887be086ab8af3759d37cb6f8c2504758a1e02120e699ef",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_124",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/8c09b91216d8b88adbba86c28315c1ea5a37f69307f50e0c4dd6e3994f7583a2",
+              "bytes": 67108864,
+              "sha256": "8c09b91216d8b88adbba86c28315c1ea5a37f69307f50e0c4dd6e3994f7583a2",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_125",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/f2ece2ae30540fd3c324b12564541e7c8656c4541dcd8f5935209051285976d8",
+              "bytes": 67108864,
+              "sha256": "f2ece2ae30540fd3c324b12564541e7c8656c4541dcd8f5935209051285976d8",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_126",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/16c2d06eeb1283b6c7464d52be72ab7f6dc5d157c21c2842caf57b50f9013303",
+              "bytes": 67108864,
+              "sha256": "16c2d06eeb1283b6c7464d52be72ab7f6dc5d157c21c2842caf57b50f9013303",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_127",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/16a6b10c6a2e275f4a605a63d592c7be6fae3235e5b128665c0b484542e8e0e9",
+              "bytes": 67108864,
+              "sha256": "16a6b10c6a2e275f4a605a63d592c7be6fae3235e5b128665c0b484542e8e0e9",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_128",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/ec6e81e4d7c8a2c5c7e89f75eb3f8de20f5792ed44f2283c57f3a98cb409bdd6",
+              "bytes": 67108864,
+              "sha256": "ec6e81e4d7c8a2c5c7e89f75eb3f8de20f5792ed44f2283c57f3a98cb409bdd6",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_129",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/a087bc4a372b5cef3640024584f884d9a7a5e82011b5538c3b6c4671278a786b",
+              "bytes": 67108864,
+              "sha256": "a087bc4a372b5cef3640024584f884d9a7a5e82011b5538c3b6c4671278a786b",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_130",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/3ccd956b42821df3f732e39d2e65aee4ce048115907df29dabeec9ad8ea43612",
+              "bytes": 67108864,
+              "sha256": "3ccd956b42821df3f732e39d2e65aee4ce048115907df29dabeec9ad8ea43612",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_131",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/8cfdf38995f6d45e668dbb8b0fe1a2cb2349544f1b2a4d25eb5aba73dff6b457",
+              "bytes": 67108864,
+              "sha256": "8cfdf38995f6d45e668dbb8b0fe1a2cb2349544f1b2a4d25eb5aba73dff6b457",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_132",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/34fc428aca89d1bd88382c33612bf9689c4dbf69f3638c8621b191b773e92adf",
+              "bytes": 67108864,
+              "sha256": "34fc428aca89d1bd88382c33612bf9689c4dbf69f3638c8621b191b773e92adf",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_133",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/34254b4f6ebf9f9895c37b9e300ff3332d6d6c428226d924a17bc0ae9cbf6669",
+              "bytes": 67108864,
+              "sha256": "34254b4f6ebf9f9895c37b9e300ff3332d6d6c428226d924a17bc0ae9cbf6669",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_134",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/cec0d90fe818d1d76b0587176a197a8537618298c5b2086c30c222264ff2c162",
+              "bytes": 67108864,
+              "sha256": "cec0d90fe818d1d76b0587176a197a8537618298c5b2086c30c222264ff2c162",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_135",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/0fe6840185593673025317b0bf97968ee067451a4e0c94f9dbdc6bbd4a677cf0",
+              "bytes": 67108864,
+              "sha256": "0fe6840185593673025317b0bf97968ee067451a4e0c94f9dbdc6bbd4a677cf0",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_136",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/3d19863de91885e4f1ddf557001dd05e5cc226619e816545df6d8d9e25f42450",
+              "bytes": 67108864,
+              "sha256": "3d19863de91885e4f1ddf557001dd05e5cc226619e816545df6d8d9e25f42450",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_137",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/45fdc00cf4d3fa27ecb45d667ac09ff7b3e55552c2effe22922e80898c98f8db",
+              "bytes": 67108864,
+              "sha256": "45fdc00cf4d3fa27ecb45d667ac09ff7b3e55552c2effe22922e80898c98f8db",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_138",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/fca29bdd1432a5f6407da1786043e8e76543f34ac001a4e2834e46a272a47ec0",
+              "bytes": 67108864,
+              "sha256": "fca29bdd1432a5f6407da1786043e8e76543f34ac001a4e2834e46a272a47ec0",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_139",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/c2cb4b56a5877b9f55c3f8a1090ab40bce3ce6b94d124a7b639d36cf36ab0958",
+              "bytes": 67108864,
+              "sha256": "c2cb4b56a5877b9f55c3f8a1090ab40bce3ce6b94d124a7b639d36cf36ab0958",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_140",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/8198cbe3ce908b8bdbf938263e48d52a028d101fe411ea69c49b466f087a9d12",
+              "bytes": 67108864,
+              "sha256": "8198cbe3ce908b8bdbf938263e48d52a028d101fe411ea69c49b466f087a9d12",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_141",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/17a3a69f6f4e22b0a4e6316bfd7bd4caa9c33a29e011eed184a52613f4a64128",
+              "bytes": 67108864,
+              "sha256": "17a3a69f6f4e22b0a4e6316bfd7bd4caa9c33a29e011eed184a52613f4a64128",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_142",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/7bf52417559f556fd87769f94438ba8b365a1d67df5ec284bd1076e02ff51b9a",
+              "bytes": 67108864,
+              "sha256": "7bf52417559f556fd87769f94438ba8b365a1d67df5ec284bd1076e02ff51b9a",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_143",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/1c77430f44fe766aed3f255468d356fce15cc350c9af6ec0f7c738d3bf74b38b",
+              "bytes": 67108864,
+              "sha256": "1c77430f44fe766aed3f255468d356fce15cc350c9af6ec0f7c738d3bf74b38b",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_144",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/ef239e21457fd8fecb588945699753a90f79c70942d24e641d45e4d70d4cf273",
+              "bytes": 67108864,
+              "sha256": "ef239e21457fd8fecb588945699753a90f79c70942d24e641d45e4d70d4cf273",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_145",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/18bcae9d4e6170be648290ee541caec81b5e6563863e168e6430d2764770aabb",
+              "bytes": 67108864,
+              "sha256": "18bcae9d4e6170be648290ee541caec81b5e6563863e168e6430d2764770aabb",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_146",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/5fb916911d45169cf9d4eaa2be5a7981ed6e90a60eb2af92daff29da87bb7d66",
+              "bytes": 67108864,
+              "sha256": "5fb916911d45169cf9d4eaa2be5a7981ed6e90a60eb2af92daff29da87bb7d66",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_147",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/9481bd745d9e3ebf705f1309a76fa7157bb1688f2ec36135e9cb15cd947843f5",
+              "bytes": 67108864,
+              "sha256": "9481bd745d9e3ebf705f1309a76fa7157bb1688f2ec36135e9cb15cd947843f5",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_148",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/345c3318f08e6b368f1dd2fd9270be1d1395bf89761c33e01b6c9784e815c455",
+              "bytes": 67108864,
+              "sha256": "345c3318f08e6b368f1dd2fd9270be1d1395bf89761c33e01b6c9784e815c455",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_149",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/ba9857d952fbf05fce3595007572b3600a6794add42b588b9b39af95df8895a9",
+              "bytes": 67108864,
+              "sha256": "ba9857d952fbf05fce3595007572b3600a6794add42b588b9b39af95df8895a9",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_150",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/4abaed4149dc5ca310b43b535c34d66dfe64baae5d706827b5d638ad98faf5d6",
+              "bytes": 67108864,
+              "sha256": "4abaed4149dc5ca310b43b535c34d66dfe64baae5d706827b5d638ad98faf5d6",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_151",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/26a9a07ee94a9a575f00b3c99445269fa5b93e80da1a6e3980e8d5a7e04ec084",
+              "bytes": 67108864,
+              "sha256": "26a9a07ee94a9a575f00b3c99445269fa5b93e80da1a6e3980e8d5a7e04ec084",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_152",
+              "role": "weights_shard",
+              "path": "models/packs/pack_a352dbe00955/chunks/7e3756f9a64e3e5417e05cb95f7c6c779570c71514ca441e529c560c7c663fd7",
+              "bytes": 20142080,
+              "sha256": "7e3756f9a64e3e5417e05cb95f7c6c779570c71514ca441e529c560c7c663fd7",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            }
+          ],
+          "prefix_state": {
+            "supported": false,
+            "state_format": "none",
+            "kv_format_key": "none",
+            "replay_semantics": "none",
+            "block_tokens": 0,
+            "max_entry_bytes": 0
+          },
+          "checkpoint_pack_id": "pack_a352dbe00955",
+          "training_receipt_sha256": "c50a9f8d55f7e254ee023caa09c81babdd2dbaf32ded616f8e921fbccd4fcc05"
+        },
+        {
+          "profile_id": "16gb-q25-swift-v2.2",
+          "display_name": "inkling-2-mini (16gb-q25-swift-v2.2)",
+          "engine_kind": "real",
+          "min_ram_gb": 16,
+          "recommended_expert_cap_gib": null,
+          "default_context_window": 32768,
+          "max_context_window": 32768,
+          "pack_manifest_path": "models/packs/pack_834ba878b294/manifest.json",
+          "pack_manifest_sha256": "c24a4a3654b772c8978f4d72bc4f1bf41209f0e74f67fa11a9bc5288d5c7047c",
+          "boot_storage_bytes": 9979735977,
+          "full_storage_bytes": 9979735977,
+          "shard_bytes": 67108864,
+          "shard_count": 153,
+          "components": [
+            {
+              "slot": "manifest_0",
+              "role": "manifest",
+              "path": "models/packs/pack_834ba878b294/chunks/daa7a189d8fabd28931a278991bbaccde47c4d3adaf36320635c2e8e289696a4",
+              "bytes": 1232701,
+              "sha256": "daa7a189d8fabd28931a278991bbaccde47c4d3adaf36320635c2e8e289696a4",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "config_1",
+              "role": "config",
+              "path": "models/packs/pack_834ba878b294/chunks/a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+              "bytes": 2722,
+              "sha256": "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "tokenizer_2",
+              "role": "tokenizer",
+              "path": "models/packs/pack_834ba878b294/chunks/7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+              "bytes": 26178678,
+              "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "quant_config_3",
+              "role": "quant_config",
+              "path": "models/packs/pack_834ba878b294/chunks/7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143",
+              "bytes": 67924,
+              "sha256": "7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_4",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/6a142c4bf8fd72797894664a9db0954b0ed7306c143cb8178d9fd1c82357c6d6",
+              "bytes": 67108864,
+              "sha256": "6a142c4bf8fd72797894664a9db0954b0ed7306c143cb8178d9fd1c82357c6d6",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_5",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/775453ce47d6dfac9ce64738c9441f2afd4c5cecd7d30aea31bd6c86520bc878",
+              "bytes": 67108864,
+              "sha256": "775453ce47d6dfac9ce64738c9441f2afd4c5cecd7d30aea31bd6c86520bc878",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_6",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/1513e5852af3c885155ba297d6319c4ef6536b3bac1d1437f3e77f7d2e0180ba",
+              "bytes": 67108864,
+              "sha256": "1513e5852af3c885155ba297d6319c4ef6536b3bac1d1437f3e77f7d2e0180ba",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_7",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/2bcdb4957c4db1321e734f7722ac1673232b8714aee1e101e713465caf577635",
+              "bytes": 67108864,
+              "sha256": "2bcdb4957c4db1321e734f7722ac1673232b8714aee1e101e713465caf577635",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_8",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/a90df904abfb0f43743a79b589a1b62856421524e370e29eb5847b65822bbea0",
+              "bytes": 67108864,
+              "sha256": "a90df904abfb0f43743a79b589a1b62856421524e370e29eb5847b65822bbea0",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_9",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/a60533a959912d408e99c47016814aba7357ecc206d455dde1927666bc2bb024",
+              "bytes": 67108864,
+              "sha256": "a60533a959912d408e99c47016814aba7357ecc206d455dde1927666bc2bb024",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_10",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/014f99f39bb2a36bc99458fdb8a3e5ed00b613f9310704611222a19b2b94b3f1",
+              "bytes": 67108864,
+              "sha256": "014f99f39bb2a36bc99458fdb8a3e5ed00b613f9310704611222a19b2b94b3f1",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_11",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/b648e9ebb502c02e76af56819d03be121d340b93b7c6a2678f7c16a60018310f",
+              "bytes": 67108864,
+              "sha256": "b648e9ebb502c02e76af56819d03be121d340b93b7c6a2678f7c16a60018310f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_12",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/802065aae964c884f64143b8e9847d9e2316a36a18e7d77e7653476611e84e5b",
+              "bytes": 67108864,
+              "sha256": "802065aae964c884f64143b8e9847d9e2316a36a18e7d77e7653476611e84e5b",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_13",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/6abb29aae9f8bca8241ec7ff04a269aec502299fa1f4e8bcc7746de7438cca68",
+              "bytes": 67108864,
+              "sha256": "6abb29aae9f8bca8241ec7ff04a269aec502299fa1f4e8bcc7746de7438cca68",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_14",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/b04d885715cba3f0a5e8dfbb2eefa936029facad531746bb0cc375b388ae9fe3",
+              "bytes": 67108864,
+              "sha256": "b04d885715cba3f0a5e8dfbb2eefa936029facad531746bb0cc375b388ae9fe3",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_15",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/8fd1e3f858f3352a7ffacf26821e9d4b1858d6163b6d861195a99873af0e4004",
+              "bytes": 67108864,
+              "sha256": "8fd1e3f858f3352a7ffacf26821e9d4b1858d6163b6d861195a99873af0e4004",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_16",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/0eaed333c8985944d1851b272e620bb328770f35c7f68b179f8db5c1e8a1d99d",
+              "bytes": 67108864,
+              "sha256": "0eaed333c8985944d1851b272e620bb328770f35c7f68b179f8db5c1e8a1d99d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_17",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/588b19b3d7f2525d484a643542d7cdf95a390b986a91c9d9f2e28884c1b16a3a",
+              "bytes": 67108864,
+              "sha256": "588b19b3d7f2525d484a643542d7cdf95a390b986a91c9d9f2e28884c1b16a3a",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_18",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/86b097941ada73d10b09b80073693f5031dca6e614441f2bb02505914ae9c42f",
+              "bytes": 67108864,
+              "sha256": "86b097941ada73d10b09b80073693f5031dca6e614441f2bb02505914ae9c42f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_19",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/e0ad1876e55e97f5c2a688f512606f682347f845380ac1db29a503933cceaf38",
+              "bytes": 67108864,
+              "sha256": "e0ad1876e55e97f5c2a688f512606f682347f845380ac1db29a503933cceaf38",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_20",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/b299911a4fdfebaec974176297aa8ebe73a94548d4e88cbcc68c97ad99a06f1e",
+              "bytes": 67108864,
+              "sha256": "b299911a4fdfebaec974176297aa8ebe73a94548d4e88cbcc68c97ad99a06f1e",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_21",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/ca77c3bca86dafeb333f3f03c0fa9f2300ff5eef8ec8d3265b5ec67b7dcd28f7",
+              "bytes": 67108864,
+              "sha256": "ca77c3bca86dafeb333f3f03c0fa9f2300ff5eef8ec8d3265b5ec67b7dcd28f7",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_22",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/bf2b8b142b0ec72ddec1138288852b8d8a2f8da69f0f06926d48439adcf66d55",
+              "bytes": 67108864,
+              "sha256": "bf2b8b142b0ec72ddec1138288852b8d8a2f8da69f0f06926d48439adcf66d55",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_23",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/71434ac929c9bf72c5b7f4ab42c43246a61bb50687fb1c994bc9fe604e53b970",
+              "bytes": 67108864,
+              "sha256": "71434ac929c9bf72c5b7f4ab42c43246a61bb50687fb1c994bc9fe604e53b970",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_24",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/c4183405e565123bedc4514c3c75ae619a430e9ef686fd2d85e03cae567f379d",
+              "bytes": 67108864,
+              "sha256": "c4183405e565123bedc4514c3c75ae619a430e9ef686fd2d85e03cae567f379d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_25",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/890de86f9d1666fe43822fd63583e192ce365793dacd00a6b75d614d74b1b4b9",
+              "bytes": 67108864,
+              "sha256": "890de86f9d1666fe43822fd63583e192ce365793dacd00a6b75d614d74b1b4b9",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_26",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/efd12e9cdc3327a081696d713cfecd3606df8536942a251f021bc41343803017",
+              "bytes": 67108864,
+              "sha256": "efd12e9cdc3327a081696d713cfecd3606df8536942a251f021bc41343803017",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_27",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/375475d234197e2d7fa80e6c050c7256fcb8a306e1d366aab5c2ac2be8f67b91",
+              "bytes": 67108864,
+              "sha256": "375475d234197e2d7fa80e6c050c7256fcb8a306e1d366aab5c2ac2be8f67b91",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_28",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/6e114de1b2cd0ff61972a8df4a48a7bfb1e8f55d5966b0759105d41bdac1502f",
+              "bytes": 67108864,
+              "sha256": "6e114de1b2cd0ff61972a8df4a48a7bfb1e8f55d5966b0759105d41bdac1502f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_29",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/17e3c29bc5fb768ce4a11a2430599b130631422d91053fa0e213994a75d1ea32",
+              "bytes": 67108864,
+              "sha256": "17e3c29bc5fb768ce4a11a2430599b130631422d91053fa0e213994a75d1ea32",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_30",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/c9ee30cc16ff5d9e39ad839abd481503828962f51d75445b3bf6f8e3a758cf9f",
+              "bytes": 67108864,
+              "sha256": "c9ee30cc16ff5d9e39ad839abd481503828962f51d75445b3bf6f8e3a758cf9f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_31",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/d4633fc9ee66cbd2253abe5e53f77e1f3a464e13833a4f179133074fdcb2f044",
+              "bytes": 67108864,
+              "sha256": "d4633fc9ee66cbd2253abe5e53f77e1f3a464e13833a4f179133074fdcb2f044",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_32",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/5bb18a9c0bdc1d89ac17c5f20ca6a744623a8d2f3a12fcda94825d2a108478df",
+              "bytes": 67108864,
+              "sha256": "5bb18a9c0bdc1d89ac17c5f20ca6a744623a8d2f3a12fcda94825d2a108478df",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_33",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/85be4ceb86540127861718ab65f821f49ecd7247a5e2cb3243d0425f3fb4d56e",
+              "bytes": 67108864,
+              "sha256": "85be4ceb86540127861718ab65f821f49ecd7247a5e2cb3243d0425f3fb4d56e",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_34",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/85f259565856581a47c851e2cc8e9d924967ee87c7f297010cdacd7fd42b3edb",
+              "bytes": 67108864,
+              "sha256": "85f259565856581a47c851e2cc8e9d924967ee87c7f297010cdacd7fd42b3edb",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_35",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/61a7c6307258e1c13c15fb90cd686bfaf161dbea1987b917aa5636bde5749f37",
+              "bytes": 67108864,
+              "sha256": "61a7c6307258e1c13c15fb90cd686bfaf161dbea1987b917aa5636bde5749f37",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_36",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/14148d1580e0161f2b0a10dfd0aafc0a3bea08a5496d2268dcc4bb1e0b49b535",
+              "bytes": 67108864,
+              "sha256": "14148d1580e0161f2b0a10dfd0aafc0a3bea08a5496d2268dcc4bb1e0b49b535",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_37",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/83e3c84bc772da85f81934c65aab50398c06f755263a4973458e55089735e910",
+              "bytes": 67108864,
+              "sha256": "83e3c84bc772da85f81934c65aab50398c06f755263a4973458e55089735e910",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_38",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/16fa4719d3ef951b0f7e4cdc98219e6b38e3919c80dd068387dc4a9afbeba02b",
+              "bytes": 67108864,
+              "sha256": "16fa4719d3ef951b0f7e4cdc98219e6b38e3919c80dd068387dc4a9afbeba02b",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_39",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/1b65b3dfee65767e7554faea29fb6b0550730371cfecbdda25e999aac4266a93",
+              "bytes": 67108864,
+              "sha256": "1b65b3dfee65767e7554faea29fb6b0550730371cfecbdda25e999aac4266a93",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_40",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/36700b39e881879f21c3f33d0e58a149ce27da3dd2d6ff1b4a7ccc662fdbe80a",
+              "bytes": 67108864,
+              "sha256": "36700b39e881879f21c3f33d0e58a149ce27da3dd2d6ff1b4a7ccc662fdbe80a",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_41",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/109790bf9b70d8ba4d5b7cca99c510882698ad7287a3bdb66f4de874cfa698d5",
+              "bytes": 67108864,
+              "sha256": "109790bf9b70d8ba4d5b7cca99c510882698ad7287a3bdb66f4de874cfa698d5",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_42",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/49eb37548dedaa9898a4767144d63717b8a489df9dfba796f705188f644cbc5d",
+              "bytes": 67108864,
+              "sha256": "49eb37548dedaa9898a4767144d63717b8a489df9dfba796f705188f644cbc5d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_43",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/ede4323854e54f451bced69775af58b00e7c6a44b2ee0509db629463fd9e641d",
+              "bytes": 67108864,
+              "sha256": "ede4323854e54f451bced69775af58b00e7c6a44b2ee0509db629463fd9e641d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_44",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/32cb12d0fbd59003f131722e42ca7ddd0603abcac662d497e41ff3255f67260e",
+              "bytes": 67108864,
+              "sha256": "32cb12d0fbd59003f131722e42ca7ddd0603abcac662d497e41ff3255f67260e",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_45",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/cc617fe39d5c6d672312042577b52da96dd5ca92f7e6fb7f9aa671c753c3dc00",
+              "bytes": 67108864,
+              "sha256": "cc617fe39d5c6d672312042577b52da96dd5ca92f7e6fb7f9aa671c753c3dc00",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_46",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/a71c84d96af5289e3ebfc1bb18182eccb42e362dd4b662d68b7f0676b86a269f",
+              "bytes": 67108864,
+              "sha256": "a71c84d96af5289e3ebfc1bb18182eccb42e362dd4b662d68b7f0676b86a269f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_47",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/ab7bbd32e77e5aaf835b67477e0599ff58b3a8a00dffea6ad61ff45e9290647d",
+              "bytes": 67108864,
+              "sha256": "ab7bbd32e77e5aaf835b67477e0599ff58b3a8a00dffea6ad61ff45e9290647d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_48",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/98ec7d8586baa4367783498f2112e58ee843e93a7dcbe5d7c72c451f2e8b4a0b",
+              "bytes": 67108864,
+              "sha256": "98ec7d8586baa4367783498f2112e58ee843e93a7dcbe5d7c72c451f2e8b4a0b",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_49",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/ab613fcf5033a19a8d566f88550101c13bbeefd78731253e60389a424ddd66e7",
+              "bytes": 67108864,
+              "sha256": "ab613fcf5033a19a8d566f88550101c13bbeefd78731253e60389a424ddd66e7",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_50",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/67756152585cca04b74f2147bce280d3006d392bba9faaec9ad850dc0dccce2d",
+              "bytes": 67108864,
+              "sha256": "67756152585cca04b74f2147bce280d3006d392bba9faaec9ad850dc0dccce2d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_51",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/7ba240266b719bdc49fe1f9305bdc1d84be498b206001396846521642313922d",
+              "bytes": 67108864,
+              "sha256": "7ba240266b719bdc49fe1f9305bdc1d84be498b206001396846521642313922d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_52",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/8b3e1c8e758a041a72e0a65de027842d78c63993f68f45d8b6010bbe810b315a",
+              "bytes": 67108864,
+              "sha256": "8b3e1c8e758a041a72e0a65de027842d78c63993f68f45d8b6010bbe810b315a",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_53",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/80e9b6544ddf74de448cb9f977a72977a05a784e710c74633bd1411c1766fe61",
+              "bytes": 67108864,
+              "sha256": "80e9b6544ddf74de448cb9f977a72977a05a784e710c74633bd1411c1766fe61",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_54",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/92470cda1d8dc98bfa512e511e00c2e80efd47a3131b9d5bcbc73ebea37ce6a2",
+              "bytes": 67108864,
+              "sha256": "92470cda1d8dc98bfa512e511e00c2e80efd47a3131b9d5bcbc73ebea37ce6a2",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_55",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/1191543aaea4a7f8cbd008a8ba5bc5a51bc87f59e5084c7b2ae7b09815e621fd",
+              "bytes": 67108864,
+              "sha256": "1191543aaea4a7f8cbd008a8ba5bc5a51bc87f59e5084c7b2ae7b09815e621fd",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_56",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/54db1b9f0b956163d849204873952bf0688d3221108fa87b568a2dfcf3222f13",
+              "bytes": 67108864,
+              "sha256": "54db1b9f0b956163d849204873952bf0688d3221108fa87b568a2dfcf3222f13",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_57",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/e0568b41e6a5b698c2add3c00129026d07d08a2f185d0b41540f50f1f0b112e7",
+              "bytes": 67108864,
+              "sha256": "e0568b41e6a5b698c2add3c00129026d07d08a2f185d0b41540f50f1f0b112e7",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_58",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/a7b8232ff9365e182324bce7d196f4728a19c0ca26b035554fd6a59635304e85",
+              "bytes": 67108864,
+              "sha256": "a7b8232ff9365e182324bce7d196f4728a19c0ca26b035554fd6a59635304e85",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_59",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/bc98211bbc5b417cc60acea048efa3a4feee1787e0b3e532f853bbfe8e6fd159",
+              "bytes": 67108864,
+              "sha256": "bc98211bbc5b417cc60acea048efa3a4feee1787e0b3e532f853bbfe8e6fd159",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_60",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/8c8870287d5bbea27131cf894a91b7ecb09bbdba9f19e5cf2ee621da665e91f3",
+              "bytes": 67108864,
+              "sha256": "8c8870287d5bbea27131cf894a91b7ecb09bbdba9f19e5cf2ee621da665e91f3",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_61",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/c8310943cf7fc2b35cc612a8e8bf7a87b2b41348cd1a807c19fadeaca7dd190b",
+              "bytes": 67108864,
+              "sha256": "c8310943cf7fc2b35cc612a8e8bf7a87b2b41348cd1a807c19fadeaca7dd190b",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_62",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/f652df3c87e5802f919d47ca4c4080362ca08fa12e94d88c05db93c0e63c98bd",
+              "bytes": 67108864,
+              "sha256": "f652df3c87e5802f919d47ca4c4080362ca08fa12e94d88c05db93c0e63c98bd",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_63",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/4c6512a170be3b8de1db742d8faf06c8395dcc551c1f7156f18098433cfdd693",
+              "bytes": 67108864,
+              "sha256": "4c6512a170be3b8de1db742d8faf06c8395dcc551c1f7156f18098433cfdd693",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_64",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/a12b3fd454745f697d50e3bad063d89acb2ed07bda6f4bc163d44bc70820dff0",
+              "bytes": 67108864,
+              "sha256": "a12b3fd454745f697d50e3bad063d89acb2ed07bda6f4bc163d44bc70820dff0",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_65",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/762372ed4cd241d6ce3881af5aaeb6e87e448a4cdc9616bf4b77648d6edd310a",
+              "bytes": 67108864,
+              "sha256": "762372ed4cd241d6ce3881af5aaeb6e87e448a4cdc9616bf4b77648d6edd310a",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_66",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/5be34c4cd35e83ee0936a0ee9c4021c8e8cf2e571fa882ff57d4970adf4f2ac2",
+              "bytes": 67108864,
+              "sha256": "5be34c4cd35e83ee0936a0ee9c4021c8e8cf2e571fa882ff57d4970adf4f2ac2",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_67",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/f49dab7a144f2b26019421c8fb4cd6ba0622f55aa34e6eb56b60ddd75947d633",
+              "bytes": 67108864,
+              "sha256": "f49dab7a144f2b26019421c8fb4cd6ba0622f55aa34e6eb56b60ddd75947d633",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_68",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/57bb20a906a99e97a4df6b372dc724abcb18a2e05291ca6646e081853e1059de",
+              "bytes": 67108864,
+              "sha256": "57bb20a906a99e97a4df6b372dc724abcb18a2e05291ca6646e081853e1059de",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_69",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/4d4e36158628931e2c7943305214dc38cd153a82d30b8bb9e287dcf4f84ca3f1",
+              "bytes": 67108864,
+              "sha256": "4d4e36158628931e2c7943305214dc38cd153a82d30b8bb9e287dcf4f84ca3f1",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_70",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/6f1c1e803b61c30a8c4ef14a2d27dda8f7c705611a2526b5db2f2e6fd49262a8",
+              "bytes": 67108864,
+              "sha256": "6f1c1e803b61c30a8c4ef14a2d27dda8f7c705611a2526b5db2f2e6fd49262a8",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_71",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/850e3a6cf54971faa2cecd3fa3e8d876eb4f89650816ba804aec56f100f2ae07",
+              "bytes": 67108864,
+              "sha256": "850e3a6cf54971faa2cecd3fa3e8d876eb4f89650816ba804aec56f100f2ae07",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_72",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/527a30efb6d27f8365311030e7a3dd9945635daf86b64bf157a804f2ff90d353",
+              "bytes": 67108864,
+              "sha256": "527a30efb6d27f8365311030e7a3dd9945635daf86b64bf157a804f2ff90d353",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_73",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/16496eefea942532d9b5d2a0bf47d9b2956c60ecf8b5fba036cf9a6f1e758874",
+              "bytes": 67108864,
+              "sha256": "16496eefea942532d9b5d2a0bf47d9b2956c60ecf8b5fba036cf9a6f1e758874",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_74",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/ec5b979876deeb7a5064948b5213c73c3b84d6b55c855543de426d8f7158c78a",
+              "bytes": 67108864,
+              "sha256": "ec5b979876deeb7a5064948b5213c73c3b84d6b55c855543de426d8f7158c78a",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_75",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/48514fa0871c759e5df172c41ed4855d2d701d6d5c2f427a0eede54d3711288e",
+              "bytes": 67108864,
+              "sha256": "48514fa0871c759e5df172c41ed4855d2d701d6d5c2f427a0eede54d3711288e",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_76",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/1a6b77bc989d222f372d58de0fe047189b702bbff3e0bba2e216f97abbaeb595",
+              "bytes": 67108864,
+              "sha256": "1a6b77bc989d222f372d58de0fe047189b702bbff3e0bba2e216f97abbaeb595",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_77",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/f501fcb90c80031c6a24ee42e9683fac37eb8e2107c73a734a779e00874eb0e1",
+              "bytes": 67108864,
+              "sha256": "f501fcb90c80031c6a24ee42e9683fac37eb8e2107c73a734a779e00874eb0e1",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_78",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/d1697eaaa759b5d47ac2a8589ea94b5dca021f6af21e2ffdfc698d6927a879da",
+              "bytes": 67108864,
+              "sha256": "d1697eaaa759b5d47ac2a8589ea94b5dca021f6af21e2ffdfc698d6927a879da",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_79",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/98e479d900200ebfb45a39a22175b59806b15be0f6c0705cdc52911d2316b2b1",
+              "bytes": 67108864,
+              "sha256": "98e479d900200ebfb45a39a22175b59806b15be0f6c0705cdc52911d2316b2b1",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_80",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/2e928edd6ac22d02d532c26c7787f8e889a44baa37fbc46fd3aa243aba62eca0",
+              "bytes": 67108864,
+              "sha256": "2e928edd6ac22d02d532c26c7787f8e889a44baa37fbc46fd3aa243aba62eca0",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_81",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/7def679ba20524feec5128c25757c429b7de893cf1479d7e285a99d40c66d92f",
+              "bytes": 67108864,
+              "sha256": "7def679ba20524feec5128c25757c429b7de893cf1479d7e285a99d40c66d92f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_82",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/1aea13f1d321ed3616ebc613f30da1d1c153a116b48eb5dd6ff09ed2b1c13432",
+              "bytes": 67108864,
+              "sha256": "1aea13f1d321ed3616ebc613f30da1d1c153a116b48eb5dd6ff09ed2b1c13432",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_83",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/43362ece8941249a75f98acdb55f2e3fa9eb8a3f9b8c190ee5712f93ce6d24fc",
+              "bytes": 67108864,
+              "sha256": "43362ece8941249a75f98acdb55f2e3fa9eb8a3f9b8c190ee5712f93ce6d24fc",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_84",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/231755d11ac1c8a5fccb97de45aeaaac009fdd022b64cbc64b29407ec5e281c7",
+              "bytes": 67108864,
+              "sha256": "231755d11ac1c8a5fccb97de45aeaaac009fdd022b64cbc64b29407ec5e281c7",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_85",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/26236cb63594aaf73b695d9274d8bc2728790f25846da4f2f6941ce5e14af07b",
+              "bytes": 67108864,
+              "sha256": "26236cb63594aaf73b695d9274d8bc2728790f25846da4f2f6941ce5e14af07b",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_86",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/9c31196b8eed0ac4040a5958734fc4ae22c64d57682a031fc5231df5410d9dad",
+              "bytes": 67108864,
+              "sha256": "9c31196b8eed0ac4040a5958734fc4ae22c64d57682a031fc5231df5410d9dad",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_87",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/6a3119f9c2b47045ad95ea10742843a616e7c3edfec58ded20e2b55ba5df8b7a",
+              "bytes": 67108864,
+              "sha256": "6a3119f9c2b47045ad95ea10742843a616e7c3edfec58ded20e2b55ba5df8b7a",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_88",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/83d8b690a066d9e78ddee474f993400548594ed86d7948b24e4da759ffb612cb",
+              "bytes": 67108864,
+              "sha256": "83d8b690a066d9e78ddee474f993400548594ed86d7948b24e4da759ffb612cb",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_89",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/b8ee3b731df1e89e6dca5cd02b8087026cbbfe7b1a8d00e90d58fe813d4c6a9b",
+              "bytes": 67108864,
+              "sha256": "b8ee3b731df1e89e6dca5cd02b8087026cbbfe7b1a8d00e90d58fe813d4c6a9b",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_90",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/f195a369322ee612fbcfcf399a2f3a854e43b47b1f995c7d360b6bd052627e41",
+              "bytes": 67108864,
+              "sha256": "f195a369322ee612fbcfcf399a2f3a854e43b47b1f995c7d360b6bd052627e41",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_91",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/dca38f1a9c2c5b2fb46ff1e3007c70d983915a1fe51f9bafd11b1deb6bebe4ac",
+              "bytes": 67108864,
+              "sha256": "dca38f1a9c2c5b2fb46ff1e3007c70d983915a1fe51f9bafd11b1deb6bebe4ac",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_92",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/3ac1f301f91ea4a8fed1e801adb9050bb623af88e4228f3effd9211120332fff",
+              "bytes": 67108864,
+              "sha256": "3ac1f301f91ea4a8fed1e801adb9050bb623af88e4228f3effd9211120332fff",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_93",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/0c192bcdc2fbe08e5b197bc4bd156fbfbd34b9f5effe51558e3737301f09282d",
+              "bytes": 67108864,
+              "sha256": "0c192bcdc2fbe08e5b197bc4bd156fbfbd34b9f5effe51558e3737301f09282d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_94",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/e82ec7a30fb6197597d68b95a1e15c864516860f5d005d4c787045f0e2a409d3",
+              "bytes": 67108864,
+              "sha256": "e82ec7a30fb6197597d68b95a1e15c864516860f5d005d4c787045f0e2a409d3",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_95",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/1934fee916660730abf0d4183b76056f6d94e2c7e964982303752c0ffcd7c86f",
+              "bytes": 67108864,
+              "sha256": "1934fee916660730abf0d4183b76056f6d94e2c7e964982303752c0ffcd7c86f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_96",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/d1e7a0f270632818ac2f0fd7a822a45f970c375107509d6722366d1390fa76dc",
+              "bytes": 67108864,
+              "sha256": "d1e7a0f270632818ac2f0fd7a822a45f970c375107509d6722366d1390fa76dc",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_97",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/b140c81507f1dc77c88f7035a38b0704106441b84823b1d0482fa974204a5073",
+              "bytes": 67108864,
+              "sha256": "b140c81507f1dc77c88f7035a38b0704106441b84823b1d0482fa974204a5073",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_98",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/5cba4d3e2563f5d7ab4561aff16c314a994c0c8183cbed6b076e14c679ece348",
+              "bytes": 67108864,
+              "sha256": "5cba4d3e2563f5d7ab4561aff16c314a994c0c8183cbed6b076e14c679ece348",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_99",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/f82373dacdfbb6cc7d370bdcefc697814e8d64fbddafb66efe9fc7a770953775",
+              "bytes": 67108864,
+              "sha256": "f82373dacdfbb6cc7d370bdcefc697814e8d64fbddafb66efe9fc7a770953775",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_100",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/0525af5d32cd51c64e93102581ad0c413a16d18b5109ccb9b09892c87a5a11b2",
+              "bytes": 67108864,
+              "sha256": "0525af5d32cd51c64e93102581ad0c413a16d18b5109ccb9b09892c87a5a11b2",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_101",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/3b29312e656cbfd1a9bd9de352caa5d14795faa6f64aeff2c03298f989a6c161",
+              "bytes": 67108864,
+              "sha256": "3b29312e656cbfd1a9bd9de352caa5d14795faa6f64aeff2c03298f989a6c161",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_102",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/20e974e6538d6741b497ac09204f10380a5cb99c9e871fd23b04ffe33fd55b6a",
+              "bytes": 67108864,
+              "sha256": "20e974e6538d6741b497ac09204f10380a5cb99c9e871fd23b04ffe33fd55b6a",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_103",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/45936ca13a90856458a1e4b11c51ae434726907a8383caea909f8ce6d9170744",
+              "bytes": 67108864,
+              "sha256": "45936ca13a90856458a1e4b11c51ae434726907a8383caea909f8ce6d9170744",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_104",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/e14931c3383f2c32f90cee0beebae72531fd02352b2b96417c79388eb7d8b6ad",
+              "bytes": 67108864,
+              "sha256": "e14931c3383f2c32f90cee0beebae72531fd02352b2b96417c79388eb7d8b6ad",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_105",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/12ec4281246662d96132c0d2f1845a62b5e8a2dee89dc98074c9d020a85ec507",
+              "bytes": 67108864,
+              "sha256": "12ec4281246662d96132c0d2f1845a62b5e8a2dee89dc98074c9d020a85ec507",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_106",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/e7f9e939d62631f3bd582891c5e68c5a953e51da3875ecc2fc6be476a022dced",
+              "bytes": 67108864,
+              "sha256": "e7f9e939d62631f3bd582891c5e68c5a953e51da3875ecc2fc6be476a022dced",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_107",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/8b57febe27a6f0e87a4e7f1ea260381d6f9cc6306af2cef1cf6291acc1ecb7d3",
+              "bytes": 67108864,
+              "sha256": "8b57febe27a6f0e87a4e7f1ea260381d6f9cc6306af2cef1cf6291acc1ecb7d3",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_108",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/0bd03fc9a9c68d2857e8c4ab736b7e8434433c52ff7ed34288230371d9dfb207",
+              "bytes": 67108864,
+              "sha256": "0bd03fc9a9c68d2857e8c4ab736b7e8434433c52ff7ed34288230371d9dfb207",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_109",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/8b78ef5e28a45a4e29c455b1a6bcf56eb4b043e62f9457421a9661c70870a339",
+              "bytes": 67108864,
+              "sha256": "8b78ef5e28a45a4e29c455b1a6bcf56eb4b043e62f9457421a9661c70870a339",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_110",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/01b9967e0e73dfb72f12e3ecf23e8490b47746c305d7289811723299d18e2e0d",
+              "bytes": 67108864,
+              "sha256": "01b9967e0e73dfb72f12e3ecf23e8490b47746c305d7289811723299d18e2e0d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_111",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/fc6974a026a849ad4de58ef85a28c944021d7d739d043f62c9afab395a1750d1",
+              "bytes": 67108864,
+              "sha256": "fc6974a026a849ad4de58ef85a28c944021d7d739d043f62c9afab395a1750d1",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_112",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/835acfc3a37ec4f88c76977c630389573e8de5aac6a775d46a9c229b243f1d12",
+              "bytes": 67108864,
+              "sha256": "835acfc3a37ec4f88c76977c630389573e8de5aac6a775d46a9c229b243f1d12",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_113",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/392520235f0d2f3b117eb94011a8649de8ce5ba26c8b299a2b046fbc69926df8",
+              "bytes": 67108864,
+              "sha256": "392520235f0d2f3b117eb94011a8649de8ce5ba26c8b299a2b046fbc69926df8",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_114",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/21d33b2f9aa269392b2790ff1009bcc2fdc5c87192eb154f819fd86aefb6692c",
+              "bytes": 67108864,
+              "sha256": "21d33b2f9aa269392b2790ff1009bcc2fdc5c87192eb154f819fd86aefb6692c",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_115",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/7417028a3bca6e25ff78d5fd03c81f08da7b8dd76de51bc1859dfba1631023c2",
+              "bytes": 67108864,
+              "sha256": "7417028a3bca6e25ff78d5fd03c81f08da7b8dd76de51bc1859dfba1631023c2",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_116",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/a33d251a933a993d9d995a8db88bbdd60783fcea3532f9dff94d47e6de632caf",
+              "bytes": 67108864,
+              "sha256": "a33d251a933a993d9d995a8db88bbdd60783fcea3532f9dff94d47e6de632caf",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_117",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/b5f3d050af73094ba000693e54ddbfe196536d40248b097802cfaa9948b93776",
+              "bytes": 67108864,
+              "sha256": "b5f3d050af73094ba000693e54ddbfe196536d40248b097802cfaa9948b93776",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_118",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/77c4c2503ebd48b399352de7a06a1a7b932c73a38bd532cd1639f51c2de4f9a7",
+              "bytes": 67108864,
+              "sha256": "77c4c2503ebd48b399352de7a06a1a7b932c73a38bd532cd1639f51c2de4f9a7",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_119",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/ff318a6f397080b31875c6e0b53a2ddb2cbf78522f6666af7deb33b13ad7cba3",
+              "bytes": 67108864,
+              "sha256": "ff318a6f397080b31875c6e0b53a2ddb2cbf78522f6666af7deb33b13ad7cba3",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_120",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/6bf10fefbb211ddb119543dffbaccf84d2e4046b7456f7e2ea1e51f189725a7d",
+              "bytes": 67108864,
+              "sha256": "6bf10fefbb211ddb119543dffbaccf84d2e4046b7456f7e2ea1e51f189725a7d",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_121",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/1d259f246ad928fe390074333faf8bf943cae90d47a57644834607fd03651880",
+              "bytes": 67108864,
+              "sha256": "1d259f246ad928fe390074333faf8bf943cae90d47a57644834607fd03651880",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_122",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/dd3083637716c060ca4c8ade1005803e2b8aea6f57928f797a11ae7abd3e4edb",
+              "bytes": 67108864,
+              "sha256": "dd3083637716c060ca4c8ade1005803e2b8aea6f57928f797a11ae7abd3e4edb",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_123",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/7f021c90ff2ceb61f887be086ab8af3759d37cb6f8c2504758a1e02120e699ef",
+              "bytes": 67108864,
+              "sha256": "7f021c90ff2ceb61f887be086ab8af3759d37cb6f8c2504758a1e02120e699ef",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_124",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/8c09b91216d8b88adbba86c28315c1ea5a37f69307f50e0c4dd6e3994f7583a2",
+              "bytes": 67108864,
+              "sha256": "8c09b91216d8b88adbba86c28315c1ea5a37f69307f50e0c4dd6e3994f7583a2",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_125",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/f2ece2ae30540fd3c324b12564541e7c8656c4541dcd8f5935209051285976d8",
+              "bytes": 67108864,
+              "sha256": "f2ece2ae30540fd3c324b12564541e7c8656c4541dcd8f5935209051285976d8",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_126",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/19148ec95c85528e122b3fc5dfac970c3db8431c706fe3b170ab4cf23e9bf4b7",
+              "bytes": 67108864,
+              "sha256": "19148ec95c85528e122b3fc5dfac970c3db8431c706fe3b170ab4cf23e9bf4b7",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_127",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/16a6b10c6a2e275f4a605a63d592c7be6fae3235e5b128665c0b484542e8e0e9",
+              "bytes": 67108864,
+              "sha256": "16a6b10c6a2e275f4a605a63d592c7be6fae3235e5b128665c0b484542e8e0e9",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_128",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/ec6e81e4d7c8a2c5c7e89f75eb3f8de20f5792ed44f2283c57f3a98cb409bdd6",
+              "bytes": 67108864,
+              "sha256": "ec6e81e4d7c8a2c5c7e89f75eb3f8de20f5792ed44f2283c57f3a98cb409bdd6",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_129",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/a087bc4a372b5cef3640024584f884d9a7a5e82011b5538c3b6c4671278a786b",
+              "bytes": 67108864,
+              "sha256": "a087bc4a372b5cef3640024584f884d9a7a5e82011b5538c3b6c4671278a786b",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_130",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/3ccd956b42821df3f732e39d2e65aee4ce048115907df29dabeec9ad8ea43612",
+              "bytes": 67108864,
+              "sha256": "3ccd956b42821df3f732e39d2e65aee4ce048115907df29dabeec9ad8ea43612",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_131",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/efd80142057f69cd6573073ad4087b23a7d460cbec1258e0044fe187381c1c82",
+              "bytes": 67108864,
+              "sha256": "efd80142057f69cd6573073ad4087b23a7d460cbec1258e0044fe187381c1c82",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_132",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/7a94ab01c5904fc8cd54e0dc7ed51d7a5f7e187b3af068cb48b7ab5606a06c8f",
+              "bytes": 67108864,
+              "sha256": "7a94ab01c5904fc8cd54e0dc7ed51d7a5f7e187b3af068cb48b7ab5606a06c8f",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_133",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/34254b4f6ebf9f9895c37b9e300ff3332d6d6c428226d924a17bc0ae9cbf6669",
+              "bytes": 67108864,
+              "sha256": "34254b4f6ebf9f9895c37b9e300ff3332d6d6c428226d924a17bc0ae9cbf6669",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_134",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/cec0d90fe818d1d76b0587176a197a8537618298c5b2086c30c222264ff2c162",
+              "bytes": 67108864,
+              "sha256": "cec0d90fe818d1d76b0587176a197a8537618298c5b2086c30c222264ff2c162",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_135",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/0fe6840185593673025317b0bf97968ee067451a4e0c94f9dbdc6bbd4a677cf0",
+              "bytes": 67108864,
+              "sha256": "0fe6840185593673025317b0bf97968ee067451a4e0c94f9dbdc6bbd4a677cf0",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_136",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/3d19863de91885e4f1ddf557001dd05e5cc226619e816545df6d8d9e25f42450",
+              "bytes": 67108864,
+              "sha256": "3d19863de91885e4f1ddf557001dd05e5cc226619e816545df6d8d9e25f42450",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_137",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/78213a11e634ed34e78451db0c1e96b889fad77f01a3fd3156350bc1862c7d29",
+              "bytes": 67108864,
+              "sha256": "78213a11e634ed34e78451db0c1e96b889fad77f01a3fd3156350bc1862c7d29",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_138",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/fca29bdd1432a5f6407da1786043e8e76543f34ac001a4e2834e46a272a47ec0",
+              "bytes": 67108864,
+              "sha256": "fca29bdd1432a5f6407da1786043e8e76543f34ac001a4e2834e46a272a47ec0",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_139",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/c2cb4b56a5877b9f55c3f8a1090ab40bce3ce6b94d124a7b639d36cf36ab0958",
+              "bytes": 67108864,
+              "sha256": "c2cb4b56a5877b9f55c3f8a1090ab40bce3ce6b94d124a7b639d36cf36ab0958",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_140",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/8198cbe3ce908b8bdbf938263e48d52a028d101fe411ea69c49b466f087a9d12",
+              "bytes": 67108864,
+              "sha256": "8198cbe3ce908b8bdbf938263e48d52a028d101fe411ea69c49b466f087a9d12",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_141",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/17a3a69f6f4e22b0a4e6316bfd7bd4caa9c33a29e011eed184a52613f4a64128",
+              "bytes": 67108864,
+              "sha256": "17a3a69f6f4e22b0a4e6316bfd7bd4caa9c33a29e011eed184a52613f4a64128",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_142",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/5e02e959c98fc56f7d4d43e12f2dcd80ce3808467fcd2459c0801c401dd991ae",
+              "bytes": 67108864,
+              "sha256": "5e02e959c98fc56f7d4d43e12f2dcd80ce3808467fcd2459c0801c401dd991ae",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_143",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/00fad4ff54e706b620a11d53e03745d812e87b5b52685e81840383076d6bc054",
+              "bytes": 67108864,
+              "sha256": "00fad4ff54e706b620a11d53e03745d812e87b5b52685e81840383076d6bc054",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_144",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/ef239e21457fd8fecb588945699753a90f79c70942d24e641d45e4d70d4cf273",
+              "bytes": 67108864,
+              "sha256": "ef239e21457fd8fecb588945699753a90f79c70942d24e641d45e4d70d4cf273",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_145",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/18bcae9d4e6170be648290ee541caec81b5e6563863e168e6430d2764770aabb",
+              "bytes": 67108864,
+              "sha256": "18bcae9d4e6170be648290ee541caec81b5e6563863e168e6430d2764770aabb",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_146",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/5fb916911d45169cf9d4eaa2be5a7981ed6e90a60eb2af92daff29da87bb7d66",
+              "bytes": 67108864,
+              "sha256": "5fb916911d45169cf9d4eaa2be5a7981ed6e90a60eb2af92daff29da87bb7d66",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_147",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/9481bd745d9e3ebf705f1309a76fa7157bb1688f2ec36135e9cb15cd947843f5",
+              "bytes": 67108864,
+              "sha256": "9481bd745d9e3ebf705f1309a76fa7157bb1688f2ec36135e9cb15cd947843f5",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_148",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/345c3318f08e6b368f1dd2fd9270be1d1395bf89761c33e01b6c9784e815c455",
+              "bytes": 67108864,
+              "sha256": "345c3318f08e6b368f1dd2fd9270be1d1395bf89761c33e01b6c9784e815c455",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_149",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/ba9857d952fbf05fce3595007572b3600a6794add42b588b9b39af95df8895a9",
+              "bytes": 67108864,
+              "sha256": "ba9857d952fbf05fce3595007572b3600a6794add42b588b9b39af95df8895a9",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_150",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/4abaed4149dc5ca310b43b535c34d66dfe64baae5d706827b5d638ad98faf5d6",
+              "bytes": 67108864,
+              "sha256": "4abaed4149dc5ca310b43b535c34d66dfe64baae5d706827b5d638ad98faf5d6",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_151",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/26a9a07ee94a9a575f00b3c99445269fa5b93e80da1a6e3980e8d5a7e04ec084",
+              "bytes": 67108864,
+              "sha256": "26a9a07ee94a9a575f00b3c99445269fa5b93e80da1a6e3980e8d5a7e04ec084",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            },
+            {
+              "slot": "weights_shard_152",
+              "role": "weights_shard",
+              "path": "models/packs/pack_834ba878b294/chunks/7e3756f9a64e3e5417e05cb95f7c6c779570c71514ca441e529c560c7c663fd7",
+              "bytes": 20142080,
+              "sha256": "7e3756f9a64e3e5417e05cb95f7c6c779570c71514ca441e529c560c7c663fd7",
+              "required_for_boot": true,
+              "affects_kv_state": true
+            }
+          ],
+          "prefix_state": {
+            "supported": false,
+            "state_format": "none",
+            "kv_format_key": "none",
+            "replay_semantics": "none",
+            "block_tokens": 0,
+            "max_entry_bytes": 0
+          },
+          "checkpoint_pack_id": "pack_834ba878b294",
+          "training_receipt_sha256": "02b188f62bef64b0dbd73535b54f20221690b9fcb853b0cf59c0b1a1bb390374"
+        }
+      ]
+    }
+  ]
+}

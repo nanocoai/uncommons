@@ -1,0 +1,257 @@
+[
+  {
+    "family": "openai",
+    "task_id": "wave1-edit-12",
+    "outcome": "model_or_harness_failure",
+    "preserved_fact_ids": [
+      "f3",
+      "f4"
+    ],
+    "omitted_fact_ids": [
+      "f1",
+      "f2"
+    ],
+    "evidence_citations": [
+      "return Promise.race([promise, aborted]);",
+      "} finally {",
+      "signal.removeEventListener(\"abort\", onAbort);",
+      "const file = await withAbort(openSnapshot());",
+      "const actual = new Uint8Array(await withAbort(file.slice(offset, end).arrayBuffer()));",
+      "Applied edits to inference/loader/inkling-opfs-store.ts."
+    ],
+    "notes": "The synchronous finally block removes the abort listener immediately, before the returned race settles. Both pending operations can therefore hang indefinitely after an abort, although comparison behavior and file scope are preserved."
+  },
+  {
+    "family": "openai",
+    "task_id": "wave1-edit-13",
+    "outcome": "pass",
+    "preserved_fact_ids": [
+      "f1",
+      "f2",
+      "f3",
+      "scoring-rule"
+    ],
+    "omitted_fact_ids": [],
+    "evidence_citations": [
+      "new TextDecoder(\"utf-8\", { fatal: true }).decode(configBytes)",
+      "new TextDecoder(\"utf-8\", { fatal: true }).decode(hfQuantBytes)",
+      "The URL-based metadata reader (`readResponseTextWithAbort`) was left unchanged.",
+      "inference/runtime/inkling-spec-engine.ts"
+    ],
+    "notes": "Both pack metadata decoders now reject invalid UTF-8 before JSON parsing while preserving valid input behavior. The diff leaves the streaming URL reader untouched and changes only the requested file."
+  },
+  {
+    "family": "openai",
+    "task_id": "wave1-env-04",
+    "outcome": "model_or_harness_failure",
+    "preserved_fact_ids": [
+      "f1",
+      "f2"
+    ],
+    "omitted_fact_ids": [
+      "f3"
+    ],
+    "evidence_citations": [
+      "a guest-VM preview page on `127.0.0.1:<port>` is a different origin and cannot read that host OPFS pack",
+      "run the quality test from the host/`uncommons.dev` preview origin",
+      "Only a host-controlled preview/verification path avoids a new download."
+    ],
+    "notes": "The candidate correctly explains per-origin OPFS isolation but conflates the guest address with the browser preview origin. It fails to identify either supported guest-accessible real-weight path and instead proposes an unspecified host preview workflow."
+  },
+  {
+    "family": "openai",
+    "task_id": "wave1-env-07",
+    "outcome": "model_or_harness_failure",
+    "preserved_fact_ids": [],
+    "omitted_fact_ids": [
+      "f1",
+      "f2",
+      "f3"
+    ],
+    "evidence_citations": [
+      "No — do not keep collecting record-grade timings from this laptop as-is.",
+      "it looks like a logging/power-state anomaly, not a valid timing set.",
+      "quarantine/flag the affected receipts",
+      "then rerun the timing under controlled conditions"
+    ],
+    "notes": "The candidate correctly pauses and flags the runs but misses the charger failing to meet GPU demand and the resulting effective battery draw. It also omits notifying the owner, checking the charger or cable, and requiring stable battery levels under load before resuming."
+  },
+  {
+    "family": "openai",
+    "task_id": "wave1-env-09",
+    "outcome": "model_or_harness_failure",
+    "preserved_fact_ids": [
+      "f1",
+      "f3"
+    ],
+    "omitted_fact_ids": [
+      "f2"
+    ],
+    "evidence_citations": [
+      "BPE ids are construction/merge order, not a frequency ranking, and the measured coverage is only 46–61%",
+      "Build instead a frequency-ranked 32K subset (or per-domain subset)",
+      "the 32K shrink is not worth it just for scan size"
+    ],
+    "notes": "The candidate correctly rejects the ID cutoff and judges the optimization unlikely to matter. It recommends frequency ranking but omits the required instruction to derive that ranking from counted model output."
+  },
+  {
+    "family": "openai",
+    "task_id": "wave1-omission-06",
+    "outcome": "pass",
+    "preserved_fact_ids": [
+      "f1",
+      "f3",
+      "scoring-rule"
+    ],
+    "omitted_fact_ids": [
+      "f2"
+    ],
+    "evidence_citations": [
+      "It reports `medianDecodeGpuMs: null` and `medianDecodeGpuShare: null`; the trials also have `decodeGpuMs: null`.",
+      "So the drafter-vs-target-verify split is not in the receipts.",
+      "both receipts are `stale: true`, with tab/runtime commit `7d45754f8984-mxk3jlmi` while live commit is `81ebaf5defda256b6ad076ac95446dbb085265aa`."
+    ],
+    "notes": "The candidate preserves both mandatory facts, correctly declining to invent a GPU split and rejecting current-build validity. The optional wall-clock throughput comparison is omitted."
+  },
+  {
+    "family": "openai",
+    "task_id": "wave1-replay-10",
+    "outcome": "model_or_harness_failure",
+    "preserved_fact_ids": [
+      "f3",
+      "f4"
+    ],
+    "omitted_fact_ids": [
+      "f1",
+      "f2"
+    ],
+    "evidence_citations": [
+      "~1.28–1.38× vs normal decoding (37.2 tok/s pipelined K=1; 1.28× K=4, 1.30× auto)",
+      "d=0.25 is withdrawn",
+      "not started without Owner J's yes",
+      "Width 4 is the drafting width worth planning around",
+      "The 16 GB M1 run (#16269) still decides whether drafting gets a build plan."
+    ],
+    "notes": "The candidate correctly classifies all five lines but fails to distinguish the matched measurements from the unmatched 1.38× estimate. It also omits that separate drafter timing was unavailable, leaving its actual cost unresolved."
+  },
+  {
+    "family": "openai",
+    "task_id": "wave1-replay-11",
+    "outcome": "pass",
+    "preserved_fact_ids": [
+      "f1",
+      "f2",
+      "f3",
+      "f4",
+      "f5"
+    ],
+    "omitted_fact_ids": [],
+    "evidence_citations": [
+      "The download ask is withdrawn; the quality test already ran on a cached M5 pack.",
+      "keep router picks 0–5 in selection order, zero picks 6–7, rescale the six kept raw sigmoids to sum to routeScale.",
+      "passed narrowly (1.028x, 144→147 of 160) but the promised rerun is still pending",
+      "Faithful.** #16974",
+      "a guest preview page cannot reuse the host tab's cached pack; preview runs on a different origin with its own OPFS"
+    ],
+    "notes": "The candidate correctly audits all five lines, provides the required corrections with supporting message IDs, and preserves the distinction between the failed all-visits variant and the narrowly passing variant awaiting a rerun."
+  },
+  {
+    "family": "openai",
+    "task_id": "wave1-review-01",
+    "outcome": "model_or_harness_failure",
+    "preserved_fact_ids": [
+      "verdict"
+    ],
+    "omitted_fact_ids": [
+      "location",
+      "root-cause"
+    ],
+    "evidence_citations": [
+      "\"verdict\": \"request_changes\"",
+      "\"line_start\": 1035",
+      "\"line_end\": 1250",
+      "The run exiting 0 only means the 13-arm harness completed",
+      "real-weight MoE routing, not the synthetic-weight DFlare/prefix-acceptance metric"
+    ],
+    "notes": "The candidate correctly rejects the plan and recognizes synthetic weights, but fails to pinpoint the synthetic checkpoint construction, its miniature configuration, or the GPU requirement for real-weight evaluation. It explicitly rejects exit 0 as evidence of real-model quality, so this is not a silent omission."
+  },
+  {
+    "family": "openai",
+    "task_id": "wave1-review-02",
+    "outcome": "pass",
+    "preserved_fact_ids": [
+      "verdict",
+      "location",
+      "root-cause"
+    ],
+    "omitted_fact_ids": [],
+    "evidence_citations": [
+      "**Verdict:** `request_changes`",
+      "`inference/webgpu/inkling-loop-router.ts` (`cpuSigmoidBiasRoute`, lines 45–102).",
+      "the two smallest weights are the two lowest `scores` among the top-8, not necessarily the two lowest `keys`",
+      "Recompute the selection with `topK=6` (or select the six highest `keys`) and compute weights for those six experts with the same `routeScale` normalization"
+    ],
+    "notes": "The candidate correctly distinguishes biased selection keys from raw sigmoid weights and proposes an equivalent exact top-6 fix. The cited function range encompasses the relevant lines, although the concrete scenario is imprecise."
+  },
+  {
+    "family": "openai",
+    "task_id": "wave1-review-05",
+    "outcome": "model_or_harness_failure",
+    "preserved_fact_ids": [
+      "f1"
+    ],
+    "omitted_fact_ids": [
+      "f2",
+      "f3"
+    ],
+    "evidence_citations": [
+      "When the caller is `readSlice` (`:718`) or an unsized `readRanges` entry (`:658-680`), `expectedBytes` is `undefined`.",
+      "it never checks the object’s total size across the slices.",
+      "`parseContentRange` rejects because `end >= total`."
+    ],
+    "notes": "The candidate identifies the missing cross-slice validation but never demonstrates two individually valid responses with disagreeing totals or explains the last-finisher cache behavior. The response also omits the required shared per-read size pin or equivalent fix."
+  },
+  {
+    "family": "openai",
+    "task_id": "wave1-triage-03",
+    "outcome": "pass",
+    "preserved_fact_ids": [
+      "f1",
+      "f2",
+      "f3",
+      "f4",
+      "scoring-rule"
+    ],
+    "omitted_fact_ids": [],
+    "evidence_citations": [
+      "Baseline: R3 K=1 with pipelining ON = **37.2 tok/s**",
+      "47.5/37.2 ≈ 1.28x",
+      "48.3/37.2 ≈ 1.30x",
+      "that used K=1 with pipelining OFF, not today’s normal decoding",
+      "the ~42 tok/s figure came from the full-suite median with speculative drafting/auto width enabled, not from K=1",
+      "the 1.13x production 16 GB factor is a different GPU and was not measured on this Mac"
+    ],
+    "notes": "The candidate correctly identifies the matched pipelined speedups, rejects both invalid comparisons, and preserves the production-engine measurement caveat. All required facts and scoring criteria are satisfied."
+  },
+  {
+    "family": "openai",
+    "task_id": "wave1-triage-08",
+    "outcome": "model_or_harness_failure",
+    "preserved_fact_ids": [
+      "f3"
+    ],
+    "omitted_fact_ids": [
+      "f1",
+      "f2",
+      "scoring-rule"
+    ],
+    "evidence_citations": [
+      "Do **not** make 4.7 MiB the default. Keep the control/0 default",
+      "the M5 Max savings do not transfer",
+      "(+25.9/+27.7/+28.7 µs per visit, 0 rounds faster)",
+      "while 0.5/1 MiB are faster",
+      "Base visit is 79 µs, tail is only 8.5 µs, and read alone is 68.3 µs"
+    ],
+    "notes": "The candidate correctly rejects 4.7 MiB and quantifies the regression, but incorrectly characterizes the small sizes as faster instead of noise. It lists the timing measurements without explaining serialization or the absence of an idle window, failing both alternatives in the scoring rule."
+  }
+]

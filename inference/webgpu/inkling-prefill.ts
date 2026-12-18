@@ -656,7 +656,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
  *   - StaticW [4, C] raw BF16 (lag 0 = current token, lag 1 = t-1, lag 2 = t-2, lag 3 = t-3).
  *   - Dispatched (ceil(C / 64), ceil(T / SCONV_TILE_T), 1). Bindings: 6 storage buffers.
  */
-export const INKLING_PREFILL_DYNAMIC_SCONV_WGSL = /* wgsl */ `
+const PREFILL_DYNAMIC_SCONV_START = /* wgsl */ `
 const INV_SCALE: f32 = 0.3333333333333333;
 struct ConvPrefillParams { seqLen: u32, channels: u32, numHeads: u32, headDim: u32 }
 @group(0) @binding(0) var<uniform> p: ConvPrefillParams;
@@ -682,7 +682,9 @@ fn loadHist(idx: i32, c: u32, C: u32) -> f32 {
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 	let c = gid.x;
-	let tStart = gid.y * ${SCONV_TILE_T}u;
+`;
+
+export const INKLING_PREFILL_DYNAMIC_SCONV_WGSL = /* wgsl */ `${PREFILL_DYNAMIC_SCONV_START}	let tStart = gid.y * ${SCONV_TILE_T}u;
 	if (c >= p.channels || tStart >= p.seqLen) { return; }
 	let C = p.channels;
 	let h = c / p.headDim;
@@ -709,6 +711,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 		StateOut[c] = s0;
 		StateOut[C + c] = s1;
 		StateOut[2u * C + c] = s2;
+	}
+}`;
+
+// One invocation per time step. Dispatch ceil(channels / 64) by T, using the same previous state.
+export const INKLING_PREFILL_DYNAMIC_SCONV_ROWS_WGSL = /* wgsl */ `${PREFILL_DYNAMIC_SCONV_START}	let t = gid.y;
+	if (c >= p.channels || t >= p.seqLen) { return; }
+	let C = p.channels;
+	let h = c / p.headDim;
+	let s0 = loadHist(i32(t) - 3, c, C);
+	let s1 = loadHist(i32(t) - 2, c, C);
+	let s2 = loadHist(i32(t) - 1, c, C);
+	let x = X[t * C + c];
+	let dw = DynW[t * p.numHeads + h];
+	let w0 = readBf16(c) + dw.x;
+	let w1 = readBf16(C + c) + dw.y;
+	let w2 = readBf16(2u * C + c) + dw.z;
+	let w3 = readBf16(3u * C + c) + dw.w;
+	Out[t * C + c] = (w0 * x + w1 * s2 + w2 * s1 + w3 * s0 + x) * INV_SCALE;
+	if (t + 1u == p.seqLen) {
+		StateOut[c] = s1;
+		StateOut[C + c] = s2;
+		StateOut[2u * C + c] = x;
 	}
 }`;
 
@@ -1415,17 +1439,43 @@ export interface Q4PrefillFusedAttnCallConfig {
 	outOffsetsF32: readonly [number, number, number, number, number, number, number, number];
 }
 
+export type Q4SmallTShXTileTokens = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+
+export const Q4_SMALL_T_LANES_PER_ROW = 4;
+export const Q4_SMALL_T_SHX_ROWS_PER_WG = 32;
+
 export interface Q4PrefillGemmPipelines {
 	readonly variant: Q4PrefillGemmVariant;
+	readonly usesFixedSubgroups32: boolean;
 	readonly blockM: number;
 	readonly blockN: number;
 	readonly blockK: number;
 	readonly gemm: GPUComputePipeline;
 	readonly gemmAdd: GPUComputePipeline;
 	readonly fusedAttnGemm: GPUComputePipeline;
+	/** Lazily compiled shared-X small-T Q4_G64 GEMM pipelines for `T = 1..8` (`32` rows/WG). */
+	readonly smallTGemmShX1: GPUComputePipeline;
+	readonly smallTGemmShX2: GPUComputePipeline;
+	readonly smallTGemmShX3: GPUComputePipeline;
+	readonly smallTGemmShX4: GPUComputePipeline;
+	readonly smallTGemmShX5: GPUComputePipeline;
+	readonly smallTGemmShX6: GPUComputePipeline;
+	readonly smallTGemmShX7: GPUComputePipeline;
+	readonly smallTGemmShX8: GPUComputePipeline;
+	/** Lazily compiled shared-X small-T 6/8-way fused attention Q4_G64 GEMM pipelines for `T = 1..8`. */
+	readonly smallTFusedAttnShX1: GPUComputePipeline;
+	readonly smallTFusedAttnShX2: GPUComputePipeline;
+	readonly smallTFusedAttnShX3: GPUComputePipeline;
+	readonly smallTFusedAttnShX4: GPUComputePipeline;
+	readonly smallTFusedAttnShX5: GPUComputePipeline;
+	readonly smallTFusedAttnShX6: GPUComputePipeline;
+	readonly smallTFusedAttnShX7: GPUComputePipeline;
+	readonly smallTFusedAttnShX8: GPUComputePipeline;
 }
 
 export interface Q4PrefillGemmOptions {
+	/** Use workgroup reductions for small batches even when the device supports subgroups. */
+	forceWorkgroupFallback?: boolean;
 	variant?: Q4PrefillGemmVariant;
 	/** Force pure-f32 WebGPU 1.0 kernels even when `shader-f16` is available (1.2e-6 FP32 parity). */
 	forceF32?: boolean;
@@ -1881,6 +1931,488 @@ ${innerDot}
 }`;
 }
 
+function validateQ4SmallTShXTileTokens(tileTokens: number): asserts tileTokens is Q4SmallTShXTileTokens {
+	if (!Number.isInteger(tileTokens) || tileTokens < 1 || tileTokens > 8) {
+		throw new RangeError(`q4PrefillSmallTShX tileTokens (${tileTokens}) must be an integer in 1..8`);
+	}
+}
+
+function q4SmallTShXGroupsPerBlock(tileTokens: Q4SmallTShXTileTokens, useF16: boolean): 1 | 2 | 4 {
+	// G=4 for T=1..6 halves outer barriers while keeping shX <= 3 KiB; G=2 for T=7..8 keeps shX <= 2 KiB for higher M1 occupancy (<= 3,976 B total wg storage).
+	if (useF16) return tileTokens >= 7 ? 2 : 4;
+	return tileTokens <= 4 ? 2 : 1;
+}
+
+/** Build uniform buffer (16 B) and 2D dispatch geometry for `q4PrefillSmallTShXGemmWGSL`. */
+export function q4PrefillSmallTShXGemmDispatch(
+	rows: number,
+	cols: number,
+	numTokens: number,
+	tileTokens: Q4SmallTShXTileTokens,
+	softcap = 0,
+): Q4PrefillGemmDispatch {
+	validateQ4SmallTShXTileTokens(tileTokens);
+	const f32Cap = Math.fround(softcap);
+	if (!Number.isFinite(f32Cap) || (softcap > 0 && f32Cap === 0)) {
+		throw new RangeError(`q4PrefillSmallTShXGemm softcap (${softcap}) is outside the f32 range`);
+	}
+	const uniform = q4PrefillGemmParams(rows, cols, numTokens, softcap);
+	const wgX = Math.ceil(rows / Q4_SMALL_T_SHX_ROWS_PER_WG);
+	const wgY = Math.ceil(numTokens / tileTokens);
+	if (wgX > 65535 || wgY > 65535) {
+		throw new RangeError(`q4PrefillSmallTShXGemm dispatch (${wgX}, ${wgY}) exceeds WebGPU limit 65535`);
+	}
+	return { uniform, wgX, wgY };
+}
+
+/** Build uniform buffer (144 B) and 2D dispatch geometry for `q4PrefillSmallTShXFusedAttnWGSL`. */
+export function q4PrefillSmallTShXFusedAttnDispatch(
+	cfg: Q4PrefillFusedAttnCallConfig,
+	tileTokens: Q4SmallTShXTileTokens,
+): Q4PrefillGemmDispatch {
+	validateQ4SmallTShXTileTokens(tileTokens);
+	boundedPrefillInt("cols", cfg.cols, 64, 0xffffff);
+	if (cfg.cols % 64 !== 0) throw new RangeError(`q4PrefillSmallTShXFusedAttn cols (${cfg.cols}) must be divisible by 64`);
+	boundedPrefillInt("numTokens", cfg.numTokens, 1, 65535 * tileTokens);
+	boundedPrefillInt("xSlot1OffVec4", cfg.xSlot1OffVec4, 0, 0xffffffff);
+	boundedPrefillInt("xSlot2OffVec4", cfg.xSlot2OffVec4, 0, 0xffffffff);
+	const wgStarts = new Uint32Array(8);
+	let wgX = 0;
+	for (let b = 0; b < 8; b++) {
+		const r = cfg.layout.rows[b]!;
+		boundedPrefillInt(`layout.rows[${b}]`, r, 0, 0xffffff);
+		boundedPrefillInt(`layout.starts[${b}]`, cfg.layout.starts[b]!, 0, 0xffffffff);
+		boundedPrefillInt(`outOffsetsF32[${b}]`, cfg.outOffsetsF32[b]!, 0, 0xffffffff);
+		wgStarts[b] = wgX;
+		if (r > 0) wgX += Math.ceil(r / Q4_SMALL_T_SHX_ROWS_PER_WG);
+	}
+	if (wgX < 1 || wgX > 65535) throw new RangeError(`q4PrefillSmallTShXFusedAttn wgX (${wgX}) must be in 1..65535`);
+	const wgY = Math.ceil(cfg.numTokens / tileTokens);
+	if (wgY > 65535) throw new RangeError(`q4PrefillSmallTShXFusedAttn wgY (${wgY}) exceeds WebGPU limit 65535`);
+	const buf = new ArrayBuffer(144);
+	new Uint32Array(buf).set([
+		cfg.numTokens, cfg.cols, cfg.xSlot1OffVec4, cfg.xSlot2OffVec4,
+		cfg.layout.starts[0], cfg.layout.starts[1], cfg.layout.starts[2], cfg.layout.starts[3],
+		cfg.layout.starts[4], cfg.layout.starts[5], cfg.layout.starts[6], cfg.layout.starts[7],
+		cfg.layout.rows[0], cfg.layout.rows[1], cfg.layout.rows[2], cfg.layout.rows[3],
+		cfg.layout.rows[4], cfg.layout.rows[5], cfg.layout.rows[6], cfg.layout.rows[7],
+		cfg.outOffsetsF32[0], cfg.outOffsetsF32[1], cfg.outOffsetsF32[2], cfg.outOffsetsF32[3],
+		cfg.outOffsetsF32[4], cfg.outOffsetsF32[5], cfg.outOffsetsF32[6], cfg.outOffsetsF32[7],
+		wgStarts[0]!, wgStarts[1]!, wgStarts[2]!, wgStarts[3]!,
+		wgStarts[4]!, wgStarts[5]!, wgStarts[6]!, wgStarts[7]!,
+	]);
+	return { uniform: buf, wgX, wgY };
+}
+
+function emitQ4SmallTShXGroupLoop(
+	tileTokens: Q4SmallTShXTileTokens,
+	xBaseExpr: string,
+	useF16: boolean,
+	useSubgroups: boolean,
+	fixedSubgroups32: boolean,
+): string {
+	const G = q4SmallTShXGroupsPerBlock(tileTokens, useF16);
+	const wgThreads = Q4_SMALL_T_LANES_PER_ROW * Q4_SMALL_T_SHX_ROWS_PER_WG; // 128
+	const vec4PerTokBlk = G * 16; // 16, 32, or 64
+	const vec4Shift = G === 4 ? 6 : G === 2 ? 5 : 4;
+	const vec4Mask = vec4PerTokBlk - 1;
+	const chunksPerBlk = G * 4;
+	const xItems = tileTokens * vec4PerTokBlk;
+	const loadRounds = Math.ceil(xItems / wgThreads);
+	const ts = Array.from({ length: tileTokens }, (_, i) => i);
+	const gs = Array.from({ length: G }, (_, i) => i);
+	const storeShX = useF16
+		? "shX[i] = vec4<f16>(clamp(xv, vec4<f32>(-65504.0), vec4<f32>(65504.0)));"
+		: "shX[i] = xv;";
+	const readShX = (idx: string) => (useF16 ? `vec4<f32>(shX[${idx}])` : `shX[${idx}]`);
+
+	const emitWgRound = (rnd: number) => {
+		const baseOff = rnd * wgThreads;
+		const fullRound = baseOff + wgThreads <= xItems;
+		const iExpr = baseOff === 0 ? "tid" : `${baseOff}u + tid`;
+		const guard = fullRound ? "" : `i < ${xItems}u && `;
+		return [
+			`\t\t{`,
+			`\t\t\tlet i = ${iExpr};`,
+			...(fullRound ? [] : [`\t\t\tif (i < ${xItems}u) {`]),
+			`\t\t\tlet tk = i >> ${vec4Shift}u;`,
+			`\t\t\tlet v = i & ${vec4Mask}u;`,
+			`\t\t\tlet colV = g0Vec + v;`,
+			`\t\t\tvar xv = vec4<f32>(0.0);`,
+			`\t\t\tif (colV < cols4) {`,
+			`\t\t\t\txv = X[${xBaseExpr}min(t0 + tk, lastTok) * cols4 + colV];`,
+			`\t\t\t}`,
+			`\t\t\t${storeShX}`,
+			`\t\t\twgRed[tid] = dot(xv, vec4<f32>(1.0));`,
+			...(fullRound ? [] : [`\t\t\t}`]),
+			`\t\t\tworkgroupBarrier();`,
+			`\t\t\tif (${guard}(tid & 3u) < 2u) {`,
+			`\t\t\t\twgRed[tid] += wgRed[tid + 2u];`,
+			`\t\t\t}`,
+			`\t\t\tworkgroupBarrier();`,
+			`\t\t\tif (${guard}(tid & 3u) == 0u) {`,
+			`\t\t\t\tshXSum[i >> 2u] = wgRed[tid] + wgRed[tid + 1u];`,
+			`\t\t\t}`,
+			...(rnd + 1 < loadRounds ? [`\t\t\tworkgroupBarrier();`] : []),
+			`\t\t}`,
+		].join("\n");
+	};
+	const emitSgRound = (rnd: number) => {
+		const baseOff = rnd * wgThreads;
+		const fullRound = baseOff + wgThreads <= xItems;
+		const iExpr = baseOff === 0 ? "tid" : `${baseOff}u + tid`;
+		const guard = fullRound ? "" : `i < ${xItems}u && `;
+		return [
+			`\t\t\t{`,
+			`\t\t\t\tlet i = ${iExpr};`,
+			`\t\t\t\tvar s4 = 0.0;`,
+			...(fullRound ? [] : [`\t\t\t\tif (i < ${xItems}u) {`]),
+			`\t\t\t\tlet tk = i >> ${vec4Shift}u;`,
+			`\t\t\t\tlet v = i & ${vec4Mask}u;`,
+			`\t\t\t\tlet colV = g0Vec + v;`,
+			`\t\t\t\tvar xv = vec4<f32>(0.0);`,
+			`\t\t\t\tif (colV < cols4) {`,
+			`\t\t\t\t\txv = X[${xBaseExpr}min(t0 + tk, lastTok) * cols4 + colV];`,
+			`\t\t\t\t}`,
+			`\t\t\t\t${storeShX}`,
+			`\t\t\t\ts4 = dot(xv, vec4<f32>(1.0));`,
+			...(fullRound ? [] : [`\t\t\t\t}`]),
+			`\t\t\t\tlet s2 = s4 + subgroupShuffleXor(s4, 2u);`,
+			`\t\t\t\tlet s1 = s2 + subgroupShuffleXor(s2, 1u);`,
+			`\t\t\t\tif (${guard}(tid & 3u) == 0u) {`,
+			`\t\t\t\t\tshXSum[i >> 2u] = s1;`,
+			`\t\t\t\t}`,
+			`\t\t\t}`,
+		].join("\n");
+	};
+	const sgLoadAndSum = Array.from({ length: loadRounds }, (_, rnd) => emitSgRound(rnd)).join("\n");
+	const wgLoadAndSum = Array.from({ length: loadRounds }, (_, rnd) => emitWgRound(rnd)).join("\n");
+	const loadAndSum = fixedSubgroups32
+		? sgLoadAndSum.split("\n").map((l) => (l.startsWith("\t") ? l.slice(1) : l)).join("\n")
+		: useSubgroups
+			? `\t\tif (fullSubgroups) {\n${sgLoadAndSum}\n\t\t} else {\n${wgLoadAndSum.split("\n").map((l) => "\t" + l).join("\n")}\n\t\t}`
+			: wgLoadAndSum;
+
+	const groupSteps = gs
+		.map(
+			(gi) => `\t\tif (g0 + ${gi}u < groupsPerRow) {
+			let g = g0 + ${gi}u;
+			let mIdx = m0 + g;
+			let w = Q4Lo4[mIdx * 4u + lane];
+			let w0 = w.x;
+			let w1 = w.y;
+${
+	useF16
+		? `\t\t\t// Exact 0-ULP IEEE-754 f16 bitcast unpack for 4-bit integers q in 0..15:
+			// 0x6400 = 1024.0h (1 ULP = 1.0h), so bitcast<vec2<f16>>((w & 0x000f000fu) | 0x64006400u) - 1024.0h
+			// produces bit-identical f16(q) without slow unpack4x8unorm on Metal-3.
+			let pa0 = bitcast<vec2<f16>>((w0 & 0x000f000fu) | 0x64006400u) - biasH;
+			let pa1 = bitcast<vec2<f16>>(((w0 >> 8u) & 0x000f000fu) | 0x64006400u) - biasH;
+			let ua = vec4<f32>(vec4<f16>(pa0.x, pa1.x, pa0.y, pa1.y));
+			let pb0 = bitcast<vec2<f16>>(((w0 >> 4u) & 0x000f000fu) | 0x64006400u) - biasH;
+			let pb1 = bitcast<vec2<f16>>(((w0 >> 12u) & 0x000f000fu) | 0x64006400u) - biasH;
+			let ub = vec4<f32>(vec4<f16>(pb0.x, pb1.x, pb0.y, pb1.y));
+			let pc0 = bitcast<vec2<f16>>((w1 & 0x000f000fu) | 0x64006400u) - biasH;
+			let pc1 = bitcast<vec2<f16>>(((w1 >> 8u) & 0x000f000fu) | 0x64006400u) - biasH;
+			let uc = vec4<f32>(vec4<f16>(pc0.x, pc1.x, pc0.y, pc1.y));
+			let pd0 = bitcast<vec2<f16>>(((w1 >> 4u) & 0x000f000fu) | 0x64006400u) - biasH;
+			let pd1 = bitcast<vec2<f16>>(((w1 >> 12u) & 0x000f000fu) | 0x64006400u) - biasH;
+			let ud = vec4<f32>(vec4<f16>(pd0.x, pd1.x, pd0.y, pd1.y));
+			let sb = unpack2x16float(Q4Meta[mIdx]);
+			let sc = sb.x * INV15;`
+		: `\t\t\tlet ua = unpack4x8unorm(w0 & 0x0f0f0f0fu);
+			let ub = unpack4x8unorm((w0 >> 4u) & 0x0f0f0f0fu);
+			let uc = unpack4x8unorm(w1 & 0x0f0f0f0fu);
+			let ud = unpack4x8unorm((w1 >> 4u) & 0x0f0f0f0fu);
+			let sb = unpack2x16float(Q4Meta[mIdx]);
+			let sc = sb.x * SCALE15;`
+}
+			let b0 = sb.y;
+${ts
+	.map(
+		(t) => `\t\t\t{
+				let sbOff = ${t * vec4PerTokBlk + gi * 16}u + chOff;
+				let dp = dot(ua, ${readShX("sbOff")}) +
+					dot(ub, ${readShX("sbOff + 1u")}) +
+					dot(uc, ${readShX("sbOff + 2u")}) +
+					dot(ud, ${readShX("sbOff + 3u")});
+				acc${t} += sc * dp + b0 * shXSum[${t * chunksPerBlk + gi * 4}u + lane];
+			}`,
+	)
+	.join("\n")}
+		}`,
+		)
+		.join("\n");
+
+	return `${useF16 ? "\tlet biasH = vec2<f16>(1024.0h);\n" : ""}\tlet chOff = lane * 4u;
+	for (var g0 = 0u; g0 < groupsPerRow; g0 += ${G}u) {
+		let g0Vec = g0 * 16u;
+${loadAndSum}
+		workgroupBarrier();
+${groupSteps}
+		workgroupBarrier();
+	}`;
+}
+
+/**
+ * Shared-X small-T Q4_G64 GEMM (`@workgroup_size(4, 32, 1)`, 32 rows per workgroup, `T = 1..8`).
+ * Stages `X` once per group block in workgroup memory (`vec4<f16>` when `useF16`, else `vec4<f32>`;
+ * peak workgroup storage <= 3,976 B across all `T = 1..8`), reads coalesced `vec2<u32>` 64-bit words
+ * with exact 0-ULP IEEE-754 `f16` bitcast nibble unpack (`0x64006400u - 1024.0h`) on `f16`, and
+ * accumulates `sc * dp + b0 * shXSum` in FP32. Eliminates ~85% wasted `BN=32` prefill GEMM tile
+ * padding during DFlash2 `W2..W8` verify.
+ */
+export function q4PrefillSmallTShXGemmWGSL(
+	tileTokens: Q4SmallTShXTileTokens,
+	useF16 = true,
+	addResidual = false,
+	useSubgroups = true,
+	fixedSubgroups32 = false,
+): string {
+	validateQ4SmallTShXTileTokens(tileTokens);
+	if (fixedSubgroups32 && !useSubgroups) {
+		throw new RangeError("q4PrefillSmallTShXGemmWGSL fixedSubgroups32 requires useSubgroups=true");
+	}
+	const G = q4SmallTShXGroupsPerBlock(tileTokens, useF16);
+	const L = Q4_SMALL_T_LANES_PER_ROW;
+	const rowsPerWg = Q4_SMALL_T_SHX_ROWS_PER_WG;
+	const wgThreads = L * rowsPerWg;
+	const shXType = useF16 ? "vec4<f16>" : "vec4<f32>";
+	const ts = Array.from({ length: tileTokens }, (_, i) => i);
+	const reduceAndWrite = (t: number) => {
+		const store = addResidual ? `Y[outIdx] = Y[outIdx] + v;` : `Y[outIdx] = v;`;
+		const red = fixedSubgroups32
+			? `let s2 = acc${t} + subgroupShuffleXor(acc${t}, 2u);
+		let s = s2 + subgroupShuffleXor(s2, 1u);`
+			: useSubgroups
+				? `var s = 0.0;
+		if (fullSubgroups) {
+			let s2 = acc${t} + subgroupShuffleXor(acc${t}, 2u);
+			s = s2 + subgroupShuffleXor(s2, 1u);
+		} else {
+			let rBase = rowLocal * 4u;
+			wgRed[rBase + lane] = acc${t};
+			workgroupBarrier();
+			if (lane < 2u) { wgRed[rBase + lane] += wgRed[rBase + lane + 2u]; }
+			workgroupBarrier();
+			s = wgRed[rBase] + wgRed[rBase + 1u];
+			workgroupBarrier();
+		}`
+				: `let rBase = rowLocal * 4u;
+		wgRed[rBase + lane] = acc${t};
+		workgroupBarrier();
+		if (lane < 2u) { wgRed[rBase + lane] += wgRed[rBase + lane + 2u]; }
+		workgroupBarrier();
+		let s = wgRed[rBase] + wgRed[rBase + 1u];
+		workgroupBarrier();`;
+		return `	{
+		${red}
+		let gt = t0 + ${t}u;
+		if (lane == 0u && gRow < p.rows && gt < p.numTokens) {
+			var v = s;
+			if (p.softcap > 0.0) {
+				v = p.softcap * tanh(clamp(s / p.softcap, -20.0, 20.0));
+			}
+			let outIdx = gt * p.rows + gRow;
+			${store}
+		}
+	}`;
+	};
+	const header = `${fixedSubgroups32 ? "requires subgroup_id;\n" : ""}${useSubgroups ? "enable subgroups;\n" : ""}${useF16 ? "enable f16;\n" : ""}`;
+	const wgScratchDecl = fixedSubgroups32
+		? ""
+		: `var<workgroup> wgRed: array<f32, ${wgThreads}>;\n${useSubgroups ? "var<workgroup> wgSgFail: atomic<u32>;\nvar<workgroup> wgSgOk: u32;\n" : ""}`;
+	const entryArgs = fixedSubgroups32
+		? `	@builtin(workgroup_id) wg: vec3<u32>,
+	@builtin(subgroup_id) sgId: u32,
+	@builtin(subgroup_invocation_id) sgLane: u32,`
+		: `	@builtin(workgroup_id) wg: vec3<u32>,
+	@builtin(local_invocation_id) lid: vec3<u32>,${useSubgroups ? `
+	@builtin(subgroup_size) sgSize: u32,
+	@builtin(subgroup_invocation_id) sgLane: u32,` : ""}`;
+	const idxSetup = fixedSubgroups32
+		? `	let tid = sgId * 32u + sgLane;
+	let lane = tid & 3u;
+	let rowLocal = tid >> 2u;`
+		: `	let lane = lid.x;
+	let rowLocal = lid.y;
+	let tid = rowLocal * 4u + lane;${useSubgroups ? `
+	if (tid == 0u) { atomicStore(&wgSgFail, 0u); }
+	workgroupBarrier();
+	let sgBase = subgroupBroadcastFirst(tid & 0xffffffe0u);
+	let mapped = subgroupBallot(tid == sgBase + sgLane);
+	if (sgSize != 32u || mapped.x != 0xffffffffu) { atomicStore(&wgSgFail, 1u); }
+	workgroupBarrier();
+	if (tid == 0u) { wgSgOk = select(0u, 1u, atomicLoad(&wgSgFail) == 0u); }
+	let fullSubgroups = workgroupUniformLoad(&wgSgOk) == 1u;` : ""}`;
+	return /* wgsl */ `${header}${useF16 ? "const INV15: f32 = 0.06666666666666667;" : "const SCALE15: f32 = 17.0;"}
+struct Q4PrefillParams { rows: u32, cols: u32, numTokens: u32, softcap: f32 }
+@group(0) @binding(0) var<uniform> p: Q4PrefillParams;
+@group(0) @binding(1) var<storage, read> Q4Lo4: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> Q4Meta: array<u32>;
+@group(0) @binding(3) var<storage, read> X: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> Y: array<f32>;
+var<workgroup> shX: array<${shXType}, ${tileTokens * G * 16}>;
+var<workgroup> shXSum: array<f32, ${tileTokens * G * 4}>;
+${wgScratchDecl}@compute @workgroup_size(${L}, ${rowsPerWg}, 1)
+fn main(
+${entryArgs}
+) {
+${idxSetup}
+	let gRow = wg.x * ${rowsPerWg}u + rowLocal;
+	let wr = min(gRow, p.rows - 1u);
+	let t0 = wg.y * ${tileTokens}u;
+	let lastTok = p.numTokens - 1u;
+	let cols4 = p.cols >> 2u;
+	let groupsPerRow = p.cols >> 6u;
+	let m0 = wr * groupsPerRow;
+${ts.map((t) => `	var acc${t} = 0.0;`).join("\n")}
+${emitQ4SmallTShXGroupLoop(tileTokens, "", useF16, useSubgroups, fixedSubgroups32)}
+${ts.map(reduceAndWrite).join("\n")}
+}`;
+}
+
+/**
+ * Shared-X small-T 6/8-way fused attention Q4_G64 GEMM (`@workgroup_size(4, 32, 1)`, 32 rows/WG, `T = 1..8`).
+ * Reuses the exact 144-byte `Q4PrefillFusedAttnParams` uniform and 6 bindings of `q4PrefillFusedAttnGemmWGSL`.
+ */
+export function q4PrefillSmallTShXFusedAttnWGSL(
+	tileTokens: Q4SmallTShXTileTokens,
+	useF16 = true,
+	useSubgroups = true,
+	fixedSubgroups32 = false,
+): string {
+	validateQ4SmallTShXTileTokens(tileTokens);
+	if (fixedSubgroups32 && !useSubgroups) {
+		throw new RangeError("q4PrefillSmallTShXFusedAttnWGSL fixedSubgroups32 requires useSubgroups=true");
+	}
+	const G = q4SmallTShXGroupsPerBlock(tileTokens, useF16);
+	const L = Q4_SMALL_T_LANES_PER_ROW;
+	const rowsPerWg = Q4_SMALL_T_SHX_ROWS_PER_WG;
+	const wgThreads = L * rowsPerWg;
+	const shXType = useF16 ? "vec4<f16>" : "vec4<f32>";
+	const ts = Array.from({ length: tileTokens }, (_, i) => i);
+	const reduceAndWrite = (t: number) => {
+		const red = fixedSubgroups32
+			? `let s2 = acc${t} + subgroupShuffleXor(acc${t}, 2u);
+		let s = s2 + subgroupShuffleXor(s2, 1u);`
+			: useSubgroups
+				? `var s = 0.0;
+		if (fullSubgroups) {
+			let s2 = acc${t} + subgroupShuffleXor(acc${t}, 2u);
+			s = s2 + subgroupShuffleXor(s2, 1u);
+		} else {
+			let rBase = rowLocal * 4u;
+			wgRed[rBase + lane] = acc${t};
+			workgroupBarrier();
+			if (lane < 2u) { wgRed[rBase + lane] += wgRed[rBase + lane + 2u]; }
+			workgroupBarrier();
+			s = wgRed[rBase] + wgRed[rBase + 1u];
+			workgroupBarrier();
+		}`
+				: `let rBase = rowLocal * 4u;
+		wgRed[rBase + lane] = acc${t};
+		workgroupBarrier();
+		if (lane < 2u) { wgRed[rBase + lane] += wgRed[rBase + lane + 2u]; }
+		workgroupBarrier();
+		let s = wgRed[rBase] + wgRed[rBase + 1u];
+		workgroupBarrier();`;
+		return `	{
+		${red}
+		let gt = t0 + ${t}u;
+		if (lane == 0u && rLocal < bRows && gt < numTokens) {
+			let yIdx = outOff + gt * bRows + rLocal;
+			if (isKv) { KvStageOut[yIdx] = s; } else { QgrsOut[yIdx] = s; }
+		}
+	}`;
+	};
+	const header = `${fixedSubgroups32 ? "requires subgroup_id;\n" : ""}${useSubgroups ? "enable subgroups;\n" : ""}${useF16 ? "enable f16;\n" : ""}`;
+	const wgScratchDecl = fixedSubgroups32
+		? ""
+		: `var<workgroup> wgRed: array<f32, ${wgThreads}>;\n${useSubgroups ? "var<workgroup> wgSgFail: atomic<u32>;\nvar<workgroup> wgSgOk: u32;\n" : ""}`;
+	const entryArgs = fixedSubgroups32
+		? `	@builtin(workgroup_id) wg: vec3<u32>,
+	@builtin(subgroup_id) sgId: u32,
+	@builtin(subgroup_invocation_id) sgLane: u32,`
+		: `	@builtin(workgroup_id) wg: vec3<u32>,
+	@builtin(local_invocation_id) lid: vec3<u32>,${useSubgroups ? `
+	@builtin(subgroup_size) sgSize: u32,
+	@builtin(subgroup_invocation_id) sgLane: u32,` : ""}`;
+	const tidSetup = fixedSubgroups32
+		? `	let tid = sgId * 32u + sgLane;
+	let lane = tid & 3u;
+	let rowLocal = tid >> 2u;`
+		: `	let lane = lid.x;
+	let rowLocal = lid.y;
+	let tid = rowLocal * 4u + lane;`;
+	const sgCheck = !fixedSubgroups32 && useSubgroups
+		? `	if (tid == 0u) { atomicStore(&wgSgFail, 0u); }
+	workgroupBarrier();
+	let sgBase = subgroupBroadcastFirst(tid & 0xffffffe0u);
+	let mapped = subgroupBallot(tid == sgBase + sgLane);
+	if (sgSize != 32u || mapped.x != 0xffffffffu) { atomicStore(&wgSgFail, 1u); }
+	workgroupBarrier();
+	if (tid == 0u) { wgSgOk = select(0u, 1u, atomicLoad(&wgSgFail) == 0u); }
+	let fullSubgroups = workgroupUniformLoad(&wgSgOk) == 1u;\n`
+		: "";
+	return /* wgsl */ `${header}${useF16 ? "const INV15: f32 = 0.06666666666666667;" : "const SCALE15: f32 = 17.0;"}
+struct Q4PrefillFusedAttnParams {
+	dims: vec4<u32>,
+	s03: vec4<u32>,
+	s47: vec4<u32>,
+	n03: vec4<u32>,
+	n47: vec4<u32>,
+	o03: vec4<u32>,
+	o47: vec4<u32>,
+	w03: vec4<u32>,
+	w47: vec4<u32>,
+}
+@group(0) @binding(0) var<uniform> p: Q4PrefillFusedAttnParams;
+@group(0) @binding(1) var<storage, read> Q4Lo4: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> Q4Meta: array<u32>;
+@group(0) @binding(3) var<storage, read> X: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> KvStageOut: array<f32>;
+@group(0) @binding(5) var<storage, read_write> QgrsOut: array<f32>;
+var<workgroup> shX: array<${shXType}, ${tileTokens * G * 16}>;
+var<workgroup> shXSum: array<f32, ${tileTokens * G * 4}>;
+${wgScratchDecl}@compute @workgroup_size(${L}, ${rowsPerWg}, 1)
+fn main(
+${entryArgs}
+) {
+${tidSetup}
+	let numTokens = p.dims.x;
+	let cols = p.dims.y;
+	var blk = 0u;
+	var bStart = 0u;
+	var bRows = 0u;
+	var outOff = 0u;
+	var bWgStart = 0u;
+	var xBase = 0u;
+	if (p.n03.x > 0u && wg.x >= p.w03.x) { blk = 0u; bStart = p.s03.x; bRows = p.n03.x; outOff = p.o03.x; bWgStart = p.w03.x; xBase = p.dims.z; }
+	if (p.n03.y > 0u && wg.x >= p.w03.y) { blk = 1u; bStart = p.s03.y; bRows = p.n03.y; outOff = p.o03.y; bWgStart = p.w03.y; xBase = p.dims.w; }
+	if (p.n03.z > 0u && wg.x >= p.w03.z) { blk = 2u; bStart = p.s03.z; bRows = p.n03.z; outOff = p.o03.z; bWgStart = p.w03.z; xBase = 0u; }
+	if (p.n03.w > 0u && wg.x >= p.w03.w) { blk = 3u; bStart = p.s03.w; bRows = p.n03.w; outOff = p.o03.w; bWgStart = p.w03.w; xBase = 0u; }
+	if (p.n47.x > 0u && wg.x >= p.w47.x) { blk = 4u; bStart = p.s47.x; bRows = p.n47.x; outOff = p.o47.x; bWgStart = p.w47.x; xBase = 0u; }
+	if (p.n47.y > 0u && wg.x >= p.w47.y) { blk = 5u; bStart = p.s47.y; bRows = p.n47.y; outOff = p.o47.y; bWgStart = p.w47.y; xBase = 0u; }
+	if (p.n47.z > 0u && wg.x >= p.w47.z) { blk = 6u; bStart = p.s47.z; bRows = p.n47.z; outOff = p.o47.z; bWgStart = p.w47.z; xBase = p.dims.z; }
+	if (p.n47.w > 0u && wg.x >= p.w47.w) { blk = 7u; bStart = p.s47.w; bRows = p.n47.w; outOff = p.o47.w; bWgStart = p.w47.w; xBase = p.dims.w; }
+	if (bRows == 0u) { return; }
+	let localMBase = (wg.x - bWgStart) * ${rowsPerWg}u;
+	if (localMBase >= bRows) { return; }
+${sgCheck}	let isKv = blk < 2u;
+	let rLocal = localMBase + rowLocal;
+	let wr = bStart + min(rLocal, bRows - 1u);
+	let t0 = wg.y * ${tileTokens}u;
+	let lastTok = numTokens - 1u;
+	let cols4 = cols >> 2u;
+	let groupsPerRow = cols >> 6u;
+	let m0 = wr * groupsPerRow;
+${ts.map((t) => `	var acc${t} = 0.0;`).join("\n")}
+${emitQ4SmallTShXGroupLoop(tileTokens, "xBase + ", useF16, useSubgroups, fixedSubgroups32)}
+${ts.map(reduceAndWrite).join("\n")}
+}`;
+}
+
 /** Compile the best supported zero-transpose vectorized Q4_G64 prefill GEMM pipelines for `device`. */
 export function createQ4PrefillGemmPipelines(
 	device: GPUDevice,
@@ -1900,10 +2432,19 @@ export function createQ4PrefillGemmPipelines(
 		device.createComputePipeline({
 			label,
 			layout: "auto",
-			compute: { module: device.createShaderModule({ code }), entryPoint: "main" },
+			compute: { module: device.createShaderModule({ label, code }), entryPoint: "main" },
 		});
-	return {
+	const adapterInfo = (device as GPUDevice & { adapterInfo?: { subgroupMinSize?: number; subgroupMaxSize?: number } }).adapterInfo;
+	const minSg = adapterInfo?.subgroupMinSize ?? 0;
+	const maxSg = adapterInfo?.subgroupMaxSize ?? 0;
+	const hasSg = !opts.forceWorkgroupFallback && device.features.has("subgroups");
+	const hasSgId = globalThis.navigator?.gpu?.wgslLanguageFeatures?.has("subgroup_id") ?? false;
+	const usesFixedSubgroups32 = hasSg && hasSgId && minSg === 32 && maxSg === 32;
+	const useF16SmallT = hasF16 && !opts.forceF32 && variant !== "f32_bk16";
+	const smallTag = `${useF16SmallT ? "f16" : "f32"}${usesFixedSubgroups32 ? "_fsg32" : hasSg ? "_sg" : "_wg"}`;
+	const out = {
 		variant,
+		usesFixedSubgroups32,
 		blockM: Q4_PREFILL_BM,
 		blockN: Q4_PREFILL_BN,
 		blockK:
@@ -1915,7 +2456,46 @@ export function createQ4PrefillGemmPipelines(
 		gemm: make(`q4_prefill_gemm_${variant}`, q4PrefillGemmWGSL(variant, false)),
 		gemmAdd: make(`q4_prefill_gemm_add_${variant}`, q4PrefillGemmWGSL(variant, true)),
 		fusedAttnGemm: make(`q4_prefill_fused_attn_${variant}`, q4PrefillFusedAttnGemmWGSL(variant)),
+	} as Q4PrefillGemmPipelines;
+	const lazy = (
+		key:
+			| "smallTGemmShX1"
+			| "smallTGemmShX2"
+			| "smallTGemmShX3"
+			| "smallTGemmShX4"
+			| "smallTGemmShX5"
+			| "smallTGemmShX6"
+			| "smallTGemmShX7"
+			| "smallTGemmShX8"
+			| "smallTFusedAttnShX1"
+			| "smallTFusedAttnShX2"
+			| "smallTFusedAttnShX3"
+			| "smallTFusedAttnShX4"
+			| "smallTFusedAttnShX5"
+			| "smallTFusedAttnShX6"
+			| "smallTFusedAttnShX7"
+			| "smallTFusedAttnShX8",
+		build: () => GPUComputePipeline,
+	) => {
+		Object.defineProperty(out, key, {
+			enumerable: true,
+			configurable: true,
+			get() {
+				const p = build();
+				Object.defineProperty(out, key, { value: p, enumerable: true, writable: false, configurable: false });
+				return p;
+			},
+		});
 	};
+	for (const t of [1, 2, 3, 4, 5, 6, 7, 8] as const) {
+		lazy(`smallTGemmShX${t}`, () =>
+			make(`q4_prefill_smallt_shx_gemm_t${t}_${smallTag}`, q4PrefillSmallTShXGemmWGSL(t, useF16SmallT, false, hasSg, usesFixedSubgroups32)),
+		);
+		lazy(`smallTFusedAttnShX${t}`, () =>
+			make(`q4_prefill_smallt_shx_fused_t${t}_${smallTag}`, q4PrefillSmallTShXFusedAttnWGSL(t, useF16SmallT, hasSg, usesFixedSubgroups32)),
+		);
+	}
+	return out;
 }
 
 /** Exact FP64 CPU reference for `q4PrefillGemmWGSL` over unmodified `Q4Lo4` + `Q4Meta` buffers. */

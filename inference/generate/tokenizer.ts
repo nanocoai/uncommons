@@ -69,11 +69,19 @@ function buildByteUnicodeTables(): { byteToChar: string[]; charToByte: Map<strin
 }
 
 const { byteToChar: BYTE_TO_CHAR, charToByte: CHAR_TO_BYTE } = buildByteUnicodeTables();
+const BYTE_TO_CHAR_CODE = new Uint16Array(256);
+for (let b = 0; b < 256; b++) BYTE_TO_CHAR_CODE[b] = BYTE_TO_CHAR[b]!.charCodeAt(0);
 const UTF8_ENC = new TextEncoder();
 const UTF8_STRICT_DEC = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 // Standard GPT-2 / ByteLevel pre-tokenization pattern (Unicode-aware, runs natively in V8/JSC).
 const PRE_TOK_RE = /'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+/gu;
+
+// Only this published split pattern is known to preserve the word boundaries used below.
+const CONTRACTION = String.raw`(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?`;
+const INKLING_SPLIT = String.raw`[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+` + CONTRACTION +
+	String.raw`|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*` + CONTRACTION +
+	String.raw`|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`;
 
 function preTokenizer(json: HfTokenizerJson): { regex: RegExp | null; prefix: boolean } {
 	const pre = json.pre_tokenizer ?? { type: "ByteLevel" };
@@ -96,6 +104,246 @@ function escapeRegex(s: string): string {
 
 const SINGLE_CHAR_LIMIT = 324;
 
+const TOKENIZER_BIN_MAGIC = "IKTK0002";
+const TOKENIZER_BIN_HEADER_BYTES = 32;
+const TOKENIZER_BIN_TRAILER_BYTES = 8;
+const TOKENIZER_BIN_MAX_VOCAB = 1_000_001;
+const TOKENIZER_BIN_MAX_MERGES = 2_000_000;
+const TOKENIZER_BIN_MAX_RANK = 0x3fffff;
+const TOKENIZER_BIN_MAX_CHARS = 64 * 1024 * 1024;
+const TOKENIZER_BIN_MAX_META_BYTES = 16 * 1024 * 1024;
+const BIN_FLAG_IGNORE_MERGES = 1 << 0;
+const BIN_FLAG_ADD_PREFIX_SPACE = 1 << 1;
+const BIN_FLAG_CAN_ENCODE_AFTER_SPECIAL = 1 << 2;
+const BIN_FLAG_HAS_SYMBOL_TO_ID = 1 << 3;
+const BIN_FLAGS_KNOWN = BIN_FLAG_IGNORE_MERGES | BIN_FLAG_ADD_PREFIX_SPACE | BIN_FLAG_CAN_ENCODE_AFTER_SPECIAL | BIN_FLAG_HAS_SYMBOL_TO_ID;
+const HEX64_RE = /^[a-f0-9]{64}$/;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+const FROM_BINARY_BRAND = Symbol("ByteLevelBpeTokenizer.fromBinary");
+
+function checksum64AlignedLE(i32: Int32Array, words: number): [number, number] {
+	let h1 = 0x9e3779b1 | 0;
+	let h2 = 0x85ebca77 | 0;
+	let w = 0;
+	const end2 = words - 1;
+	for (; w < end2; w += 2) {
+		h1 = Math.imul(h1 ^ i32[w]!, 0x85ebca77);
+		h1 = (h1 << 13) | (h1 >>> 19);
+		h2 = Math.imul(h2 ^ i32[w + 1]!, 0xc2b2ae3d);
+		h2 = (h2 << 15) | (h2 >>> 17);
+	}
+	if (w < words) {
+		h1 = Math.imul(h1 ^ i32[w]!, 0x85ebca77);
+		h1 = (h1 << 13) | (h1 >>> 19);
+	}
+	return [h1, h2];
+}
+
+function checksum64UnalignedLE(dv: DataView, words: number): [number, number] {
+	let h1 = 0x9e3779b1 | 0;
+	let h2 = 0x85ebca77 | 0;
+	let w = 0;
+	const end2 = words - 1;
+	for (; w < end2; w += 2) {
+		h1 = Math.imul(h1 ^ dv.getInt32(w << 2, true), 0x85ebca77);
+		h1 = (h1 << 13) | (h1 >>> 19);
+		h2 = Math.imul(h2 ^ dv.getInt32((w + 1) << 2, true), 0xc2b2ae3d);
+		h2 = (h2 << 15) | (h2 >>> 17);
+	}
+	if (w < words) {
+		h1 = Math.imul(h1 ^ dv.getInt32(w << 2, true), 0x85ebca77);
+		h1 = (h1 << 13) | (h1 >>> 19);
+	}
+	return [h1, h2];
+}
+
+/**
+ * Endian- and alignment-independent 64-bit integrity checksum over little-endian 32-bit words.
+ * Uses two independent `Math.imul` + rotate lanes and cross-lane Murmur3 avalanche (~3 ms on 8.4 MB in V8).
+ */
+function checksum64(bytes: Uint8Array, length = bytes.byteLength): [number, number] {
+	const words = length >>> 2;
+	let [h1, h2] = IS_LITTLE_ENDIAN && (bytes.byteOffset & 3) === 0
+		? checksum64AlignedLE(new Int32Array(bytes.buffer, bytes.byteOffset, words), words)
+		: checksum64UnalignedLE(new DataView(bytes.buffer, bytes.byteOffset, length), words);
+	for (let i = words << 2; i < length; i++) {
+		h2 = Math.imul(h2 ^ bytes[i]!, 0x01000193);
+		h2 = (h2 << 7) | (h2 >>> 25);
+	}
+	let lo = (h1 ^ Math.imul(h2, 0x9e3779b1) ^ length) | 0;
+	let hi = (h2 ^ Math.imul(h1, 0x85ebca77) ^ (length << 5)) | 0;
+	lo = Math.imul(lo ^ (lo >>> 15), 0x85ebca77);
+	lo = Math.imul(lo ^ (lo >>> 13), 0xc2b2ae3d);
+	lo ^= lo >>> 16;
+	hi = Math.imul(hi ^ (hi >>> 15), 0xc2b2ae3d);
+	hi = Math.imul(hi ^ (hi >>> 13), 0x27d4eb2f);
+	hi ^= hi >>> 16;
+	return [lo >>> 0, hi >>> 0];
+}
+
+function writeTokenTableLE(
+	idToToken: (string | undefined)[],
+	vocabSize: number,
+	outOffsets: Uint32Array,
+	outChars: Uint16Array,
+): void {
+	let pos = 0;
+	for (let id = 0; id < vocabSize; id++) {
+		outOffsets[id] = pos;
+		const tok = idToToken[id];
+		if (tok !== undefined) {
+			const n = tok.length;
+			for (let j = 0; j < n; j++) outChars[pos++] = tok.charCodeAt(j);
+		}
+	}
+	outOffsets[vocabSize] = pos;
+}
+
+function writePackedMergesLE(table: Int32Array, dst: Int32Array, start: number, end: number, w: number): number {
+	for (let s = start; s < end; s += 4) {
+		const rank1 = table[s + 2]!;
+		if (rank1 !== 0) {
+			dst[w] = table[s]! | ((rank1 & 0xfff) << 20);
+			dst[w + 1] = table[s + 1]! | (((rank1 >>> 12) & 0x3ff) << 20);
+			dst[w + 2] = table[s + 3]!;
+			w += 3;
+		}
+	}
+	return w;
+}
+
+function populateMergeTableFromPacked(
+	mergesView: Int32Array,
+	mergeCount: number,
+	symbolCount: number,
+	mergeMask: number,
+	mergeSlotMask: number,
+	mergeTable: Int32Array,
+): number {
+	let maxMergeRank = 0;
+	for (let i = 0, n = mergeCount * 3; i < n; i += 3) {
+		const w0 = mergesView[i]!;
+		const w1 = mergesView[i + 1]!;
+		const idM = mergesView[i + 2]!;
+		if ((w1 >>> 30) !== 0) {
+			throw new RangeError(`Invalid tokenizer binary: reserved merge bits set at entry ${i / 3}`);
+		}
+		const idA = w0 & 0xfffff;
+		const idB = w1 & 0xfffff;
+		const rank1 = ((w0 >>> 20) & 0xfff) | (((w1 >>> 20) & 0x3ff) << 12);
+		if (idA >= symbolCount || idB >= symbolCount || idM < 0 || idM >= symbolCount || rank1 < 1 || rank1 > TOKENIZER_BIN_MAX_RANK) {
+			throw new RangeError(`Invalid tokenizer binary: merge symbol out of range at entry ${i / 3}`);
+		}
+		if (rank1 > maxMergeRank) maxMergeRank = rank1;
+		let slot = ((Math.imul(idA, 0x9e3779b1) ^ Math.imul(idB, 0x85ebca6b)) & mergeMask) << 2;
+		while (true) {
+			if (mergeTable[slot + 2] === 0) {
+				mergeTable[slot] = idA;
+				mergeTable[slot + 1] = idB;
+				mergeTable[slot + 2] = rank1;
+				mergeTable[slot + 3] = idM;
+				break;
+			}
+			if (mergeTable[slot] === idA && mergeTable[slot + 1] === idB) {
+				throw new Error(`Invalid tokenizer binary: duplicate merge pair at entry ${i / 3}`);
+			}
+			slot = (slot + 4) & mergeSlotMask;
+		}
+	}
+	return maxMergeRank;
+}
+
+function align4(n: number): number {
+	return (n + 3) & ~3;
+}
+
+function readInt32ArrayLE(src: Uint8Array, byteOffset: number, count: number): Int32Array {
+	const out = new Int32Array(count);
+	const byteLen = count * 4;
+	if (IS_LITTLE_ENDIAN) {
+		new Uint8Array(out.buffer).set(src.subarray(byteOffset, byteOffset + byteLen));
+		return out;
+	}
+	const dv = new DataView(src.buffer, src.byteOffset + byteOffset, byteLen);
+	for (let i = 0; i < count; i++) out[i] = dv.getInt32(i * 4, true);
+	return out;
+}
+
+function readUint32ArrayLE(src: Uint8Array, byteOffset: number, count: number): Uint32Array {
+	const out = new Uint32Array(count);
+	const byteLen = count * 4;
+	if (IS_LITTLE_ENDIAN) {
+		new Uint8Array(out.buffer).set(src.subarray(byteOffset, byteOffset + byteLen));
+		return out;
+	}
+	const dv = new DataView(src.buffer, src.byteOffset + byteOffset, byteLen);
+	for (let i = 0; i < count; i++) out[i] = dv.getUint32(i * 4, true);
+	return out;
+}
+
+function readUint16ArrayLE(src: Uint8Array, byteOffset: number, count: number): Uint16Array {
+	const out = new Uint16Array(count);
+	const byteLen = count * 2;
+	if (IS_LITTLE_ENDIAN) {
+		new Uint8Array(out.buffer).set(src.subarray(byteOffset, byteOffset + byteLen));
+		return out;
+	}
+	const dv = new DataView(src.buffer, src.byteOffset + byteOffset, byteLen);
+	for (let i = 0; i < count; i++) out[i] = dv.getUint16(i * 2, true);
+	return out;
+}
+
+function writeTypedArrayLE(dst: Uint8Array, byteOffset: number, arr: Int32Array | Uint32Array | Uint16Array): void {
+	if (IS_LITTLE_ENDIAN) {
+		dst.set(new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength), byteOffset);
+		return;
+	}
+	const dv = new DataView(dst.buffer, dst.byteOffset + byteOffset, arr.byteLength);
+	if (arr instanceof Uint16Array) {
+		for (let i = 0; i < arr.length; i++) dv.setUint16(i * 2, arr[i]!, true);
+	} else if (arr instanceof Uint32Array) {
+		for (let i = 0; i < arr.length; i++) dv.setUint32(i * 4, arr[i]!, true);
+	} else {
+		for (let i = 0; i < arr.length; i++) dv.setInt32(i * 4, arr[i]!, true);
+	}
+}
+
+interface TokenizerBinaryMeta {
+	sourceSha256?: string;
+	bosId: number | null;
+	eosId: number | null;
+	preTokenPattern: string | null;
+	addedTokens: [string, number][];
+	addedIds: number[];
+	specialIds: number[];
+	ignoreMergesEntries?: [string, number][];
+}
+
+interface DecodedTokenizerBinary {
+	vocabSize: number;
+	bosId: number | null;
+	eosId: number | null;
+	addedTokenToId: Map<string, number>;
+	addedIds: Set<number>;
+	specialIds: Set<number>;
+	specialMask: Uint8Array;
+	specialSplitRe: RegExp | null;
+	canEncodeAfterSpecialBoundary: boolean;
+	addPrefixSpace: boolean;
+	preTokenRegex: RegExp | null;
+	ignoreMerges: boolean;
+	ignoreMergesMap: Map<string, number> | null;
+	lazyTokenOffsets: Uint32Array;
+	lazyTokenChars: Uint16Array;
+	byteIds: Int32Array;
+	symbolToId: Int32Array | undefined;
+	mergeCount: number;
+	maxMergeRank: number;
+	mergeMask: number;
+	mergeSlotMask: number;
+	mergeTable: Int32Array;
+}
+
 export class ByteLevelBpeTokenizer {
 	readonly vocabSize: number;
 	readonly specialIds: ReadonlySet<number>;
@@ -103,10 +351,14 @@ export class ByteLevelBpeTokenizer {
 	readonly eosId: number | null;
 
 	private readonly addedTokenToId = new Map<string, number>();
-	/** Direct `ignore_merges` lookup uses a private vocabulary snapshot or a Map for aliases and overrides. */
+	/** Direct `ignore_merges` lookup uses a private vocabulary snapshot, a Map for aliases/overrides, or a lazily built flat Int32Array hash table on binary loads. */
 	private readonly ignoreMergesVocab: Record<string, number> | null = null;
 	private readonly ignoreMergesMap: Map<string, number> | null = null;
-	private readonly idToToken: string[];
+	private ignoreMergesHash: Int32Array | null = null;
+	private ignoreMergesHashMask = 0;
+	private readonly lazyTokenOffsets: Uint32Array | null = null;
+	private readonly lazyTokenChars: Uint16Array | null = null;
+	private readonly idToToken: (string | undefined)[];
 	private readonly idToBytes: (Uint8Array | undefined)[];
 	private readonly idToText: (string | null | undefined)[];
 	private readonly specialMask: Uint8Array;
@@ -115,10 +367,14 @@ export class ByteLevelBpeTokenizer {
 	private readonly byteIds = new Int32Array(256);
 	private readonly symbolToId: Int32Array | undefined;
 	private readonly hasMerges: boolean;
+	private readonly mergeCount: number;
+	private readonly maxMergeRank: number;
 	private readonly mergeMask: number;
 	private readonly mergeSlotMask: number;
 	/** Interleaved open-addressing table: `[keyA, keyB, rank + 1, out]` per slot (0 rank = empty). */
 	private readonly mergeTable: Int32Array;
+	private readonly shortBytes = new Uint8Array(64);
+	private readonly shortIds = new Int32Array(64);
 	private readonly pieceCache = new Map<string, number | number[]>();
 	private readonly specialSplitRe: RegExp | null;
 	private readonly addPrefixSpace: boolean;
@@ -126,6 +382,39 @@ export class ByteLevelBpeTokenizer {
 	private readonly ignoreMerges: boolean;
 
 	constructor(json: HfTokenizerJson) {
+		const binaryState = (json as unknown as { [FROM_BINARY_BRAND]?: DecodedTokenizerBinary } | null)?.[FROM_BINARY_BRAND];
+		if (binaryState) {
+			this.vocabSize = binaryState.vocabSize;
+			this.bosId = binaryState.bosId;
+			this.eosId = binaryState.eosId;
+			this.addedTokenToId = binaryState.addedTokenToId;
+			this.addedIds = binaryState.addedIds;
+			this.specialIds = binaryState.specialIds;
+			this.specialMask = binaryState.specialMask;
+			this.specialSplitRe = binaryState.specialSplitRe;
+			this.canEncodeAfterSpecialBoundary = binaryState.canEncodeAfterSpecialBoundary;
+			this.addPrefixSpace = binaryState.addPrefixSpace;
+			this.preTokenRegex = binaryState.preTokenRegex;
+			this.ignoreMerges = binaryState.ignoreMerges;
+			this.ignoreMergesMap = binaryState.ignoreMergesMap;
+			this.lazyTokenOffsets = binaryState.lazyTokenOffsets;
+			this.lazyTokenChars = binaryState.lazyTokenChars;
+			this.idToToken = new Array<string | undefined>(binaryState.vocabSize);
+			this.idToBytes = new Array<Uint8Array | undefined>(binaryState.vocabSize);
+			this.idToText = new Array<string | null | undefined>(binaryState.vocabSize);
+			for (const id of binaryState.addedIds) {
+				this.idToText[id] = this.tokenString(id);
+			}
+			this.byteIds.set(binaryState.byteIds);
+			this.symbolToId = binaryState.symbolToId;
+			this.mergeCount = binaryState.mergeCount;
+			this.maxMergeRank = binaryState.maxMergeRank;
+			this.hasMerges = binaryState.mergeCount > 0;
+			this.mergeMask = binaryState.mergeMask;
+			this.mergeSlotMask = binaryState.mergeSlotMask;
+			this.mergeTable = binaryState.mergeTable;
+			return;
+		}
 		if (!json || typeof json !== "object" || !json.model || !json.model.vocab) {
 			throw new Error("Invalid tokenizer.json: missing model.vocab");
 		}
@@ -265,6 +554,7 @@ export class ByteLevelBpeTokenizer {
 		const merges = json.model.merges ?? [];
 		if (!Array.isArray(merges)) throw new Error("Tokenizer merges must be an array");
 		this.hasMerges = merges.length > 0;
+		this.maxMergeRank = merges.length;
 		let cap = 1;
 		if (merges.length > 0) {
 			cap = 16;
@@ -275,6 +565,7 @@ export class ByteLevelBpeTokenizer {
 		const table = new Int32Array(cap * 4);
 		this.mergeTable = table;
 		let mergeCanEmitSpecial = false;
+		let uniqueMerges = 0;
 		const symbolToId = this.symbolToId;
 		const specialMask = this.specialMask;
 		const addedTokenToId = this.addedTokenToId;
@@ -342,6 +633,7 @@ export class ByteLevelBpeTokenizer {
 					table[slot + 1] = idB;
 					table[slot + 2] = i + 1;
 					table[slot + 3] = idM;
+					uniqueMerges++;
 					const outId = symbolToId ? symbolToId[idM]! : idM;
 					if (specialMask[outId] === 1) mergeCanEmitSpecial = true;
 					break;
@@ -350,6 +642,7 @@ export class ByteLevelBpeTokenizer {
 				slot = (slot + 4) & this.mergeSlotMask;
 			}
 		}
+		this.mergeCount = uniqueMerges;
 
 		// Longest special token first so overlapping delimiters match greedily.
 		specialStrings.sort((a, b) => b.length - a.length);
@@ -437,6 +730,448 @@ export class ByteLevelBpeTokenizer {
 		};
 		this.bosId = findSpecial(["<|bos|>", "<|begin_of_text|>", "<s>", "<|im_start|>"]);
 		this.eosId = findSpecial(["<|content_model_end_sampling|>", "<|eos|>", "<|end_of_text|>", "<|endoftext|>", "</s>", "<|im_end|>"]);
+	}
+
+	/**
+	 * Serialize this compiled tokenizer into a self-verifying, compact binary (`IKTK0002`).
+	 * Persisting this binary (keyed by the manifest's `tokenizer.sha256`) lets reloads skip
+	 * 26 MB UTF-8 decode, `JSON.parse`, and 424K string merge lookups with zero idle RAM retention.
+	 */
+	toBinary(opts?: { sourceSha256?: string }): Uint8Array {
+		if (opts?.sourceSha256 !== undefined && !HEX64_RE.test(opts.sourceSha256)) {
+			throw new RangeError("Invalid sourceSha256 for tokenizer binary");
+		}
+		const vocabSize = this.vocabSize;
+		const symbolToId = this.symbolToId;
+		const symbolCount = symbolToId ? symbolToId.length : vocabSize;
+		const mergeCount = this.mergeCount;
+		if (vocabSize < 1 || vocabSize > TOKENIZER_BIN_MAX_VOCAB || symbolCount < 1 || symbolCount > TOKENIZER_BIN_MAX_VOCAB) {
+			throw new RangeError("Tokenizer vocabulary exceeds binary format limit");
+		}
+		if (mergeCount > TOKENIZER_BIN_MAX_MERGES) {
+			throw new RangeError("Tokenizer merges exceed binary format limit");
+		}
+
+		const hasLazyTokens = this.lazyTokenOffsets !== null && this.lazyTokenChars !== null;
+		let totalChars = 0;
+		if (hasLazyTokens) {
+			totalChars = this.lazyTokenChars!.length;
+		} else {
+			const idToToken = this.idToToken;
+			for (let id = 0; id < vocabSize; id++) {
+				const tok = idToToken[id];
+				if (tok !== undefined) totalChars += tok.length;
+			}
+		}
+		if (totalChars > TOKENIZER_BIN_MAX_CHARS) {
+			throw new RangeError("Tokenizer strings exceed binary format limit");
+		}
+
+		const meta: TokenizerBinaryMeta = {
+			...(opts?.sourceSha256 !== undefined ? { sourceSha256: opts.sourceSha256 } : {}),
+			bosId: this.bosId,
+			eosId: this.eosId,
+			preTokenPattern: this.preTokenRegex ? this.preTokenRegex.source : null,
+			addedTokens: [...this.addedTokenToId.entries()],
+			addedIds: [...this.addedIds],
+			specialIds: [...this.specialIds],
+			...(this.ignoreMergesMap ? { ignoreMergesEntries: [...this.ignoreMergesMap.entries()] } : {}),
+		};
+		const metaBytes = UTF8_ENC.encode(JSON.stringify(meta));
+		if (metaBytes.byteLength > TOKENIZER_BIN_MAX_META_BYTES) {
+			throw new RangeError("Tokenizer binary metadata exceeds size limit");
+		}
+		const metaPadded = align4(metaBytes.byteLength);
+		const byteIdsBytes = 256 * 4;
+		const symbolToIdBytes = symbolToId ? symbolCount * 4 : 0;
+		const offsetsBytes = (vocabSize + 1) * 4;
+		const charsPadded = align4(totalChars * 2);
+		const mergesBytes = mergeCount * 12;
+		const totalBytes =
+			TOKENIZER_BIN_HEADER_BYTES +
+			metaPadded +
+			byteIdsBytes +
+			symbolToIdBytes +
+			offsetsBytes +
+			charsPadded +
+			mergesBytes +
+			TOKENIZER_BIN_TRAILER_BYTES;
+
+		const out = new Uint8Array(totalBytes);
+		const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+		for (let i = 0; i < 8; i++) out[i] = TOKENIZER_BIN_MAGIC.charCodeAt(i);
+		let flags = 0;
+		if (this.ignoreMerges) flags |= BIN_FLAG_IGNORE_MERGES;
+		if (this.addPrefixSpace) flags |= BIN_FLAG_ADD_PREFIX_SPACE;
+		if (this.canEncodeAfterSpecialBoundary) flags |= BIN_FLAG_CAN_ENCODE_AFTER_SPECIAL;
+		if (symbolToId) flags |= BIN_FLAG_HAS_SYMBOL_TO_ID;
+		dv.setUint32(8, flags, true);
+		dv.setUint32(12, vocabSize, true);
+		dv.setUint32(16, symbolCount, true);
+		dv.setUint32(20, mergeCount, true);
+		dv.setUint32(24, totalChars, true);
+		dv.setUint32(28, metaBytes.byteLength, true);
+
+		let off = TOKENIZER_BIN_HEADER_BYTES;
+		out.set(metaBytes, off);
+		off += metaPadded;
+		writeTypedArrayLE(out, off, this.byteIds);
+		off += byteIdsBytes;
+		if (symbolToId) {
+			writeTypedArrayLE(out, off, symbolToId);
+			off += symbolToIdBytes;
+		}
+		if (hasLazyTokens) {
+			writeTypedArrayLE(out, off, this.lazyTokenOffsets!);
+			off += offsetsBytes;
+			writeTypedArrayLE(out, off, this.lazyTokenChars!);
+			off += charsPadded;
+		} else if (IS_LITTLE_ENDIAN) {
+			writeTokenTableLE(
+				this.idToToken,
+				vocabSize,
+				new Uint32Array(out.buffer, out.byteOffset + off, vocabSize + 1),
+				new Uint16Array(out.buffer, out.byteOffset + off + offsetsBytes, totalChars),
+			);
+			off += offsetsBytes + charsPadded;
+		} else {
+			const idToToken = this.idToToken;
+			const charBase = off + offsetsBytes;
+			let pos = 0;
+			for (let id = 0; id < vocabSize; id++) {
+				dv.setUint32(off + id * 4, pos, true);
+				const tok = idToToken[id];
+				if (tok !== undefined) {
+					const n = tok.length;
+					for (let j = 0; j < n; j++) {
+						dv.setUint16(charBase + pos * 2, tok.charCodeAt(j), true);
+						pos++;
+					}
+				}
+			}
+			dv.setUint32(off + vocabSize * 4, pos, true);
+			off += offsetsBytes + charsPadded;
+		}
+		if (mergeCount > 0) {
+			let table = this.mergeTable;
+			let cap = 16;
+			while (cap < mergeCount * 2) cap <<= 1;
+			if (table.length !== cap * 4 || this.maxMergeRank > TOKENIZER_BIN_MAX_RANK) {
+				const slots: number[] = [];
+				for (let s = 0; s < table.length; s += 4) {
+					if (table[s + 2] !== 0) slots.push(s);
+				}
+				slots.sort((a, b) => table[a + 2]! - table[b + 2]!);
+				const normalized = new Int32Array(cap * 4);
+				for (let rank = 0; rank < slots.length; rank++) {
+					const s = slots[rank]!;
+					const a = table[s]!;
+					const b = table[s + 1]!;
+					let slot = ((Math.imul(a, 0x9e3779b1) ^ Math.imul(b, 0x85ebca6b)) & (cap - 1)) << 2;
+					while (normalized[slot + 2] !== 0) slot = (slot + 4) & (normalized.length - 1);
+					normalized[slot] = a;
+					normalized[slot + 1] = b;
+					normalized[slot + 2] = rank + 1;
+					normalized[slot + 3] = table[s + 3]!;
+				}
+				table = normalized;
+			}
+			// Start at a cluster boundary so a cluster that wraps past slot zero
+			// gets reinserted in its original probe order.
+			let start = table.length;
+			while (table[start - 2] !== 0) start -= 4;
+			if (IS_LITTLE_ENDIAN) {
+				const dst = new Int32Array(out.buffer, out.byteOffset + off, mergeCount * 3);
+				const w = writePackedMergesLE(table, dst, start, table.length, 0);
+				writePackedMergesLE(table, dst, 0, start, w);
+			} else {
+				let bytePos = off;
+				for (let i = 0; i < table.length; i += 4) {
+					const s = (start + i) & (table.length - 1);
+					const rank1 = table[s + 2]!;
+					if (rank1 !== 0) {
+						dv.setInt32(bytePos, table[s]! | ((rank1 & 0xfff) << 20), true);
+						dv.setInt32(bytePos + 4, table[s + 1]! | (((rank1 >>> 12) & 0x3ff) << 20), true);
+						dv.setInt32(bytePos + 8, table[s + 3]!, true);
+						bytePos += 12;
+					}
+				}
+			}
+			off += mergesBytes;
+		}
+		const [cLo, cHi] = checksum64(out, off);
+		dv.setUint32(off, cLo, true);
+		dv.setUint32(off + 4, cHi, true);
+		return out;
+	}
+
+	/**
+	 * Reconstruct a `ByteLevelBpeTokenizer` from a compiled binary produced by `toBinary()`.
+	 * Verifies magic, 64-bit checksum, optional `expectedSourceSha256`, and all bounds/invariants
+	 * fail-closed so corrupt or stale cache entries cleanly trigger a fallback to `tokenizer.json`.
+	 */
+	static fromBinary(bytes: Uint8Array, opts?: { expectedSourceSha256?: string }): ByteLevelBpeTokenizer {
+		if (!(bytes instanceof Uint8Array) || bytes.byteLength < TOKENIZER_BIN_HEADER_BYTES + TOKENIZER_BIN_TRAILER_BYTES) {
+			throw new Error("Invalid tokenizer binary: truncated header");
+		}
+		for (let i = 0; i < 8; i++) {
+			if (bytes[i] !== TOKENIZER_BIN_MAGIC.charCodeAt(i)) {
+				throw new Error("Invalid tokenizer binary: bad magic or version");
+			}
+		}
+		const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+		const payloadEnd = bytes.byteLength - TOKENIZER_BIN_TRAILER_BYTES;
+		const expectedLo = dv.getUint32(payloadEnd, true);
+		const expectedHi = dv.getUint32(payloadEnd + 4, true);
+		const [actualLo, actualHi] = checksum64(bytes, payloadEnd);
+		if (actualLo !== expectedLo || actualHi !== expectedHi) {
+			throw new Error("Invalid tokenizer binary: checksum mismatch");
+		}
+		const flags = dv.getUint32(8, true);
+		if ((flags & ~BIN_FLAGS_KNOWN) !== 0) {
+			throw new Error("Invalid tokenizer binary: unsupported flags");
+		}
+		const ignoreMerges = (flags & BIN_FLAG_IGNORE_MERGES) !== 0;
+		const addPrefixSpace = (flags & BIN_FLAG_ADD_PREFIX_SPACE) !== 0;
+		const canEncodeAfterSpecialBoundary = (flags & BIN_FLAG_CAN_ENCODE_AFTER_SPECIAL) !== 0;
+		const hasSymbolToId = (flags & BIN_FLAG_HAS_SYMBOL_TO_ID) !== 0;
+		const vocabSize = dv.getUint32(12, true);
+		const symbolCount = dv.getUint32(16, true);
+		const mergeCount = dv.getUint32(20, true);
+		const totalTokenChars = dv.getUint32(24, true);
+		const metaByteLength = dv.getUint32(28, true);
+		if (vocabSize < 1 || vocabSize > TOKENIZER_BIN_MAX_VOCAB) {
+			throw new RangeError("Invalid tokenizer binary: vocabSize out of range");
+		}
+		if (symbolCount < 1 || symbolCount > TOKENIZER_BIN_MAX_VOCAB || (!hasSymbolToId && symbolCount !== vocabSize)) {
+			throw new RangeError("Invalid tokenizer binary: symbolCount out of range");
+		}
+		if (mergeCount > TOKENIZER_BIN_MAX_MERGES) {
+			throw new RangeError("Invalid tokenizer binary: mergeCount out of range");
+		}
+		if (totalTokenChars > TOKENIZER_BIN_MAX_CHARS) {
+			throw new RangeError("Invalid tokenizer binary: totalTokenChars out of range");
+		}
+		if (metaByteLength < 2 || metaByteLength > TOKENIZER_BIN_MAX_META_BYTES) {
+			throw new RangeError("Invalid tokenizer binary: metadata length out of range");
+		}
+		const metaPadded = align4(metaByteLength);
+		const byteIdsBytes = 256 * 4;
+		const symbolToIdBytes = hasSymbolToId ? symbolCount * 4 : 0;
+		const offsetsBytes = (vocabSize + 1) * 4;
+		const charsByteLen = totalTokenChars * 2;
+		const charsPadded = align4(charsByteLen);
+		const mergesBytes = mergeCount * 12;
+		const expectedTotal =
+			TOKENIZER_BIN_HEADER_BYTES +
+			metaPadded +
+			byteIdsBytes +
+			symbolToIdBytes +
+			offsetsBytes +
+			charsPadded +
+			mergesBytes +
+			TOKENIZER_BIN_TRAILER_BYTES;
+		if (bytes.byteLength !== expectedTotal) {
+			throw new Error("Invalid tokenizer binary: length mismatch");
+		}
+
+		let off = TOKENIZER_BIN_HEADER_BYTES;
+		let meta: TokenizerBinaryMeta;
+		try {
+			meta = JSON.parse(UTF8_STRICT_DEC.decode(bytes.subarray(off, off + metaByteLength))) as TokenizerBinaryMeta;
+		} catch {
+			throw new Error("Invalid tokenizer binary: corrupt metadata JSON");
+		}
+		if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
+			throw new Error("Invalid tokenizer binary: invalid metadata object");
+		}
+		if (meta.sourceSha256 !== undefined && (typeof meta.sourceSha256 !== "string" || !HEX64_RE.test(meta.sourceSha256))) {
+			throw new Error("Invalid tokenizer binary: invalid sourceSha256");
+		}
+		if (opts?.expectedSourceSha256 !== undefined && meta.sourceSha256 !== opts.expectedSourceSha256) {
+			throw new Error("Invalid tokenizer binary: sourceSha256 mismatch");
+		}
+		const checkOptionalId = (v: unknown, name: string): number | null => {
+			if (v === null) return null;
+			if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v >= vocabSize) {
+				throw new RangeError(`Invalid tokenizer binary: invalid ${name}`);
+			}
+			return v;
+		};
+		const bosId = checkOptionalId(meta.bosId, "bosId");
+		const eosId = checkOptionalId(meta.eosId, "eosId");
+		let preTokenRegex: RegExp | null = null;
+		if (meta.preTokenPattern !== null) {
+			if (typeof meta.preTokenPattern !== "string") {
+				throw new Error("Invalid tokenizer binary: invalid preTokenPattern");
+			}
+			preTokenRegex = meta.preTokenPattern === PRE_TOK_RE.source ? PRE_TOK_RE : new RegExp(meta.preTokenPattern, "gu");
+		}
+		if (!Array.isArray(meta.addedTokens) || !Array.isArray(meta.addedIds) || !Array.isArray(meta.specialIds)) {
+			throw new Error("Invalid tokenizer binary: missing added token metadata");
+		}
+		const addedTokenToId = new Map<string, number>();
+		const specialStrings: string[] = [];
+		for (const entry of meta.addedTokens) {
+			if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string" || entry[0].length === 0 || !Number.isInteger(entry[1]) || entry[1] < 0 || entry[1] >= vocabSize) {
+				throw new Error("Invalid tokenizer binary: invalid addedTokens entry");
+			}
+			addedTokenToId.set(entry[0], entry[1]);
+			specialStrings.push(entry[0]);
+		}
+		const addedIds = new Set<number>();
+		for (const id of meta.addedIds) {
+			if (!Number.isInteger(id) || id < 0 || id >= vocabSize) throw new RangeError("Invalid tokenizer binary: invalid addedId");
+			addedIds.add(id);
+		}
+		const specialIds = new Set<number>();
+		const specialMask = new Uint8Array(vocabSize);
+		for (const id of meta.specialIds) {
+			if (!Number.isInteger(id) || id < 0 || id >= vocabSize) throw new RangeError("Invalid tokenizer binary: invalid specialId");
+			specialIds.add(id);
+			specialMask[id] = 1;
+		}
+		let ignoreMergesMap: Map<string, number> | null = null;
+		if (meta.ignoreMergesEntries !== undefined) {
+			if (!Array.isArray(meta.ignoreMergesEntries)) {
+				throw new Error("Invalid tokenizer binary: invalid ignoreMergesEntries");
+			}
+			ignoreMergesMap = new Map<string, number>();
+			for (const entry of meta.ignoreMergesEntries) {
+				if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string" || !Number.isInteger(entry[1]) || entry[1] < 0 || entry[1] >= vocabSize) {
+					throw new Error("Invalid tokenizer binary: invalid ignoreMergesEntries item");
+				}
+				ignoreMergesMap.set(entry[0], entry[1]);
+			}
+		}
+		specialStrings.sort((a, b) => b.length - a.length);
+		const specialSplitRe = specialStrings.length > 0
+			? new RegExp(`(${specialStrings.map(escapeRegex).join("|")})`, "g")
+			: null;
+		off += metaPadded;
+
+		const byteIds = readInt32ArrayLE(bytes, off, 256);
+		for (let b = 0; b < 256; b++) {
+			const id = byteIds[b]!;
+			if (id < 0 || id >= symbolCount) throw new RangeError("Invalid tokenizer binary: byteId out of range");
+		}
+		off += byteIdsBytes;
+
+		let symbolToId: Int32Array | undefined;
+		if (hasSymbolToId) {
+			symbolToId = readInt32ArrayLE(bytes, off, symbolCount);
+			for (let s = 0; s < symbolCount; s++) {
+				const outId = symbolToId[s]!;
+				if (outId < 0 || outId >= vocabSize) throw new RangeError("Invalid tokenizer binary: symbolToId out of range");
+			}
+			off += symbolToIdBytes;
+		}
+
+		const lazyTokenOffsets = readUint32ArrayLE(bytes, off, vocabSize + 1);
+		if (lazyTokenOffsets[0] !== 0 || lazyTokenOffsets[vocabSize] !== totalTokenChars) {
+			throw new RangeError("Invalid tokenizer binary: token offset endpoints invalid");
+		}
+		for (let i = 0; i < vocabSize; i++) {
+			if (lazyTokenOffsets[i + 1]! < lazyTokenOffsets[i]!) {
+				throw new RangeError("Invalid tokenizer binary: non-monotonic token offsets");
+			}
+		}
+		off += offsetsBytes;
+
+		const lazyTokenChars = readUint16ArrayLE(bytes, off, totalTokenChars);
+		off += charsPadded;
+
+		let cap = 1;
+		if (mergeCount > 0) {
+			cap = 16;
+			while (cap < mergeCount * 2) cap <<= 1;
+		}
+		const mergeMask = cap - 1;
+		const mergeSlotMask = cap * 4 - 1;
+		const mergeTable = new Int32Array(cap * 4);
+		let maxMergeRank = 0;
+		if (mergeCount > 0) {
+			const useFastView = IS_LITTLE_ENDIAN && ((bytes.byteOffset + off) & 3) === 0;
+			const mergesView = useFastView
+				? new Int32Array(bytes.buffer, bytes.byteOffset + off, mergeCount * 3)
+				: readInt32ArrayLE(bytes, off, mergeCount * 3);
+			maxMergeRank = populateMergeTableFromPacked(mergesView, mergeCount, symbolCount, mergeMask, mergeSlotMask, mergeTable);
+		}
+
+		if (ignoreMerges && hasSymbolToId && !ignoreMergesMap) {
+			throw new Error("Invalid tokenizer binary: missing ignoreMergesEntries for aliased vocabulary");
+		}
+
+		const state: DecodedTokenizerBinary = {
+			vocabSize,
+			bosId,
+			eosId,
+			addedTokenToId,
+			addedIds,
+			specialIds,
+			specialMask,
+			specialSplitRe,
+			canEncodeAfterSpecialBoundary,
+			addPrefixSpace,
+			preTokenRegex,
+			ignoreMerges,
+			ignoreMergesMap,
+			lazyTokenOffsets,
+			lazyTokenChars,
+			byteIds,
+			symbolToId,
+			mergeCount,
+			maxMergeRank,
+			mergeMask,
+			mergeSlotMask,
+			mergeTable,
+		};
+		return new ByteLevelBpeTokenizer({ [FROM_BINARY_BRAND]: state } as unknown as HfTokenizerJson);
+	}
+
+	private ensureIgnoreMergesHash(): Int32Array {
+		const existing = this.ignoreMergesHash;
+		if (existing) return existing;
+		const vocabSize = this.vocabSize;
+		const offsets = this.lazyTokenOffsets!;
+		const chars = this.lazyTokenChars!;
+		let vCap = 16;
+		while (vCap < vocabSize * 2) vCap <<= 1;
+		const mask = vCap - 1;
+		const table = new Int32Array(vCap);
+		for (let id = 0; id < vocabSize; id++) {
+			const start = offsets[id]!;
+			const end = offsets[id + 1]!;
+			if (end === start) continue;
+			let h = 2166136261 | 0;
+			for (let k = start; k < end; k++) {
+				h = Math.imul(h ^ chars[k]!, 16777619);
+			}
+			let slot = h & mask;
+			while (table[slot] !== 0) slot = (slot + 1) & mask;
+			table[slot] = id + 1;
+		}
+		this.ignoreMergesHash = table;
+		this.ignoreMergesHashMask = mask;
+		return table;
+	}
+
+	private tokenString(id: number): string {
+		const cached = this.idToToken[id];
+		if (cached !== undefined) return cached;
+		const offsets = this.lazyTokenOffsets;
+		const chars = this.lazyTokenChars;
+		if (!offsets || !chars) return "";
+		const start = offsets[id]!;
+		const end = offsets[id + 1]!;
+		if (end <= start) {
+			this.idToToken[id] = "";
+			return "";
+		}
+		let s = "";
+		for (let k = start; k < end; k++) s += String.fromCharCode(chars[k]!);
+		this.idToToken[id] = s;
+		return s;
 	}
 
 	private lookupMerge(idA: number, idB: number): number {
@@ -605,19 +1340,64 @@ export class ByteLevelBpeTokenizer {
 			else for (let i = 0; i < cached.length; i++) out.push(cached[i]!);
 			return;
 		}
-		const bytes = UTF8_ENC.encode(piece);
-		if (bytes.length === 0) return;
+		// ASCII maps one-to-one to UTF-8. BPE returns a number or a separate array, so
+		// neither scratch buffer escapes into the piece cache.
+		let bytes = this.shortBytes;
+		let n = piece.length;
+		let i = 0;
+		if (n <= bytes.length) {
+			for (; i < n; i++) {
+				const code = piece.charCodeAt(i);
+				if (code > 127) break;
+				bytes[i] = code;
+			}
+		}
+		if (i < n) {
+			bytes = UTF8_ENC.encode(piece);
+			n = bytes.length;
+		}
+		if (n === 0) return;
 		if (this.ignoreMerges) {
-			let mapped = "";
-			for (let i = 0; i < bytes.length; i++) mapped += BYTE_TO_CHAR[bytes[i]!]!;
 			let direct: number | undefined;
-			if (this.ignoreMergesMap) {
-				direct = this.ignoreMergesMap.get(mapped);
+			if (!this.ignoreMergesMap && this.lazyTokenOffsets && this.lazyTokenChars) {
+				const vHash = this.ignoreMergesHash ?? this.ensureIgnoreMergesHash();
+				const vMask = this.ignoreMergesHashMask;
+				const offsets = this.lazyTokenOffsets;
+				const chars = this.lazyTokenChars;
+				let h = 2166136261 | 0;
+				for (let i = 0; i < n; i++) h = Math.imul(h ^ BYTE_TO_CHAR_CODE[bytes[i]!]!, 16777619);
+				let slot = h & vMask;
+				while (true) {
+					const entry = vHash[slot]!;
+					if (entry === 0) break;
+					const id = entry - 1;
+					const start = offsets[id]!;
+					if (offsets[id + 1]! - start === n) {
+						let eq = true;
+						for (let k = 0; k < n; k++) {
+							if (chars[start + k] !== BYTE_TO_CHAR_CODE[bytes[k]!]) {
+								eq = false;
+								break;
+							}
+						}
+						if (eq) {
+							direct = id;
+							break;
+						}
+					}
+					slot = (slot + 1) & vMask;
+				}
 			} else {
-				direct = this.addedTokenToId.get(mapped);
-				if (direct === undefined && this.ignoreMergesVocab && Object.hasOwn(this.ignoreMergesVocab, mapped)) {
-					const v = this.ignoreMergesVocab[mapped];
-					if (typeof v === "number") direct = v;
+				let mapped = "";
+				for (let i = 0; i < n; i++) mapped += BYTE_TO_CHAR[bytes[i]!]!;
+				if (this.ignoreMergesMap) {
+					direct = this.ignoreMergesMap.get(mapped);
+				} else {
+					direct = this.addedTokenToId.get(mapped);
+					if (direct === undefined && this.ignoreMergesVocab && Object.hasOwn(this.ignoreMergesVocab, mapped)) {
+						const v = this.ignoreMergesVocab[mapped];
+						if (typeof v === "number") direct = v;
+					}
 				}
 			}
 			if (direct !== undefined) {
@@ -626,9 +1406,9 @@ export class ByteLevelBpeTokenizer {
 				return;
 			}
 		}
-		const ids = new Int32Array(bytes.length);
-		for (let i = 0; i < bytes.length; i++) ids[i] = this.byteIds[bytes[i]!]!;
-		let res = this.bpeIds(ids, bytes.length);
+		const ids = n <= this.shortIds.length ? this.shortIds : new Int32Array(n);
+		for (let i = 0; i < n; i++) ids[i] = this.byteIds[bytes[i]!]!;
+		let res = this.bpeIds(ids, n);
 		const outputs = this.symbolToId;
 		if (outputs) {
 			if (typeof res === "number") res = outputs[res]!;
@@ -681,6 +1461,26 @@ export class ByteLevelBpeTokenizer {
 		return out;
 	}
 
+	/** Reuse a previous encode(prefix) from this tokenizer when the text grows. */
+	encodeWithPrefix(text: string, prefix: string, ids: readonly number[]): number[] {
+		if (!text.startsWith(prefix) || this.addPrefixSpace || this.preTokenRegex?.source !== INKLING_SPLIT) {
+			return this.encode(text);
+		}
+		// No added token can cross a space or LF. The split regex ends a word or number
+		// before either. A bare LF is unsafe since it can join punctuation or spaces.
+		for (const token of this.addedTokenToId.keys()) {
+			if (/[ \n]/.test(token)) return this.encode(text);
+		}
+		const from = Math.max(0, prefix.length - 256);
+		const boundary = text.slice(from, prefix.length + 1).search(/[A-Za-z0-9][ \n]/);
+		if (boundary < 0) return this.encode(text);
+		const cut = from + boundary + 1;
+		const out = ids.concat();
+		out.length -= this.encode(prefix.slice(cut)).length;
+		for (const id of this.encode(text.slice(cut))) out.push(id);
+		return out;
+	}
+
 	/** Special token IDs matched by `encode(text)` in order (O(L) regex scan, zero BPE). */
 	matchSpecialTokenIds(text: string): number[] {
 		const re = this.specialSplitRe;
@@ -699,7 +1499,7 @@ export class ByteLevelBpeTokenizer {
 		if (!Number.isInteger(id) || id < 0 || id >= this.vocabSize) throw new RangeError(`Unknown tokenizer id ${id}`);
 		const cached = this.idToBytes[id];
 		if (cached) return cached;
-		const tok = this.idToToken[id];
+		const tok = this.tokenString(id);
 		if (!tok) throw new RangeError(`Unknown tokenizer id ${id}`);
 		if (this.addedIds.has(id)) {
 			const out = UTF8_ENC.encode(tok);
@@ -804,7 +1604,7 @@ export class ByteLevelBpeTokenizer {
 				const special = this.specialIds.has(id);
 				if (special || this.addedIds.has(id)) {
 					const pending = dec.decode(new Uint8Array(0), { stream: false });
-					const text = skip && special ? "" : (this.idToToken[id] ?? "");
+					const text = skip && special ? "" : this.tokenString(id);
 					if (!onPendingBytes) return pending + text;
 					if (pending) onPendingBytes(pending);
 					return text;

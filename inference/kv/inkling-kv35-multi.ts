@@ -258,17 +258,395 @@ export function kv35SharedMaxChunks(positions: number): number {
  * dispatched alone or with others (K=1, K=4 and dynamic-K verify agree). Needs subgroups of exactly 32 lanes and
  * group * 8 <= 32.
  */
-export function inklingAttentionPartialKv35SharedWGSL(queries: number, group: number, registerForm = false): string {
+/**
+ * True when `device` supports 32-lane fixed-size subgroups plus `subgroup_id` (`subgroupMinSize === 32` and
+ * `subgroupMaxSize === 32`). Under this contract, `@workgroup_size(32 * queries, 1, 1)` partitions into exactly
+ * `queries` full 32-lane subgroups with unique `(subgroup_id, subgroup_invocation_id)` pairs covering every workgroup
+ * invocation, so shared-decode partials can index directly by `(sg_id, sg_lane)` with zero runtime map-vote barriers,
+ * zero `rs` workgroup scratch, and no workgroup-reduction fallback branch.
+ */
+function kv35FixedSubgroups32Supported(device: GPUDevice): boolean {
+	if (!kv35SubgroupsSupported(device)) return false;
+	const info = (device as GPUDevice & { adapterInfo?: { subgroupMinSize?: number; subgroupMaxSize?: number } }).adapterInfo;
+	return info?.subgroupMinSize === 32 && info?.subgroupMaxSize === 32;
+}
+
+export function inklingAttentionPartialKv35SharedWGSL(
+	queries: number,
+	group: number,
+	registerForm = false,
+	fixedSubgroups32 = false,
+): string {
 	if (!Number.isInteger(queries) || queries < 1 || queries > KV35_SHARED_MAX_QUERIES) {
 		throw new RangeError(`queries must be 1..${KV35_SHARED_MAX_QUERIES}`);
 	}
 	if (registerForm && queries !== 1) throw new RangeError("the register form serves one query per workgroup");
+	if (typeof fixedSubgroups32 !== "boolean") throw new RangeError("fixedSubgroups32 must be a boolean");
 	const G = group;
 	const BLK = SHARED_BLOCK;
 	if (!Number.isInteger(G) || G < 1 || G * BLK > 32) throw new RangeError("group must be 1..4 for the shared partial");
 	const NV = G * BLK;
 	const J = Array.from({ length: BLK }, (_, j) => j);
 	const GS = Array.from({ length: G }, (_, g) => g);
+
+	if (fixedSubgroups32) {
+		// Fixed 32-lane subgroup path: uses (subgroup_id, subgroup_invocation_id) directly, eliminating kv35_bad/flag,
+		// rs[queries*32] (-1,024 B workgroup storage at queries=8; 0 B total in registerForm), 3 startup barriers, and
+		// the workgroup fallback tree. Stages step 0/1 of the exact same 5-stage butterfly per position j (0-ULP exact)
+		// to cut live dot/reduce registers from 40 -> 8 (sharedForm) or 3 (DFS + lazy-V registerForm).
+		const emitReduceR1 = (j: number, lines: string[]) => {
+			const p0 = `pd0_${j}`;
+			const p1 = G > 1 ? `pd1_${j}` : "0.0";
+			const p2 = G > 2 ? `pd2_${j}` : "0.0";
+			const p3 = G > 3 ? `pd3_${j}` : "0.0";
+			if (NV <= 16) {
+				lines.push(`\t\t\tlet r0a_${j} = ${p0} + subgroupShuffleXor(${p0}, 16u);`);
+				if (NV <= 8) {
+					lines.push(`\t\t\tlet r1_${j} = r0a_${j} + subgroupShuffleXor(r0a_${j}, 8u);`);
+				} else {
+					lines.push(`\t\t\tlet r0b_${j} = ${p1} + subgroupShuffleXor(${p1}, 16u);`);
+					lines.push(`\t\t\tlet r1_${j} = select(r0a_${j}, r0b_${j}, b1) + subgroupShuffleXor(select(r0b_${j}, r0a_${j}, b1), 8u);`);
+				}
+			} else {
+				lines.push(`\t\t\tlet r0a_${j} = select(${p0}, ${p2}, b0) + subgroupShuffleXor(select(${p2}, ${p0}, b0), 16u);`);
+				if (G === 3) {
+					lines.push(`\t\t\tlet r0b_${j} = select(${p1} + subgroupShuffleXor(${p1}, 16u), 0.0, b0);`);
+				} else {
+					lines.push(`\t\t\tlet r0b_${j} = select(${p1}, ${p3}, b0) + subgroupShuffleXor(select(${p3}, ${p1}, b0), 16u);`);
+				}
+				lines.push(`\t\t\tlet r1_${j} = select(r0a_${j}, r0b_${j}, b1) + subgroupShuffleXor(select(r0b_${j}, r0a_${j}, b1), 8u);`);
+			}
+		};
+
+		if (registerForm) {
+			const emitRegBlk = (withBias: boolean, interior: boolean) => {
+				const lines: string[] = [
+					`\t\t\tlet baseSp = select(bs, bs % p.ring, p.ring > 0u);`,
+					`\t\t\tlet noWrap = p.ring == 0u || (baseSp + ${BLK}u <= p.ring);`,
+					`\t\t\tlet b0 = (lane & 16u) != 0u; let b1 = (lane & 8u) != 0u; let b2 = (lane & 4u) != 0u; let b3 = (lane & 2u) != 0u; let b4 = (lane & 1u) != 0u;`,
+				];
+				const emitRegR1 = (j: number) => {
+					lines.push(
+						`\t\t\tlet tp${j} = ${interior ? `bs + ${j}u` : `clamp(bs + ${j}u, t0, t1 - 1u)`};`,
+						`\t\t\tlet sp${j} = select(select(tp${j}, tp${j} % p.ring, p.ring > 0u), baseSp + ${interior ? `${j}u` : `(tp${j} - bs)`}, noWrap);`,
+						`\t\t\tlet hs${j} = ((sp${j} >> 3u) * p.kvHeads + h) * 8u + (sp${j} & 7u);`,
+						`\t\t\tlet mt${j} = KVMeta[hs${j}];`,
+						`\t\t\tlet kSb${j} = unpack2x16float(select(mt${j}.x, mt${j}.y, grp1));`,
+						`\t\t\tlet bw${j} = hs${j} * ${KV35_DATA_WORDS_PER_SLOT}u + wordInQuad;`,
+						`\t\t\tlet kLo${j} = (KVData[bw${j}] >> byteShift) & 0xffu;`,
+						`\t\t\tlet hi${j} = (KVData[bw${j} + 16u] >> byteShift) & 0xffu;`,
+						`\t\t\tlet kr${j} = fma(decode3bit4(kLo${j}, hi${j} & 15u), vec4<f32>(kSb${j}.x * INV7), vec4<f32>(kSb${j}.y));`,
+					);
+					if (withBias) {
+						lines.push(
+							`\t\t\tvar rb${j} = 0.0;`,
+							`\t\t\t{ let dist${j} = qPos - min(bs + ${j}u, qPos); if (dist${j} < p.relExtent && lane < ${D_REL}u) { rb${j} = RelTable[dist${j} * ${D_REL}u + lane]; } }`,
+						);
+						for (const g of GS) lines.push(`\t\t\tlet pd${g}_${j} = dot(q${g}, kr${j}) + rq${g} * rb${j};`);
+					} else {
+						for (const g of GS) lines.push(`\t\t\tlet pd${g}_${j} = dot(q${g}, kr${j});`);
+					}
+					emitReduceR1(j, lines);
+				};
+				const emitRegR2 = (k: number) => {
+					emitRegR1(k);
+					emitRegR1(k + 4);
+					lines.push(`\t\t\tlet r2_${k} = select(r1_${k}, r1_${k + 4}, b2) + subgroupShuffleXor(select(r1_${k + 4}, r1_${k}, b2), 4u);`);
+				};
+				emitRegR2(0);
+				emitRegR2(2);
+				lines.push(`\t\t\tlet r3_0 = select(r2_0, r2_2, b3) + subgroupShuffleXor(select(r2_2, r2_0, b3), 2u);`);
+				emitRegR2(1);
+				emitRegR2(3);
+				lines.push(`\t\t\tlet r3_1 = select(r2_1, r2_3, b3) + subgroupShuffleXor(select(r2_3, r2_1, b3), 2u);`);
+				lines.push(`\t\t\tlet r4_0 = select(r3_0, r3_1, b4) + subgroupShuffleXor(select(r3_1, r3_0, b4), 1u);`);
+				lines.push(`\t\t\tlet valid = ${interior ? `lane < ${NV}u` : `lane < ${NV}u && bs + jj >= t0 && bs + jj < t1`};`);
+				lines.push(`\t\t\tlet s = select(-1e30, r4_0, valid);`);
+				lines.push(`\t\t\tvar bm = s; bm = max(bm, subgroupShuffleXor(bm, 1u)); bm = max(bm, subgroupShuffleXor(bm, 2u)); bm = max(bm, subgroupShuffleXor(bm, 4u));`);
+				for (const g of GS) lines.push(`\t\t\tlet mn${g} = max(m${g}, subgroupShuffle(bm, ${g * BLK}u)); let corr${g} = exp2(m${g} - mn${g});`);
+				lines.push(`\t\t\tvar mnLane = mn0;`);
+				for (const g of GS.slice(1)) lines.push(`\t\t\tmnLane = select(mnLane, mn${g}, gg == ${g}u);`);
+				lines.push(`\t\t\tlet w = select(0.0, exp2(s - mnLane), valid);`);
+				for (const g of GS) lines.push(`\t\t\to${g} = o${g} * corr${g}; l${g} = l${g} * corr${g}; m${g} = mn${g};`);
+				for (const j of J) {
+					lines.push(
+						`\t\t\t{ let vSb = unpack2x16float(select(mt${j}.z, mt${j}.w, grp1)); let vLo = (KVData[bw${j} + 8u] >> byteShift) & 0xffu; let vr = fma(decode3bit4(vLo, hi${j} >> 4u), vec4<f32>(vSb.x * INV7), vec4<f32>(vSb.y)); ${GS.map((g) => `{ let wj = subgroupShuffle(w, ${g * BLK + j}u); o${g} = o${g} + wj * vr; l${g} = l${g} + wj; }`).join(" ")} }`,
+					);
+				}
+				return lines.join("\n");
+			};
+			return /* wgsl */ `enable subgroups;
+requires subgroup_id;
+diagnostic(off, subgroup_uniformity);
+const LOG2E: f32 = 1.4426950408889634;
+const INV7: f32 = 0.14285714285714285;
+${ATTN_PARAMS_MULTI}
+@group(0) @binding(0) var<uniform> p: AttnParams;
+@group(0) @binding(1) var<storage, read> Q: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> KVData: array<u32>;
+@group(0) @binding(3) var<storage, read> KVMeta: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read_write> Pm: array<f32>;
+@group(0) @binding(5) var<storage, read_write> Pl: array<f32>;
+@group(0) @binding(6) var<storage, read_write> Po: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> R: array<f32>;
+@group(0) @binding(8) var<storage, read> RelTable: array<f32>;
+
+fn decode3bit4(loByte: u32, hiNib: u32) -> vec4<f32> {
+	let c0 = (loByte & 3u) | ((hiNib & 1u) << 2u);
+	let c1 = ((loByte >> 2u) & 3u) | ((hiNib & 2u) << 1u);
+	let c2 = ((loByte >> 4u) & 3u) | (hiNib & 4u);
+	let c3 = ((loByte >> 6u) & 3u) | ((hiNib & 8u) >> 1u);
+	return vec4<f32>(f32(c0), f32(c1), f32(c2), f32(c3));
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn main(
+	@builtin(workgroup_id) wg: vec3<u32>,
+	@builtin(subgroup_invocation_id) lane: u32,
+) {
+	let h = wg.x;
+	let c = wg.y;
+	let tq = wg.z;
+	if (tq >= p.tokens) { return; }
+	let qp = p.q[tq];
+	if (c >= qp.z) { return; }
+	let qPos = qp.x - 1u;
+	let qB = tq * p.qStride;
+	let rB = tq * p.rStride;
+	let grp1 = lane >= 16u;
+	let wordInQuad = lane >> 2u;
+	let byteShift = (lane & 3u) * 8u;
+	let qScale2 = p.scale * LOG2E;
+${GS.map((g) => `	let q${g} = Q[qB + (h * ${G}u + ${g}u) * 32u + lane] * qScale2;
+	var rq${g} = 0.0;
+	if (lane < ${D_REL}u) { rq${g} = R[rB + (h * ${G}u + ${g}u) * ${D_REL}u + lane] * LOG2E; }
+	var m${g} = -1e30; var l${g} = 0.0; var o${g} = vec4<f32>(0.0);`).join("\n")}
+	let t0 = qp.y + c * qp.w;
+	let t1 = min(t0 + qp.w, qp.x);
+	let jj = lane & ${BLK - 1}u;
+	let gg = lane >> 3u;
+	let hasBias = p.relExtent > 0u && t1 > 0u && (qPos <= (t1 - 1u) || (qPos - (t1 - 1u)) < p.relExtent);
+	let isInterior = !hasBias && ((t0 & ${BLK - 1}u) == 0u) && ((t1 & ${BLK - 1}u) == 0u) && t0 < t1;
+	if (isInterior) {
+		for (var bs = t0; bs < t1; bs += ${BLK}u) {
+${emitRegBlk(false, true)}
+		}
+	} else {
+		for (var bs = t0 & ~${BLK - 1}u; bs < t1; bs += ${BLK}u) {
+			let lastT = min(bs + ${BLK - 1}u, t1 - 1u);
+			if (!hasBias || (qPos >= lastT && (qPos - lastT) >= p.relExtent)) {
+${emitRegBlk(false, false)}
+			} else {
+${emitRegBlk(true, false)}
+			}
+		}
+	}
+${GS.map((g) => `	{
+		let row = (tq * p.numQHeads + h * ${G}u + ${g}u) * p.maxChunks + c;
+		Po[row * 32u + lane] = o${g};
+		if (lane == 0u) { Pm[row] = m${g}; Pl[row] = l${g}; }
+	}`).join("\n")}
+}`;
+		}
+
+		// Shared-KV form with fixed 32-lane subgroups (workgroup storage = 8,192 B: kT[256] + vT[256]).
+		const loadSharedFsg = (interior: boolean) => `		let baseSp = select(bs, bs % p.ring, p.ring > 0u);
+		let noWrap = p.ring == 0u || (baseSp + ${BLK}u <= p.ring);
+		for (var j = sg; j < ${BLK}u; j += NQ) {
+			let tp = ${interior ? "bs + j" : "clamp(bs + j, wStart, wEnd - 1u)"};
+			let sp = select(select(tp, tp % p.ring, p.ring > 0u), baseSp + ${interior ? "j" : "(tp - bs)"}, noWrap);
+			let hs = ((sp >> 3u) * p.kvHeads + h) * 8u + (sp & 7u);
+			let mt = KVMeta[hs];
+			let kSb = unpack2x16float(select(mt.x, mt.y, grp1));
+			let vSb = unpack2x16float(select(mt.z, mt.w, grp1));
+			let bw = hs * ${KV35_DATA_WORDS_PER_SLOT}u + wordInQuad;
+			let kLo = (KVData[bw] >> byteShift) & 0xffu;
+			let vLo = (KVData[bw + 8u] >> byteShift) & 0xffu;
+			let hi = (KVData[bw + 16u] >> byteShift) & 0xffu;
+			kT[j * 32u + lane] = fma(decode3bit4(kLo, hi & 15u), vec4<f32>(kSb.x * INV7), vec4<f32>(kSb.y));
+			vT[j * 32u + lane] = fma(decode3bit4(vLo, hi >> 4u), vec4<f32>(vSb.x * INV7), vec4<f32>(vSb.y));
+		}
+		workgroupBarrier();`;
+
+		const emitSharedFsgBlock = (withBias: boolean, fullValid: boolean) => {
+			const lines: string[] = [
+				`\t\t\tlet b0 = (lane & 16u) != 0u; let b1 = (lane & 8u) != 0u; let b2 = (lane & 4u) != 0u; let b3 = (lane & 2u) != 0u; let b4 = (lane & 1u) != 0u;`,
+			];
+			for (const j of J) {
+				lines.push(`\t\t\tlet k${j} = kT[${j * 32}u + lane];`);
+				if (withBias) {
+					lines.push(
+						`\t\t\tvar rb${j} = 0.0;`,
+						`\t\t\t{ let dist${j} = qPos - min(bs + ${j}u, qPos); if (dist${j} < p.relExtent && lane < ${D_REL}u) { rb${j} = RelTable[dist${j} * ${D_REL}u + lane]; } }`,
+					);
+					for (const g of GS) lines.push(`\t\t\tlet pd${g}_${j} = dot(q${g}, k${j}) + rq${g} * rb${j};`);
+				} else {
+					for (const g of GS) lines.push(`\t\t\tlet pd${g}_${j} = dot(q${g}, k${j});`);
+				}
+				emitReduceR1(j, lines);
+			}
+			for (let k = 0; k < 4; k++) {
+				lines.push(`\t\t\tlet r2_${k} = select(r1_${k}, r1_${k + 4}, b2) + subgroupShuffleXor(select(r1_${k + 4}, r1_${k}, b2), 4u);`);
+			}
+			lines.push(`\t\t\tlet r3_0 = select(r2_0, r2_2, b3) + subgroupShuffleXor(select(r2_2, r2_0, b3), 2u);`);
+			lines.push(`\t\t\tlet r3_1 = select(r2_1, r2_3, b3) + subgroupShuffleXor(select(r2_3, r2_1, b3), 2u);`);
+			lines.push(`\t\t\tlet r4_0 = select(r3_0, r3_1, b4) + subgroupShuffleXor(select(r3_1, r3_0, b4), 1u);`);
+			lines.push(`\t\t\tlet valid = ${fullValid ? `lane < ${NV}u` : `lane < ${NV}u && bs + jj >= t0 && bs + jj < t1`};`);
+			lines.push(`\t\t\tlet s = select(-1e30, r4_0, valid);`);
+			lines.push(`\t\t\tvar bm = s; bm = max(bm, subgroupShuffleXor(bm, 1u)); bm = max(bm, subgroupShuffleXor(bm, 2u)); bm = max(bm, subgroupShuffleXor(bm, 4u));`);
+			for (const g of GS) lines.push(`\t\t\tlet mn${g} = max(m${g}, subgroupShuffle(bm, ${g * BLK}u)); let corr${g} = exp2(m${g} - mn${g});`);
+			lines.push(`\t\t\tvar mnLane = mn0;`);
+			for (const g of GS.slice(1)) lines.push(`\t\t\tmnLane = select(mnLane, mn${g}, gg == ${g}u);`);
+			lines.push(`\t\t\tlet w = select(0.0, exp2(s - mnLane), valid);`);
+			for (const g of GS) lines.push(`\t\t\to${g} = o${g} * corr${g}; l${g} = l${g} * corr${g};`);
+			if (G === 1) {
+				for (const j of J) lines.push(`\t\t\t{ let wj = subgroupShuffle(w, ${j}u); o0 = o0 + wj * vT[${j * 32}u + lane]; l0 = l0 + wj; }`);
+			} else {
+				for (const j of J) {
+					lines.push(`\t\t\t{ let vj = vT[${j * 32}u + lane]; ${GS.map((g) => `{ let wj = subgroupShuffle(w, ${g * BLK + j}u); o${g} = o${g} + wj * vj; l${g} = l${g} + wj; }`).join(" ")} }`);
+				}
+			}
+			for (const g of GS) lines.push(`\t\t\tm${g} = mn${g};`);
+			return lines.join("\n");
+		};
+
+		return /* wgsl */ `enable subgroups;
+requires subgroup_id;
+diagnostic(off, subgroup_uniformity);
+const LOG2E: f32 = 1.4426950408889634;
+const INV7: f32 = 0.14285714285714285;
+const NQ: u32 = ${queries}u;
+${ATTN_PARAMS_MULTI}
+@group(0) @binding(0) var<uniform> p: AttnParams;
+@group(0) @binding(1) var<storage, read> Q: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> KVData: array<u32>;
+@group(0) @binding(3) var<storage, read> KVMeta: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read_write> Pm: array<f32>;
+@group(0) @binding(5) var<storage, read_write> Pl: array<f32>;
+@group(0) @binding(6) var<storage, read_write> Po: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> R: array<f32>;
+@group(0) @binding(8) var<storage, read> RelTable: array<f32>;
+var<workgroup> kT: array<vec4<f32>, ${BLK * 32}>;
+var<workgroup> vT: array<vec4<f32>, ${BLK * 32}>;
+
+fn decode3bit4(loByte: u32, hiNib: u32) -> vec4<f32> {
+	let c0 = (loByte & 3u) | ((hiNib & 1u) << 2u);
+	let c1 = ((loByte >> 2u) & 3u) | ((hiNib & 2u) << 1u);
+	let c2 = ((loByte >> 4u) & 3u) | (hiNib & 4u);
+	let c3 = ((loByte >> 6u) & 3u) | ((hiNib & 8u) >> 1u);
+	return vec4<f32>(f32(c0), f32(c1), f32(c2), f32(c3));
+}
+
+@compute @workgroup_size(${32 * queries}, 1, 1)
+fn main(
+	@builtin(workgroup_id) wg: vec3<u32>,
+	@builtin(subgroup_invocation_id) lane: u32,
+	@builtin(subgroup_id) sg: u32,
+) {
+	let h = wg.x;
+	let c = wg.y;
+	let tq = wg.z * NQ + sg;
+	let tqc = min(tq, p.tokens - 1u);
+	let qp = p.q[tqc];
+	let qLive = tq < p.tokens && c < qp.z;
+	let qPos = qp.x - 1u;
+	let qB = tqc * p.qStride;
+	let rB = tqc * p.rStride;
+	let grp1 = lane >= 16u;
+	let wordInQuad = lane >> 2u;
+	let byteShift = (lane & 3u) * 8u;
+	let qScale2 = p.scale * LOG2E;
+${GS.map((g) => `	let q${g} = Q[qB + (h * ${G}u + ${g}u) * 32u + lane] * qScale2;
+	var rq${g} = 0.0;
+	if (lane < ${D_REL}u) { rq${g} = R[rB + (h * ${G}u + ${g}u) * ${D_REL}u + lane] * LOG2E; }
+	var m${g} = -1e30; var l${g} = 0.0; var o${g} = vec4<f32>(0.0);`).join("\n")}
+	let t0 = qp.y + c * qp.w;
+	let t1 = min(t0 + qp.w, qp.x);
+	let jj = lane & ${BLK - 1}u;
+	let gg = lane >> 3u;
+	var wStart = 0xffffffffu;
+	var wEnd = 0u;
+	var wMinQPos = 0xffffffffu;
+	var maxStart = 0u;
+	var minEnd = 0xffffffffu;
+	var firstW = 0u;
+	var sameW = true;
+	var allLive = true;
+	var allSameRange = true;
+	var refT0 = 0u;
+	var refT1 = 0u;
+	var hasRef = false;
+	for (var s = 0u; s < NQ; s++) {
+		let ts = wg.z * NQ + s;
+		if (ts < p.tokens) {
+			let qs = p.q[ts];
+			if (c < qs.z) {
+				let a = qs.y + c * qs.w;
+				let b = min(a + qs.w, qs.x);
+				wStart = min(wStart, a);
+				wEnd = max(wEnd, b);
+				maxStart = max(maxStart, a);
+				minEnd = min(minEnd, b);
+				wMinQPos = min(wMinQPos, qs.x - 1u);
+				if (firstW == 0u) { firstW = qs.w; } else if (qs.w != firstW) { sameW = false; }
+				if (!hasRef) { refT0 = a; refT1 = b; hasRef = true; } else if (a != refT0 || b != refT1) { allSameRange = false; }
+			} else {
+				allLive = false;
+			}
+		} else {
+			allLive = false;
+		}
+	}
+	let wgHasBias = p.relExtent > 0u && wEnd > 0u && (wMinQPos <= (wEnd - 1u) || (wMinQPos - (wEnd - 1u)) < p.relExtent);
+	let fullInterior = sameW && !wgHasBias && allLive && allSameRange && ((wStart & ${BLK - 1}u) == 0u) && ((wEnd & ${BLK - 1}u) == 0u) && wStart < wEnd;
+	if (fullInterior) {
+		for (var bs = wStart; bs < wEnd; bs += ${BLK}u) {
+${loadSharedFsg(true)}
+${emitSharedFsgBlock(false, true)}
+			workgroupBarrier();
+		}
+	} else {
+		let contiguous = maxStart <= minEnd;
+		var bs = wStart & ~${BLK - 1}u;
+		loop {
+			if (bs >= wEnd) { break; }
+${loadSharedFsg(false)}
+			if (qLive && bs + ${BLK}u > t0 && bs < t1) {
+				let lastT = min(bs + ${BLK - 1}u, t1 - 1u);
+				if (!wgHasBias || (qPos >= lastT && (qPos - lastT) >= p.relExtent)) {
+${emitSharedFsgBlock(false, false)}
+				} else {
+${emitSharedFsgBlock(true, false)}
+				}
+			}
+			workgroupBarrier();
+			if (contiguous) {
+				bs += ${BLK}u;
+			} else {
+				var nextBs = 0xffffffffu;
+				for (var s = 0u; s < NQ; s++) {
+					let ts = wg.z * NQ + s;
+					if (ts < p.tokens) {
+						let qs = p.q[ts];
+						if (c < qs.z) {
+							let a = qs.y + c * qs.w;
+							if (min(a + qs.w, qs.x) > bs + ${BLK}u) { nextBs = min(nextBs, max(bs + ${BLK}u, a & ~${BLK - 1}u)); }
+						}
+					}
+				}
+				bs = nextBs;
+			}
+		}
+	}
+	if (qLive) {
+${GS.map((g) => `		{
+			let row = (tq * p.numQHeads + h * ${G}u + ${g}u) * p.maxChunks + c;
+			Po[row * 32u + lane] = o${g};
+			if (lane == 0u) { Pm[row] = m${g}; Pl[row] = l${g}; }
+		}`).join("\n")}
+	}
+}`;
+	}
 
 	// Reduce-scatter: lane L ends with the full 32-lane sum of value index L (index g * 8 + j = head g, position j).
 	// When NV <= half (e.g. G=2 -> step 0, G=1 -> steps 0..1), the upper half is identically 0 and lanes >= NV are masked
@@ -717,6 +1095,8 @@ export interface InklingKv35MultiPipelines {
 	sharedPartials: readonly GPUComputePipeline[] | null;
 	/** Combine with 8 subgroups splitting the chunk loop; null whenever `sharedPartials` is null. */
 	parallelCombine: GPUComputePipeline | null;
+	/** True when `sharedPartials` were compiled with fixed 32-lane subgroups (zero map-vote barriers, zero `rs`). */
+	readonly usesFixedSubgroups32?: boolean;
 }
 
 /**
@@ -738,11 +1118,16 @@ export function createInklingKv35MultiPipelines(
 	const make = (label: string, code: string) =>
 		device.createComputePipeline({ label, layout: "auto", compute: { module: device.createShaderModule({ label, code }), entryPoint: "main" } });
 	const withShared = shared && subgroupsOn && Number.isInteger(group) && group >= 1 && group * SHARED_BLOCK <= 32;
+	const usesFixedSubgroups32 = withShared && kv35FixedSubgroups32Supported(device);
 	const out = {
 		group,
+		usesFixedSubgroups32,
 		sharedPartials: withShared
 			? Array.from({ length: KV35_SHARED_MAX_QUERIES }, (_, i) =>
-					make(`kv35_hadamard_partial_shared_${i + 1}`, inklingAttentionPartialKv35SharedWGSL(i + 1, group, i === 0)),
+					make(
+						`kv35_hadamard_partial_shared_${i + 1}${usesFixedSubgroups32 ? "_fsg32" : ""}`,
+						inklingAttentionPartialKv35SharedWGSL(i + 1, group, i === 0, usesFixedSubgroups32),
+					),
 				)
 			: null,
 		parallelCombine: withShared ? make("kv35_hadamard_combine_parallel", inklingAttentionCombineKv35ParallelWGSL(8)) : null,
@@ -767,6 +1152,32 @@ export function createInklingKv35MultiPipelines(
 	bind("partial", () => make("kv35_hadamard_partial_multi", inklingAttentionPartialKv35MultiWGSL(group, subgroups, subgroupsOn)));
 	bind("combine", () => make("kv35_hadamard_combine_multi", inklingAttentionCombineKv35MultiWGSL(subgroupsOn)));
 	return out;
+}
+
+/** Chat length from which `kv35SharedChunk` is at least CHUNK, so scratch sized for the single-token kernels fits. */
+export const KV35_LONG_SCAN_MIN_POSITIONS = 16384;
+
+/**
+ * Shared-decode partial and parallel combine for one query, in the layout `inklingAttentionKv35Encoder` binds (uniform
+ * from `kv35MultiAttnParams` with `chunkFor: kv35SharedChunk`). Null without 32-lane subgroups or for group > 4.
+ */
+export function createInklingKv35LongScanPipelines(
+	device: GPUDevice,
+	group: number,
+): { group: number; partial: GPUComputePipeline; combine: GPUComputePipeline; readonly usesFixedSubgroups32?: boolean } | null {
+	if (!kv35SubgroupsSupported(device) || group * SHARED_BLOCK > 32) return null;
+	const usesFixedSubgroups32 = kv35FixedSubgroups32Supported(device);
+	const make = (label: string, code: string) =>
+		device.createComputePipeline({ label, layout: "auto", compute: { module: device.createShaderModule({ label, code }), entryPoint: "main" } });
+	return {
+		group,
+		usesFixedSubgroups32,
+		partial: make(
+			`kv35_hadamard_partial_shared_1${usesFixedSubgroups32 ? "_fsg32" : ""}`,
+			inklingAttentionPartialKv35SharedWGSL(1, group, true, usesFixedSubgroups32),
+		),
+		combine: make("kv35_hadamard_combine_parallel", inklingAttentionCombineKv35ParallelWGSL(8)),
+	};
 }
 
 function checkTokens(n: number): void {
@@ -833,6 +1244,9 @@ export function kv35MultiPrepParams(
 	return ab;
 }
 
+/** Byte size of the `kv35MultiAttnParams` uniform. */
+export const kv35MultiAttnParamsBytes = 64 + 16 * MAXT;
+
 /**
  * Uniform for the multi partial + combine. `queries[t]` is each query's single-token attention step; start, chunks,
  * flags and scale come from the deployed `inklingAttentionParams`. Strides are in floats. Each query's chunk length
@@ -884,7 +1298,7 @@ export function kv35MultiAttnParams(
 	const end = Math.max(...queries.map((q) => q.seqLen));
 	const start = Math.min(...singles.map((d) => d.getUint32(4, true)));
 	if (ring > 0 && end - start > ring) throw new RangeError("ring cannot hold the full multi-query attention span");
-	const ab = new ArrayBuffer(64 + 16 * MAXT);
+	const ab = new ArrayBuffer(kv35MultiAttnParamsBytes);
 	const v = new DataView(ab);
 	v.setUint32(0, o.kvHeads, true);
 	v.setUint32(4, chunk, true);

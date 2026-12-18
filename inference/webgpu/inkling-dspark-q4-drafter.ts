@@ -32,6 +32,9 @@ export const Q4_DRAFTER_FAST_L32_SUBGROUPS = 4;
 export const Q4_DRAFTER_FAST_L32_ROWS_PER_SG = 2;
 export const Q4_DRAFTER_FAST_L32_ROWS_PER_WG = Q4_DRAFTER_FAST_L32_SUBGROUPS * Q4_DRAFTER_FAST_L32_ROWS_PER_SG; // 8 rows/WG
 export const Q4_DRAFTER_MAX_B = 8;
+export const Q4_DRAFTER_F16_SHX_LANES = 4;
+export const Q4_DRAFTER_F16_SHX_ROWS_PER_WG = 32; // 32 rows/WG (L=4 wg128 for block matmuls)
+export const Q4_DRAFTER_UNEMBED_F16_SHX_ROWS_PER_WG = 128; // 128 rows/WG (L=2 wg256, G=2 groups/barrier for cold-DRAM unembed)
 
 export interface Q4DrafterPipelines {
 	readonly usesSubgroups: boolean;
@@ -45,6 +48,18 @@ export interface Q4DrafterPipelines {
 	getBlockMatmulFixedB(B: number, addResidual?: boolean): GPUComputePipeline;
 	/** Lazily compiled & cached zero-shRed L16_R2 fixed-B batched unembed (`0-ULP` bit-exact to `batchedUnembedBase`). */
 	getBatchedUnembedFixedB(B: number): GPUComputePipeline;
+	/** Lazily compiled & cached 0-ULP indirect-vocab fixed-B batched unembed (`VocabIds[row]` into full Q4 unembed). */
+	getBatchedUnembedIndirectFixedB(B: number): GPUComputePipeline;
+	/** True when shader-f16 is enabled on device and forceF32 is not set. */
+	readonly supportsF16ShX: boolean;
+	/** True when the lazy shared-X FP16-ALU kernels use subgroup reductions (with runtime WGSL 15.5 fallback). */
+	readonly usesF16ShXSubgroups: boolean;
+	/** Lazily compiled 2-barrier shared-X FP16-ALU fixed-B block matmul (L=4, 32 rows/WG). Returns null without shader-f16 or when forceF32=true. */
+	getBlockMatmulF16ShXFixedB(B: number, addResidual?: boolean): GPUComputePipeline | null;
+	/** Lazily compiled grouped-barrier shared-X FP16-ALU fixed-B batched unembed (L=2, 128 rows/WG, G=2). Returns null without shader-f16 or when forceF32=true. */
+	getBatchedUnembedF16ShXFixedB(B: number): GPUComputePipeline | null;
+	/** Lazily compiled grouped-barrier shared-X FP16-ALU indirect-vocab fixed-B batched unembed (`VocabIds[row]` into full Q4 unembed). Returns null without shader-f16 or when forceF32=true. */
+	getBatchedUnembedF16ShXIndirectFixedB(B: number): GPUComputePipeline | null;
 }
 
 const range = (n: number) => Array.from({ length: n }, (_, i) => i);
@@ -66,6 +81,20 @@ export function q4DrafterFastWorkgroups(rows: number): number {
 	boundedInt("rows", rows, 1, 65535 * Q4_DRAFTER_FAST_L32_ROWS_PER_WG);
 	const wg = Math.ceil(rows / Q4_DRAFTER_FAST_L32_ROWS_PER_WG);
 	if (wg > 65535) throw new RangeError(`q4DrafterFastWorkgroups (${wg}) exceeds 65535`);
+	return wg;
+}
+
+export function q4DrafterF16ShXWorkgroups(rows: number): number {
+	boundedInt("rows", rows, 1, 65535 * Q4_DRAFTER_F16_SHX_ROWS_PER_WG);
+	const wg = Math.ceil(rows / Q4_DRAFTER_F16_SHX_ROWS_PER_WG);
+	if (wg > 65535) throw new RangeError(`q4DrafterF16ShXWorkgroups (${wg}) exceeds 65535`);
+	return wg;
+}
+
+export function q4DrafterUnembedF16ShXWorkgroups(rows: number): number {
+	boundedInt("rows", rows, 1, 65535 * Q4_DRAFTER_UNEMBED_F16_SHX_ROWS_PER_WG);
+	const wg = Math.ceil(rows / Q4_DRAFTER_UNEMBED_F16_SHX_ROWS_PER_WG);
+	if (wg > 65535) throw new RangeError(`q4DrafterUnembedF16ShXWorkgroups (${wg}) exceeds 65535`);
 	return wg;
 }
 
@@ -561,8 +590,15 @@ ${stores}
  *     Eliminates the 8-branch `if (p.B)` ladder, `var<workgroup> shRed[128]`, and `if (fullSubgroups)` branch
  *     while remaining 0-ULP bit-identical to `q4BatchedUnembedBaseWGSL` (`q4DrafterWorkgroups(validVocab)`).
  */
-export function q4BatchedUnembedFixedBWGSL(B: number, useFixedSubgroups16 = true): string {
+export function q4BatchedUnembedFixedBWGSL(
+	B: number,
+	useFixedSubgroups16 = true,
+	indirectVocab = false,
+): string {
 	boundedInt("B", B, 1, Q4_DRAFTER_MAX_B);
+	if (typeof indirectVocab !== "boolean") {
+		throw new RangeError("indirectVocab must be boolean");
+	}
 	const accDecls = range(B)
 		.map((b) => `\tvar accA_${b} = 0.0; var accB_${b} = 0.0;`)
 		.join("\n");
@@ -644,10 +680,10 @@ ${subBlocks}
 @group(0) @binding(2) var<storage, read> Q4Meta: array<u32>;
 @group(0) @binding(3) var<storage, read> X: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> BaseLogits: array<f32>;
-${useFixedSubgroups16 ? "" : "var<workgroup> shRed: array<f32, 128>;\n"}
+${indirectVocab ? "@group(0) @binding(5) var<storage, read> VocabIds: array<u32>;\n" : ""}${useFixedSubgroups16 ? "" : "var<workgroup> shRed: array<f32, 128>;\n"}
 @compute @workgroup_size(${Q4_DRAFTER_LANES}, ${Q4_DRAFTER_ROW_GROUPS}, 1)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${params}) {
-${rowMap}
+${indirectVocab ? `\tif (p.validVocab == 0u || p.B != ${B}u || p.hidden < 64u || (p.hidden & 63u) != 0u) { return; }\n` : ""}${rowMap}
 	let rowA = wg.x * ${Q4_DRAFTER_ROWS_PER_WG}u + rowGroup * 2u;
 	let rowB = rowA + 1u;
 	let validA = rowA < p.validVocab;
@@ -657,19 +693,269 @@ ${rowMap}
 	let pairsPerRow = p.hidden >> 4u;
 	let groupsPerRow = p.hidden >> 6u;
 	let cols4 = p.hidden >> 2u;
-	let wBaseA = rcA * pairsPerRow;
-	let wBaseB = rcB * pairsPerRow;
-	let mBaseA = rcA * groupsPerRow;
-	let mBaseB = rcB * groupsPerRow;
+${indirectVocab ? `\tlet maxSrcRows = min(arrayLength(&Q4Meta) / groupsPerRow, arrayLength(&Q4Lo4) / pairsPerRow);\n\tif (maxSrcRows == 0u || arrayLength(&VocabIds) < p.validVocab) { return; }\n\tlet srcA = min(VocabIds[rcA], maxSrcRows - 1u);\n\tlet srcB = min(VocabIds[rcB], maxSrcRows - 1u);\n\tlet wBaseA = srcA * pairsPerRow;\n\tlet wBaseB = srcB * pairsPerRow;\n\tlet mBaseA = srcA * groupsPerRow;\n\tlet mBaseB = srcB * groupsPerRow;` : `\tlet wBaseA = rcA * pairsPerRow;\n\tlet wBaseB = rcB * pairsPerRow;\n\tlet mBaseA = rcA * groupsPerRow;\n\tlet mBaseB = rcB * groupsPerRow;`}
 ${accDecls}
 ${loopBody}
 ${stores}
 }`;
 }
 
+function emitQ4F16ShXFixedBWGSL(
+	B: number,
+	isUnembed: boolean,
+	addResidual: boolean,
+	useSubgroups: boolean,
+	fixedSubgroups16 = false,
+	indirectVocab = false,
+): string {
+	boundedInt("B", B, 1, Q4_DRAFTER_MAX_B);
+	if (typeof addResidual !== "boolean") {
+		throw new RangeError("addResidual must be boolean");
+	}
+	if (typeof useSubgroups !== "boolean") {
+		throw new RangeError("useSubgroups must be boolean");
+	}
+	if (typeof fixedSubgroups16 !== "boolean") {
+		throw new RangeError("fixedSubgroups16 must be boolean");
+	}
+	if (typeof indirectVocab !== "boolean") {
+		throw new RangeError("indirectVocab must be boolean");
+	}
+	if (indirectVocab && !isUnembed) {
+		throw new RangeError("indirectVocab requires isUnembed");
+	}
+	if (fixedSubgroups16 && !useSubgroups) {
+		throw new RangeError("fixedSubgroups16 requires useSubgroups");
+	}
+	// Block matmuls keep L=4 wg128 (32 rows/WG, G=1) for full occupancy on 2304..6912-row layer matrices;
+	// batched unembeds use L=2 wg256 (128 rows/WG, G=2 groups/barrier, 1-wave shX load B*32 <= 256, 3.06 KiB smem)
+	// to amortize shared-X loads across 128 output rows on cold-DRAM 200K-vocab scans (-9.4% on B=7).
+	// Both paths preserve array<vec2<u32>> binding (minBindingSize=8), exact 0-ULP IEEE-754 f16 bitcast nibble
+	// unpack (0x4400|(q<<1) - 4.05859375h = (q - 7.5)/128), overflow-free 16-element half-group sums
+	// (<= 61,410 < 65,504), and always guard subgroups with a WGSL 15.5 fullSg runtime check + shRed fallback.
+	const rowsPerWg = isUnembed ? Q4_DRAFTER_UNEMBED_F16_SHX_ROWS_PER_WG : Q4_DRAFTER_F16_SHX_ROWS_PER_WG;
+	const lanes = isUnembed ? 2 : Q4_DRAFTER_F16_SHX_LANES;
+	const laneShift = lanes === 4 ? 2 : 1;
+	const G = isUnembed ? 2 : 1;
+	const wgSize = lanes * rowsPerWg; // 256 for unembed, 128 for block matmul
+	const shXLen = B * G * 16; // B * 32 (<= 256) for unembed, B * 16 (<= 128) for block matmul
+	const accDecls = range(B)
+		.map((b) => `\tvar acc_${b} = 0.0;`)
+		.join("\n");
+	const outName = isUnembed ? "BaseLogits" : "Y";
+	const strideExpr = isUnembed ? "p.vocabStride" : "p.rows";
+	const loadBShift = G === 2 ? 5 : 4;
+	const loadKMask = G * 16 - 1;
+	const xSumIdxExpr = G === 2 ? "linIdx >> 4u" : "loadB";
+	const wgPartXSum = `\t\t\tshRed[linIdx] = xSumPart;
+\t\t\tworkgroupBarrier();
+\t\t\tif (loadK16 < 8u) { shRed[linIdx] += shRed[linIdx + 8u]; }
+\t\t\tworkgroupBarrier();
+\t\t\tif (loadK16 < 4u) { shRed[linIdx] += shRed[linIdx + 4u]; }
+\t\t\tworkgroupBarrier();
+\t\t\tif (loadK16 < 2u) { shRed[linIdx] += shRed[linIdx + 2u]; }
+\t\t\tworkgroupBarrier();
+\t\t\tif (loadB < ${B}u && loadK16 == 0u) { shXSum[${xSumIdxExpr}] = shRed[linIdx] + shRed[linIdx + 1u]; }
+\t\t\tworkgroupBarrier();`;
+	const sgPartXSum = `\t\t\txSumPart += subgroupShuffleXor(xSumPart, 8u);
+\t\t\txSumPart += subgroupShuffleXor(xSumPart, 4u);
+\t\t\txSumPart += subgroupShuffleXor(xSumPart, 2u);
+\t\t\txSumPart += subgroupShuffleXor(xSumPart, 1u);
+\t\t\tif (loadB < ${B}u && loadK16 == 0u) { shXSum[${xSumIdxExpr}] = xSumPart; }
+\t\t\tworkgroupBarrier();`;
+	const unpackHalf = (wExpr: string, kExpr: string, gi: number) => `\t\t{
+\t\t\tlet w = ${wExpr};
+\t\t\tlet p0a = bitcast<vec2<f16>>(((w.x << 1u) & 0x001e001eu) | 0x44004400u) - cBias2;
+\t\t\tlet p0b = bitcast<vec2<f16>>(((w.x >> 7u) & 0x001e001eu) | 0x44004400u) - cBias2;
+\t\t\tlet u0 = vec4<f16>(p0a.x, p0b.x, p0a.y, p0b.y);
+\t\t\tlet p1a = bitcast<vec2<f16>>(((w.x >> 3u) & 0x001e001eu) | 0x44004400u) - cBias2;
+\t\t\tlet p1b = bitcast<vec2<f16>>(((w.x >> 11u) & 0x001e001eu) | 0x44004400u) - cBias2;
+\t\t\tlet u1 = vec4<f16>(p1a.x, p1b.x, p1a.y, p1b.y);
+\t\t\tlet p2a = bitcast<vec2<f16>>(((w.y << 1u) & 0x001e001eu) | 0x44004400u) - cBias2;
+\t\t\tlet p2b = bitcast<vec2<f16>>(((w.y >> 7u) & 0x001e001eu) | 0x44004400u) - cBias2;
+\t\t\tlet u2 = vec4<f16>(p2a.x, p2b.x, p2a.y, p2b.y);
+\t\t\tlet p3a = bitcast<vec2<f16>>(((w.y >> 3u) & 0x001e001eu) | 0x44004400u) - cBias2;
+\t\t\tlet p3b = bitcast<vec2<f16>>(((w.y >> 11u) & 0x001e001eu) | 0x44004400u) - cBias2;
+\t\t\tlet u3 = vec4<f16>(p3a.x, p3b.x, p3a.y, p3b.y);
+\t\t\tlet xk = ${kExpr};
+${range(B)
+	.map(
+		(b) =>
+			`\t\t\t{ let xb = ${b * G * 16 + gi * 16}u + xk; let d0 = dot(u0, shX[xb]) + dot(u1, shX[xb + 1u]); let d1 = dot(u2, shX[xb + 2u]) + dot(u3, shX[xb + 3u]); acc_${b} += sc * f32(d0 + d1); }`,
+	)
+	.join("\n")}
+\t\t}`;
+	const emitGroupStep = (gi: number) => {
+		const gExpr = gi === 0 ? "g0" : "g0 + 1u";
+		const biasLines = range(B)
+			.map((b) => `\t\t\tacc_${b} += mid * shXSum[${b * G + gi}u];`)
+			.join("\n");
+		const innerDot =
+			lanes === 4
+				? unpackHalf("Q4Lo4[wRowBase + g * 4u + lane]", "lane * 4u", gi)
+				: `\t\tlet wBase = wRowBase + g * 4u + lane;\n${unpackHalf("Q4Lo4[wBase]", "lane * 4u", gi)}\n${unpackHalf("Q4Lo4[wBase + 2u]", "lane * 4u + 8u", gi)}`;
+		const body = `\t\tlet g = ${gExpr};
+\t\tlet sb = unpack2x16float(Q4Meta[mRowBase + g]);
+\t\tlet sc = sb.x * (128.0 / 15.0);
+\t\tlet mid = sb.y + sb.x * 0.5;
+${innerDot}
+\t\tif (lane == 0u) {
+${biasLines}
+\t\t}`;
+		return gi === 0 ? `\t\t{\n${body}\n\t\t}` : `\t\tif (g0 + 1u < groupsPerRow) {\n${body}\n\t\t}`;
+	};
+	const dotStage = G === 2 ? `${emitGroupStep(0)}\n${emitGroupStep(1)}` : emitGroupStep(0);
+	const emitStoreLines = (fastSgPath: boolean) =>
+		range(B)
+			.map((b) => {
+				const idx = `${b}u * ${strideExpr} + row`;
+				const wr = addResidual
+					? `${outName}[${idx}] = ${outName}[${idx}] + s;`
+					: `${outName}[${idx}] = s;`;
+				if (fastSgPath) {
+					const sgReduce =
+						lanes === 4
+							? `\t\tvar s = acc_${b};
+\t\ts += subgroupShuffleXor(s, 2u);
+\t\ts += subgroupShuffleXor(s, 1u);`
+							: `\t\tlet s = acc_${b} + subgroupShuffleXor(acc_${b}, 1u);`;
+					return `\t{\n${sgReduce}\n\t\tif (lane == 0u && valid) { ${wr} }\n\t}`;
+				}
+				const wgPart =
+					lanes === 4
+						? `\t\tshRed[linIdx] = acc_${b};
+\t\tworkgroupBarrier();
+\t\tif (lane < 2u) { shRed[linIdx] += shRed[linIdx + 2u]; }
+\t\tworkgroupBarrier();
+\t\tif (lane == 0u && valid) {
+\t\t\tlet s = shRed[linIdx] + shRed[linIdx + 1u];
+\t\t\t${wr}
+\t\t}
+\t\tworkgroupBarrier();`
+						: `\t\tshRed[linIdx] = acc_${b};
+\t\tworkgroupBarrier();
+\t\tif (lane == 0u && valid) {
+\t\t\tlet s = shRed[linIdx] + shRed[linIdx + 1u];
+\t\t\t${wr}
+\t\t}
+\t\tworkgroupBarrier();`;
+				return `\t{\n${wgPart}\n\t}`;
+			})
+			.join("\n");
+	const emitBranch = (fastSgPath: boolean) => {
+		const linDecl = fastSgPath ? `\tlet linIdx = sgId * sgSize + sgLane;` : `\tlet linIdx = lid.y * ${lanes}u + lid.x;`;
+		const rowBaseSetup = indirectVocab
+			? `\tlet srcRow = min(VocabIds[rc], maxSrcRows - 1u);
+\tlet mRowBase = srcRow * groupsPerRow;
+\tlet wRowBase = srcRow * (groupsPerRow * 4u);`
+			: `\tlet mRowBase = rc * groupsPerRow;
+\tlet wRowBase = rc * (groupsPerRow * 4u);`;
+		const xLoadLine =
+			G === 2
+				? `\t\t\tlet colV = g0 * 16u + loadK;
+\t\t\tvar xc = vec4<f32>(0.0);
+\t\t\tif (colV < cols4) {
+\t\t\t\txc = clamp(X[loadB * cols4 + colV], vec4<f32>(-65504.0), vec4<f32>(65504.0));
+\t\t\t}`
+				: `\t\t\tlet xv = X[loadB * cols4 + g0 * 16u + loadK];
+\t\t\tlet xc = clamp(xv, vec4<f32>(-65504.0), vec4<f32>(65504.0));`;
+		return `${linDecl}
+\tlet lane = linIdx & ${lanes - 1}u;
+\tlet rowInWg = linIdx >> ${laneShift}u;
+\tlet loadB = linIdx >> ${loadBShift}u;
+\tlet loadK = linIdx & ${loadKMask}u;
+\tlet loadK16 = linIdx & 15u;
+\tlet row = wg.x * ${rowsPerWg}u + rowInWg;
+\tlet valid = row < ${rowsExpr};
+\tlet rc = min(row, ${rowsExpr} - 1u);
+${rowBaseSetup}
+${accDecls}
+\tfor (var g0 = 0u; g0 < groupsPerRow; g0 += ${G}u) {
+\t\tvar xSumPart = 0.0;
+\t\tif (loadB < ${B}u) {
+${xLoadLine}
+\t\t\tshX[linIdx] = vec4<f16>(xc);
+\t\t\txSumPart = (xc.x + xc.y) + (xc.z + xc.w);
+\t\t}
+${fastSgPath ? sgPartXSum : wgPartXSum}
+${dotStage}
+\t\tworkgroupBarrier();
+\t}
+${emitStoreLines(fastSgPath)}`;
+	};
+	const pStruct = isUnembed
+		? "struct Q4BatchUnembedParams { validVocab: u32, vocabStride: u32, hidden: u32, B: u32 }"
+		: "struct Q4BlockParams { rows: u32, cols: u32, B: u32, _pad: u32 }";
+	const pType = isUnembed ? "Q4BatchUnembedParams" : "Q4BlockParams";
+	const rowsExpr = isUnembed ? "p.validVocab" : "p.rows";
+	const colsExpr = isUnembed ? "p.hidden" : "p.cols";
+	const sgHeader = useSubgroups ? SUBGROUP_DIRECTIVES + "diagnostic(off, subgroup_uniformity);\n" : "";
+	const header = "enable f16;\n" + sgHeader;
+	const sgParams = useSubgroups ? SUBGROUP_PARAMETERS : "";
+	const body = useSubgroups
+		? `\tlet fullSg = sgSize >= 16u && (sgSize & (sgSize - 1u)) == 0u && sgSize * sgCount == ${wgSize}u;
+\tif (fullSg) {
+${emitBranch(true)}
+\t} else {
+${emitBranch(false)}
+\t}`
+		: emitBranch(false);
+
+	return /* wgsl */ `${header}${pStruct}
+@group(0) @binding(0) var<uniform> p: ${pType};
+@group(0) @binding(1) var<storage, read> Q4Lo4: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> Q4Meta: array<u32>;
+@group(0) @binding(3) var<storage, read> X: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> ${outName}: array<f32>;
+${indirectVocab ? "@group(0) @binding(5) var<storage, read> VocabIds: array<u32>;\n" : ""}var<workgroup> shX: array<vec4<f16>, ${shXLen}>;
+var<workgroup> shXSum: array<f32, ${B * G}>;
+var<workgroup> shRed: array<f32, ${wgSize}>;
+
+@compute @workgroup_size(${lanes}, ${rowsPerWg}, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${sgParams}) {
+	if (${rowsExpr} == 0u || p.B != ${B}u) { return; }
+	let groupsPerRow = ${colsExpr} >> 6u;
+	let cols4 = ${colsExpr} >> 2u;
+${indirectVocab ? `\tif (groupsPerRow == 0u) { return; }\n\tlet maxSrcRows = min(arrayLength(&Q4Meta) / groupsPerRow, arrayLength(&Q4Lo4) / (groupsPerRow * 4u));\n\tif (maxSrcRows == 0u || arrayLength(&VocabIds) < ${rowsExpr}) { return; }\n` : ""}	let cBias2 = vec2<f16>(4.05859375h);
+${body}
+}`;
+}
+
+/**
+ * 1c. Opt-in 2-barrier shared-X FP16-ALU fixed-B Q4_G64 block matmul (`L=4` wg128, `32` rows/WG).
+ *     Unpacks 4-bit codes via exact 0-ULP IEEE-754 f16 bitcast at `(q - 7.5) / 128` (zero weight
+ *     quantization error, provably f16-overflow-free for clamped `|x| <= 65504`) with FP32 group &
+ *     offset accumulation and an always-guarded WGSL 15.5 subgroup/workgroup fallback.
+ *     Eliminates register spill at `B=4..8` on 16-core Apple Silicon GPUs.
+ *     Drop-in buffer & uniform layout with `q4BlockMatmulParams(rows, cols, B)` (requires `p.B == B`).
+ *     Dispatched `(q4DrafterF16ShXWorkgroups(rows), 1, 1)`.
+ */
+export function q4BlockMatmulF16ShXFixedBWGSL(
+	B: number,
+	addResidual = false,
+	useSubgroups = false,
+	fixedSubgroups16 = false,
+): string {
+	return emitQ4F16ShXFixedBWGSL(B, false, addResidual, useSubgroups, fixedSubgroups16);
+}
+
+/**
+ * 2c. Opt-in grouped-barrier shared-X FP16-ALU fixed-B Q4_G64 batched base-logit unembed (`L=2` wg256, `128` rows/WG, `G=2`).
+ *     Drop-in buffer & uniform layout with `q4BatchedUnembedParams(validVocab, vocabStride, hidden, B)`
+ *     (requires `p.B == B`). Dispatched `(q4DrafterUnembedF16ShXWorkgroups(validVocab), 1, 1)`.
+ */
+export function q4BatchedUnembedF16ShXFixedBWGSL(
+	B: number,
+	useSubgroups = false,
+	fixedSubgroups16 = false,
+	indirectVocab = false,
+): string {
+	return emitQ4F16ShXFixedBWGSL(B, true, false, useSubgroups, fixedSubgroups16, indirectVocab);
+}
+
 export function createQ4DrafterPipelines(
 	device: GPUDevice,
-	opts: { forceWorkgroupFallback?: boolean } = {},
+	opts: { forceWorkgroupFallback?: boolean; forceF32?: boolean } = {},
 ): Q4DrafterPipelines {
 	const adapterInfo = (device as GPUDevice & { adapterInfo?: { subgroupMinSize?: number; subgroupMaxSize?: number } }).adapterInfo;
 	const minSg = adapterInfo?.subgroupMinSize ?? 0;
@@ -687,7 +973,14 @@ export function createQ4DrafterPipelines(
 			compute: { module: device.createShaderModule({ label, code }), entryPoint: "main" },
 		});
 	const fixedMatCache = new Map<string, GPUComputePipeline>();
+	const supportsF16ShX = !opts.forceF32 && device.features.has("shader-f16");
+	const usesF16ShXSubgroups = supportsF16ShX && useSubgroups;
+	const usesFixedF16ShXSubgroups = usesF16ShXSubgroups && usesFixedSubgroups16;
 	const fixedUnembedCache = new Map<number, GPUComputePipeline>();
+	const fixedIndirectUnembedCache = new Map<number, GPUComputePipeline>();
+	const f16ShXMatCache = new Map<string, GPUComputePipeline>();
+	const f16ShXUnembedCache = new Map<number, GPUComputePipeline>();
+	const f16ShXIndirectUnembedCache = new Map<number, GPUComputePipeline>();
 	return {
 		usesSubgroups: useSubgroups,
 		usesSubgroups32,
@@ -717,6 +1010,64 @@ export function createQ4DrafterPipelines(
 				const fTag = usesFixedSubgroups16 ? "sg16_fast" : "wg16";
 				p = mk(`q4_drafter_unembed_b${B}_${fTag}`, q4BatchedUnembedFixedBWGSL(B, usesFixedSubgroups16));
 				fixedUnembedCache.set(B, p);
+			}
+			return p;
+		},
+		getBatchedUnembedIndirectFixedB(B: number): GPUComputePipeline {
+			boundedInt("B", B, 1, Q4_DRAFTER_MAX_B);
+			let p = fixedIndirectUnembedCache.get(B);
+			if (!p) {
+				const fTag = usesFixedSubgroups16 ? "sg16_fast" : "wg16";
+				p = mk(`q4_drafter_unembed_indirect_b${B}_${fTag}`, q4BatchedUnembedFixedBWGSL(B, usesFixedSubgroups16, true));
+				fixedIndirectUnembedCache.set(B, p);
+			}
+			return p;
+		},
+		supportsF16ShX,
+		usesF16ShXSubgroups,
+		getBlockMatmulF16ShXFixedB(B: number, addResidual = false): GPUComputePipeline | null {
+			boundedInt("B", B, 1, Q4_DRAFTER_MAX_B);
+			if (typeof addResidual !== "boolean") {
+				throw new RangeError("addResidual must be boolean");
+			}
+			if (!supportsF16ShX) return null;
+			const key = `${B}:${addResidual ? 1 : 0}`;
+			let p = f16ShXMatCache.get(key);
+			if (!p) {
+				const fTag = usesFixedF16ShXSubgroups ? "sg16_fast_f16shx" : usesF16ShXSubgroups ? "sg_f16shx" : "wg_f16shx";
+				p = mk(
+					`q4_drafter_f16shx_b${B}${addResidual ? "_add" : ""}_${fTag}`,
+					q4BlockMatmulF16ShXFixedBWGSL(B, addResidual, usesF16ShXSubgroups, usesFixedF16ShXSubgroups),
+				);
+				f16ShXMatCache.set(key, p);
+			}
+			return p;
+		},
+		getBatchedUnembedF16ShXFixedB(B: number): GPUComputePipeline | null {
+			boundedInt("B", B, 1, Q4_DRAFTER_MAX_B);
+			if (!supportsF16ShX) return null;
+			let p = f16ShXUnembedCache.get(B);
+			if (!p) {
+				const fTag = usesFixedF16ShXSubgroups ? "sg16_fast_f16shx" : usesF16ShXSubgroups ? "sg_f16shx" : "wg_f16shx";
+				p = mk(
+					`q4_drafter_unembed_f16shx_b${B}_${fTag}`,
+					q4BatchedUnembedF16ShXFixedBWGSL(B, usesF16ShXSubgroups, usesFixedF16ShXSubgroups),
+				);
+				f16ShXUnembedCache.set(B, p);
+			}
+			return p;
+		},
+		getBatchedUnembedF16ShXIndirectFixedB(B: number): GPUComputePipeline | null {
+			boundedInt("B", B, 1, Q4_DRAFTER_MAX_B);
+			if (!supportsF16ShX) return null;
+			let p = f16ShXIndirectUnembedCache.get(B);
+			if (!p) {
+				const fTag = usesFixedF16ShXSubgroups ? "sg16_fast_f16shx" : usesF16ShXSubgroups ? "sg_f16shx" : "wg_f16shx";
+				p = mk(
+					`q4_drafter_unembed_f16shx_indirect_b${B}_${fTag}`,
+					q4BatchedUnembedF16ShXFixedBWGSL(B, usesF16ShXSubgroups, usesFixedF16ShXSubgroups, true),
+				);
+				f16ShXIndirectUnembedCache.set(B, p);
 			}
 			return p;
 		},

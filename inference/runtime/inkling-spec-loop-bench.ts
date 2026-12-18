@@ -16,11 +16,13 @@ import {
 import {
 	INKLING_PARITY_48_CONFIG,
 } from "./inkling-real-types.ts";
+import type { InklingExportedState } from "./inkling-kv-checkpoints.ts";
 import {
 	EmpiricalAcceptanceTracker,
 	InklingSpecLoop,
 	InklingSpecLoopCpuReference,
 	packCommittedTaps,
+	type SpecLoopStepRecord,
 } from "./inkling-spec-loop.ts";
 
 interface CheckRow {
@@ -83,6 +85,33 @@ function sameTokens(a: readonly number[], b: readonly number[]): boolean {
 	if (a.length !== b.length) return false;
 	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
 	return true;
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+	if (a.byteLength !== b.byteLength) return false;
+	for (let i = 0; i < a.byteLength; i++) if (a[i] !== b[i]) return false;
+	return true;
+}
+
+function sameExportedState(a: InklingExportedState, b: InklingExportedState): boolean {
+	if (a.engine !== b.engine || a.layout !== b.layout || a.position !== b.position) return false;
+	if (a.parts.length !== b.parts.length) return false;
+	for (let i = 0; i < a.parts.length; i++) if (!sameBytes(a.parts[i]!, b.parts[i]!)) return false;
+	const ac = a.children ?? [];
+	const bc = b.children ?? [];
+	if (ac.length !== bc.length) return false;
+	for (let i = 0; i < ac.length; i++) if (!sameExportedState(ac[i]!, bc[i]!)) return false;
+	return true;
+}
+
+function sameStepTrace(a: readonly SpecLoopStepRecord[], b: readonly SpecLoopStepRecord[]): boolean {
+	if (a.length !== b.length) return false;
+	return a.every((s, i) => {
+		const o = b[i]!;
+		return s.chosenK === o.chosenK && s.accepted === o.accepted && s.committed === o.committed &&
+			s.numDrafted === o.numDrafted && sameTokens(s.draftedTokens, o.draftedTokens) &&
+			sameTokens(s.emittedTokens, o.emittedTokens);
+	});
 }
 
 async function postJson(url: string, body: unknown): Promise<void> {
@@ -223,6 +252,7 @@ async function runSuite(): Promise<void> {
 		await postJson("./api/progress", { message: msg });
 	};
 
+	const stopAfterParity = new URLSearchParams(location.search).get("stop") === "parity";
 	const checks: CheckRow[] = [];
 	const fullDimRows: FullDimKRow[] = [];
 	const gpuErrors: string[] = [];
@@ -290,11 +320,13 @@ async function runSuite(): Promise<void> {
 				}
 				const trk = new EmpiricalAcceptanceTracker({ maxDraft: 4, priorAlpha: 0.5, priorStrength: 2, emaDecay: 0.9 });
 				const pBefore = trk.getProbs(4);
-				trk.observe(4, 0); // rejects at position 0 only; positions 1..3 unreached!
+				trk.observe(4, 0); // rejects at position 0 only; positions 1..3 stay unreached and follow p[0]
 				const pAfterRej0 = trk.getProbs(4);
-				if (!(pAfterRej0[0]! < pBefore[0]! && Math.abs(pAfterRej0[1]! - pBefore[1]!) < 1e-12)) {
+				// Unreached positions are not given their own failure. The hierarchical prior makes them
+				// equal the previous position's estimate, so p[1] moves with p[0] and does not drop further.
+				if (!(pAfterRej0[0]! < pBefore[0]! && Math.abs(pAfterRej0[1]! - pAfterRej0[0]!) < 1e-12 && pAfterRej0[1]! < pBefore[1]!)) {
 					ok = false;
-					detail = "tracker falsely penalized unreached positions";
+					detail = "tracker did not shrink unreached positions toward the rejected position";
 				}
 				for (let i = 0; i < 10; i++) trk.observe(4, 4);
 				const pAfterAcc = trk.getProbs(4);
@@ -552,6 +584,7 @@ async function runSuite(): Promise<void> {
 
 			// Check 9: EOS early stop inside accepted speculative prefix keeping targetPos === drafterCtxLen
 			{
+				const verifyK = 4;
 				const eosTargetTok = seqToks[3]!; // lies inside the accepted prefix of step 0 at K=4!
 				const eosCfg = { ...targetCkpt.config, eosTokenId: eosTargetTok };
 				const eosLoop = InklingSpecLoop.fromSafetensorsBuffers(
@@ -566,20 +599,119 @@ async function runSuite(): Promise<void> {
 				try {
 					const eosRes = await eosLoop.generate(promptLong, 12, {
 						mode: "fixed",
-						verifyK: 4,
+						verifyK,
 						stopOnEos: true,
 						draftOverride: ({ numDraft }) => seqToks.slice(1, 1 + numDraft),
 					});
 					const expected = seqToks.slice(0, 4);
 					const tokOk = sameTokens(eosRes.generatedTokens, expected);
-					const syncOk = eosRes.finalTargetPosition === eosRes.finalDrafterContextLength;
+					// generate() returns through EOS but retains the full accepted block in both caches.
+					const expectedPosition = promptLong.length + verifyK;
+					const positionOk = eosRes.finalTargetPosition === expectedPosition &&
+						eosRes.finalDrafterContextLength === expectedPosition;
 					checks.push({
 						name: "eos-early-stop-in-accepted-prefix",
-						pass: tokOk && syncOk,
-						detail: `stoppedAt=${eosRes.generatedTokens.length}/12 eosTok=${eosTargetTok} exact=${tokOk} pos=${eosRes.finalTargetPosition}/${eosRes.finalDrafterContextLength}`,
+						pass: tokOk && positionOk,
+						detail: `stoppedAt=${eosRes.generatedTokens.length}/12 eosTok=${eosTargetTok} exact=${tokOk} pos=${eosRes.finalTargetPosition}/${eosRes.finalDrafterContextLength} expectedPos=${expectedPosition}`,
 					});
 				} finally {
 					eosLoop.destroy();
+				}
+			}
+
+			// GPU tap commit keeps drafts, accepts, and the exported target+drafter state identical to the CPU
+			// upload. Writing the full width into the shader's count, while the CPU still advances by the real
+			// count, must change drafts or exported state. Emitted tokens can stay put when every draft is rejected.
+			{
+				const prevChained = loop.gpuChained;
+				const prevTap = loop.gpuTapCommit;
+				const encodeCommit = loop.drafter.encodeCommitFromGpu.bind(loop.drafter);
+				const scratch: GPUBuffer[] = [];
+				const runFixed = (K: 4 | 8) => loop.generate(promptLong, maxNewLong, {
+					mode: "fixed",
+					verifyK: K,
+					recordStepTrace: true,
+				});
+				const capture = async () => {
+					const snap = loop.captureState();
+					await snap.ready;
+					return loop.exportState(snap);
+				};
+				try {
+					loop.gpuChained = false;
+					const parts: string[] = [];
+					let ok = true;
+					let cpuK4Trace: readonly SpecLoopStepRecord[] = [];
+					let cpuK4State: InklingExportedState | null = null;
+					let cpuK4Commits: number[] = [];
+					for (const K of [4, 8] as const) {
+						loop.gpuTapCommit = false;
+						const cpu = await runFixed(K);
+						const cpuState = await capture();
+						loop.gpuTapCommit = true;
+						const gpu = await runFixed(K);
+						const gpuState = await capture();
+						const tok = sameTokens(gpu.generatedTokens, cpu.generatedTokens);
+						const steps = sameStepTrace(gpu.stepTrace ?? [], cpu.stepTrace ?? []);
+						const state = sameExportedState(gpuState, cpuState);
+						const sync = gpu.finalTargetPosition === gpu.finalDrafterContextLength;
+						ok = ok && tok && steps && state && sync && gpu.totalAccepted === cpu.totalAccepted;
+						if (K === 4) {
+							cpuK4Trace = cpu.stepTrace ?? [];
+							cpuK4State = cpuState;
+							cpuK4Commits = cpuK4Trace.map((s) => s.committed);
+						}
+						parts.push(`K=${K} tok=${tok} steps=${steps} state=${state} sync=${sync}`);
+					}
+					const commitHead = cpuK4Commits[0];
+					const commitList = cpuK4Commits.length > 0 && cpuK4Commits.every((c) => c === commitHead)
+						? `${commitHead}x${cpuK4Commits.length}`
+						: cpuK4Commits.join(",") || "none";
+					parts.push(`K=4 commits=${commitList}`);
+					loop.gpuTapCommit = true;
+					let commitCalls = 0;
+					// The verify encoder copies the real count for CPU readback before this commit encoder runs.
+					loop.drafter.encodeCommitFromGpu = (enc, src) => {
+						commitCalls++;
+						if (src.numRows > 1) {
+							const buf = loop.target.device.createBuffer({
+								size: 4,
+								usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+							});
+							scratch.push(buf);
+							loop.target.device.queue.writeBuffer(buf, 0, new Uint32Array([src.numRows]));
+							enc.copyBufferToBuffer(buf, 0, src.committed.buffer, src.committed.offset, 4);
+						}
+						encodeCommit(enc, src);
+					};
+					let broke = false;
+					let breakDetail = "no divergence";
+					try {
+						const bad = await runFixed(4);
+						const badState = await capture();
+						const drafts = !sameStepTrace(bad.stepTrace ?? [], cpuK4Trace);
+						const state = cpuK4State !== null && !sameExportedState(badState, cpuK4State);
+						broke = commitCalls > 0 && (drafts || state);
+						breakDetail = `calls=${commitCalls} drafts=${drafts} state=${state}`;
+					} catch (err) {
+						const message = err instanceof Error ? err.message : String(err);
+						broke = commitCalls > 0 && message.includes("desync");
+						breakDetail = `calls=${commitCalls} threw: ${message}`;
+					}
+					ok = ok && broke;
+					parts.push(breakDetail);
+					checks.push({ name: "gpu-tap-commit-matches-cpu-upload", pass: ok, detail: parts.join("; ") });
+				} catch (err) {
+					checks.push({
+						name: "gpu-tap-commit-matches-cpu-upload",
+						pass: false,
+						detail: err instanceof Error ? err.message : String(err),
+					});
+				} finally {
+					loop.drafter.encodeCommitFromGpu = encodeCommit;
+					loop.gpuChained = prevChained;
+					loop.gpuTapCommit = prevTap;
+					for (const buf of scratch) buf.destroy();
 				}
 			}
 		} finally {
@@ -589,6 +721,7 @@ async function runSuite(): Promise<void> {
 		// -----------------------------------------------------------------------
 		// Check 10 + Full-Dimension Timing Rig Latency Breakdown (H=2304, 48v + 3-layer DFlare)
 		// -----------------------------------------------------------------------
+		if (!stopAfterParity) {
 		await setProgress("3/4 Running full-dimension end-to-end smoke (H=2304, 48 visits + 3-layer DFlare + RMH)...");
 		const fullLoop = InklingSpecLoop.createFullDimTimingRig(device, { maxGlobalPositions: 64 });
 		try {
@@ -686,6 +819,7 @@ async function runSuite(): Promise<void> {
 		} finally {
 			fullLoop.destroy();
 		}
+		}
 
 		const oomErr = await device.popErrorScope();
 		const intErr = await device.popErrorScope();
@@ -704,7 +838,7 @@ async function runSuite(): Promise<void> {
 
 	const checksPassed = checks.filter((c) => c.pass).length;
 	const result: BenchResult = {
-		ok: checks.length === 11 && checksPassed === 11 && gpuErrors.length === 0 && devicesCreated === 1 && devicesDestroyed === 1,
+		ok: checks.length === (stopAfterParity ? 11 : 12) && checksPassed === checks.length && gpuErrors.length === 0 && devicesCreated === 1 && devicesDestroyed === 1,
 		adapter: adapterStr,
 		checksPassed,
 		checksTotal: checks.length,

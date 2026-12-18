@@ -71,15 +71,16 @@ function kv35TreeSubgroupIdPresent(): boolean {
 }
 
 /**
- * Split-K chunk length for shared-decode KV35 tree committed-partial: 32 below 8K committed keys
- * (keeping GPU saturated on short/medium contexts), doubling up to 256 from 32K on (keeping combine small).
+ * Split-K chunk length for shared-decode KV35 tree committed-partial: 32 below 2K committed keys,
+ * doubling every 2x up to 256 at 8K+ so `maxChunks <= 64` through 16K context (`verify_tree_po <= 6.00 MiB`,
+ * staying aliasable onto the shared 6.13 MiB `verify_logits` buffer instead of allocating a separate 12 MiB buffer).
  */
 export function kv35TreeSharedChunk(committedLen: number): number {
 	if (!Number.isSafeInteger(committedLen) || committedLen < 1) {
 		throw new RangeError(`committedLen (${committedLen}) must be a positive integer`);
 	}
 	let chunk = 32;
-	while (chunk < 256 && committedLen >= chunk * 256) chunk *= 2;
+	while (chunk < 256 && committedLen >= chunk * 64) chunk *= 2;
 	return chunk;
 }
 
@@ -357,14 +358,20 @@ fn fwht4(v: vec4<f32>) -> vec4<f32> {
 
 function emitFwht128(varName: string, useSubgroups: boolean): string {
 	if (!useSubgroups) {
-		return `		${varName} = fwht4(${varName});
-		for (var bit = 1u; bit < 32u; bit <<= 1u) {
+		// Unroll the 5 butterfly stages explicitly (avoids Apple Metal-3 loop back-edge barrier race).
+		const stages = [1, 2, 4, 8, 16]
+			.map(
+				(bit) => `		{
 			wgFwht[lane] = ${varName};
 			workgroupBarrier();
-			let peer = wgFwht[lane ^ bit];
+			let peer = wgFwht[lane ^ ${bit}u];
 			workgroupBarrier();
-			${varName} = select(${varName} + peer, peer - ${varName}, (lane & bit) != 0u);
-		}
+			${varName} = select(${varName} + peer, peer - ${varName}, (lane & ${bit}u) != 0u);
+		}`,
+			)
+			.join("\n");
+		return `		${varName} = fwht4(${varName});
+${stages}
 		${varName} *= INV_SQRT_128;`;
 	}
 	return `		${varName} = fwht4(${varName});
@@ -407,8 +414,8 @@ const KV35_TREE_ATTN_PARAMS_WGSL = /* wgsl */ `struct Kv35TreeAttnParams {
  *    staged slot `(tok * kvHeads + h)` matching `SPEC_TREE_KV35_COMMIT_WGSL` (never touches resident KV).
  *    Storage buffers: 6. Uniform buffers: 2 (`p` + `treeMeta`). Dispatch: (2*numHeads + kvHeads, W, 1), @workgroup_size(32).
  */
-export function inklingTreePrepKv35WGSL(useSubgroups = true): string {
-	return emitKv35TreePrepWGSL(useSubgroups, false);
+export function inklingTreePrepKv35WGSL(useSubgroups = true, fixedSubgroups32 = false): string {
+	return emitKv35TreePrepWGSL(useSubgroups, false, fixedSubgroups32);
 }
 
 /**
@@ -417,11 +424,13 @@ export function inklingTreePrepKv35WGSL(useSubgroups = true): string {
  *     48 `kv35PackPrepPipe` dispatches per tree verify step.
  *     Storage buffers: 7. Uniform buffers: 2 (`p` + `treeMeta`). Dispatch: (2*numHeads + kvHeads, W, 1), @workgroup_size(32).
  */
-export function inklingTreePrepKv35SplitWGSL(useSubgroups = true): string {
-	return emitKv35TreePrepWGSL(useSubgroups, true);
+export function inklingTreePrepKv35SplitWGSL(useSubgroups = true, fixedSubgroups32 = false): string {
+	return emitKv35TreePrepWGSL(useSubgroups, true, fixedSubgroups32);
 }
 
-function emitKv35TreePrepWGSL(useSubgroups: boolean, split: boolean): string {
+function emitKv35TreePrepWGSL(useSubgroups: boolean, split: boolean, fixedSubgroups32 = false): string {
+	if (typeof fixedSubgroups32 !== "boolean") throw new RangeError("fixedSubgroups32 must be a boolean");
+	if (fixedSubgroups32 && !useSubgroups) throw new RangeError("fixedSubgroups32 requires useSubgroups === true");
 	const sgHeader = useSubgroups ? "enable subgroups;\nrequires subgroup_id;\ndiagnostic(off, subgroup_uniformity);\n" : "";
 	const wgArrays = `var<workgroup> wgSum: array<f32, 32>;
 var<workgroup> wgMin: array<f32, 32>;
@@ -430,10 +439,12 @@ var<workgroup> wgFwht: array<vec4<f32>, 32>;
 var<workgroup> wgPackK: array<u32, 32>;
 var<workgroup> wgPackV: array<u32, 32>;
 var<workgroup> wgPackH: array<u32, 32>;`;
-	const wgDecl = useSubgroups ? `${wgArrays}\n${KV35_TREE_MAP_DECL}` : wgArrays;
+	const wgDecl = fixedSubgroups32 ? "" : useSubgroups ? `${wgArrays}\n${KV35_TREE_MAP_DECL}` : wgArrays;
 
 	const reduceSum = (varName: string, initVal: string) =>
-		useSubgroups
+		fixedSubgroups32
+			? `let ${varName} = subgroupAdd(${initVal});`
+			: useSubgroups
 			? `var ${varName}: f32;
 		if (kv35_mapped) {
 			${varName} = subgroupAdd(${initVal});
@@ -459,7 +470,24 @@ var<workgroup> wgPackH: array<u32, 32>;`;
 		workgroupBarrier();`;
 
 	const quantizeHalfBlock3Bit = (prefix: string, vecExpr: string) =>
-		useSubgroups
+		fixedSubgroups32
+			? `var ${prefix}Min = min(min(${vecExpr}.x, ${vecExpr}.y), min(${vecExpr}.z, ${vecExpr}.w));
+		var ${prefix}Max = max(max(${vecExpr}.x, ${vecExpr}.y), max(${vecExpr}.z, ${vecExpr}.w));
+		${prefix}Min = min(${prefix}Min, subgroupShuffleXor(${prefix}Min, 8u));
+		${prefix}Max = max(${prefix}Max, subgroupShuffleXor(${prefix}Max, 8u));
+		${prefix}Min = min(${prefix}Min, subgroupShuffleXor(${prefix}Min, 4u));
+		${prefix}Max = max(${prefix}Max, subgroupShuffleXor(${prefix}Max, 4u));
+		${prefix}Min = min(${prefix}Min, subgroupShuffleXor(${prefix}Min, 2u));
+		${prefix}Max = max(${prefix}Max, subgroupShuffleXor(${prefix}Max, 2u));
+		${prefix}Min = min(${prefix}Min, subgroupShuffleXor(${prefix}Min, 1u));
+		${prefix}Max = max(${prefix}Max, subgroupShuffleXor(${prefix}Max, 1u));
+		let ${prefix}Span = ${prefix}Max - ${prefix}Min;
+		let ${prefix}Meta = pack2x16float(vec2<f32>(${prefix}Span, ${prefix}Min));
+		let ${prefix}Sb = unpack2x16float(${prefix}Meta);
+		let ${prefix}InvSpan = select(0.0, 1.0 / ${prefix}Sb.x, ${prefix}Sb.x > 0.0);
+		let ${prefix}Norm = clamp((${vecExpr} - vec4<f32>(${prefix}Sb.y)) * ${prefix}InvSpan, vec4<f32>(0.0), vec4<f32>(1.0));
+		let ${prefix}Q = vec4<u32>(floor(${prefix}Norm * 7.0 + 0.5));`
+			: useSubgroups
 			? `var ${prefix}Meta: u32;
 		var ${prefix}Q: vec4<u32>;
 		if (kv35_mapped) {
@@ -544,7 +572,23 @@ var<workgroup> wgPackH: array<u32, 32>;`;
 		let ${prefix}Norm = clamp((${vecExpr} - vec4<f32>(${prefix}Sb.y)) * ${prefix}InvSpan, vec4<f32>(0.0), vec4<f32>(1.0));
 		let ${prefix}Q = vec4<u32>(floor(${prefix}Norm * 7.0 + 0.5));`;
 
-	const packWords = useSubgroups
+	const packWords = fixedSubgroups32
+		? `let kLo1 = subgroupShuffleXor(kLoByte, 1u);
+		let kLo2 = subgroupShuffleXor(kLoByte, 2u);
+		let kLo3 = subgroupShuffleXor(kLoByte, 3u);
+		let vLo1 = subgroupShuffleXor(vLoByte, 1u);
+		let vLo2 = subgroupShuffleXor(vLoByte, 2u);
+		let vLo3 = subgroupShuffleXor(vLoByte, 3u);
+		let h1 = subgroupShuffleXor(hiByte, 1u);
+		let h2 = subgroupShuffleXor(hiByte, 2u);
+		let h3 = subgroupShuffleXor(hiByte, 3u);
+		if ((lane & 3u) == 0u) {
+			let w = lane >> 2u;
+			StagedData[headSlot * ${KV35_DATA_WORDS_PER_SLOT}u + w] = kLoByte | (kLo1 << 8u) | (kLo2 << 16u) | (kLo3 << 24u);
+			StagedData[headSlot * ${KV35_DATA_WORDS_PER_SLOT}u + 8u + w] = vLoByte | (vLo1 << 8u) | (vLo2 << 16u) | (vLo3 << 24u);
+			StagedData[headSlot * ${KV35_DATA_WORDS_PER_SLOT}u + 16u + w] = hiByte | (h1 << 8u) | (h2 << 16u) | (h3 << 24u);
+		}`
+		: useSubgroups
 		? `if (kv35_mapped) {
 			let kLo1 = subgroupShuffleXor(kLoByte, 1u);
 			let kLo2 = subgroupShuffleXor(kLoByte, 2u);
@@ -665,14 +709,20 @@ ${TREE_META_UNIFORM_WGSL}
 	const loadRBase = split ? "p.rInOff4 + tok * (H * 4u) + h * 4u" : "inBase + (H + 2u * KV) * 32u + h * 4u";
 	const loadRBuf = split ? "qrIn" : "inAct";
 
+	const fwhtEmit = (varName: string) =>
+		fixedSubgroups32 ? emitFwht128(varName, true) : useSubgroups ? emitFwht128Guarded(varName) : emitFwht128(varName, false);
+	const prepMainArgs = fixedSubgroups32
+		? `@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_invocation_id) lane: u32`
+		: `@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${useSubgroups ? KV35_TREE_SG_PARAMS : ""}`;
+	const prepLaneInit = fixedSubgroups32 ? "" : `\tlet lane = lid.x;\n${useSubgroups ? kv35TreeMapVote("lane") : ""}`;
+
 	return /* wgsl */ `${sgHeader}${paramsAndBindings}
 ${wgDecl}
 ${KV35_SIGN_FWHT_WGSL}
 
 @compute @workgroup_size(32, 1, 1)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${useSubgroups ? KV35_TREE_SG_PARAMS : ""}) {
-	let lane = lid.x;
-${useSubgroups ? kv35TreeMapVote("lane") : ""}	let row = wg.x;
+fn main(${prepMainArgs}) {
+${prepLaneInit}	let row = wg.x;
 	let tok = wg.y;
 	if (p.numTokens == 0u || p.numTokens > 8u || tok >= p.numTokens || treeMeta.m2.x != p.numTokens || p.basePos > 0xfffffff7u) {
 		return;
@@ -695,7 +745,7 @@ ${inputBoundsCheck}
 		${reduceSum("ss", "dot(xv, xv)")}
 		let f = min(p.qkClip / (sqrt(ss) + 1e-6), 1.0);
 		var qRot = ((xv * f) * tau) * signK(lane);
-${useSubgroups ? emitFwht128Guarded("qRot") : emitFwht128("qRot", false)}
+${fwhtEmit("qRot")}
 		qOut[(tok * H + row) * 32u + lane] = qRot;
 		return;
 	}
@@ -708,14 +758,14 @@ ${useSubgroups ? emitFwht128Guarded("qRot") : emitFwht128("qRot", false)}
 		${reduceSum("ssK", "dot(xk, xk)")}
 		let fK = min(p.qkClip / (sqrt(ssK) + 1e-6), 1.0);
 		var rotK = (xk * fK) * signK(lane);
-${useSubgroups ? emitFwht128Guarded("rotK") : emitFwht128("rotK", false)}
+${fwhtEmit("rotK")}
 		${quantizeHalfBlock3Bit("k", "rotK")}
 
 		let xv = ${loadV};
 		${reduceSum("ssV", "dot(xv, xv)")}
 		let invRms = inverseSqrt(ssV / ${HEAD_DIM}.0 + p.rmsEps);
 		var rotV = (xv * invRms) * signV(lane);
-${useSubgroups ? emitFwht128Guarded("rotV") : emitFwht128("rotV", false)}
+${fwhtEmit("rotV")}
 		${quantizeHalfBlock3Bit("v", "rotV")}
 
 		let kLoByte = (kQ.x & 3u) | ((kQ.y & 3u) << 2u) | ((kQ.z & 3u) << 4u) | ((kQ.w & 3u) << 6u);
@@ -762,19 +812,24 @@ export function inklingTreeCommittedPartialKv35WGSL(
 	group: number,
 	subgroups?: number,
 	useSubgroups = true,
+	fixedSubgroups32 = false,
 ): string {
 	assertIntRange(group, 1, 8, "group");
+	if (typeof fixedSubgroups32 !== "boolean") throw new RangeError("fixedSubgroups32 must be a boolean");
+	if (fixedSubgroups32 && !useSubgroups) throw new RangeError("fixedSubgroups32 requires useSubgroups === true");
 	const SUBGROUPS = subgroups ?? defaultSubgroups(group);
 	assertIntRange(SUBGROUPS, 1, 8, "subgroups");
 	const rows = group * SUBGROUPS;
 	const statsBytes = 2 * Math.ceil(rows * 4 / 16) * 16;
-	const scratchBytes = useSubgroups ? 32 : SUBGROUPS * 32 * 4;
+	const scratchBytes = fixedSubgroups32 ? 0 : useSubgroups ? 32 : SUBGROUPS * 32 * 4;
 	if (rows * 32 * 16 + statsBytes + scratchBytes > 16384) {
 		throw new RangeError("KV35 tree committed partial exceeds 16 KB workgroup storage");
 	}
 	const G = range(group);
 	const sgHeader = useSubgroups ? "enable subgroups;\nrequires subgroup_id;\ndiagnostic(off, subgroup_uniformity);\n" : "";
-	const wgDotDecl = useSubgroups
+	const wgDotDecl = fixedSubgroups32
+		? ""
+		: useSubgroups
 		? KV35_TREE_MAP_DECL
 		: `var<workgroup> wgDot: array<f32, ${SUBGROUPS * 32}>;`;
 	// The guarded kernel can stage dots in the first group's output scratch before publishing any partials.
@@ -859,6 +914,7 @@ ${updateGroups}
 		}`;
 	};
 	const slotStep = (withBias: boolean) => {
+		if (fixedSubgroups32) return slotBody(withBias, true);
 		if (!useSubgroups) return slotBody(withBias, false);
 		const nest = (body: string) => body.split("\n").map((line) => (line.length ? `\t${line}` : line)).join("\n");
 		return `		if (kv35_mapped) {
@@ -867,6 +923,12 @@ ${nest(slotBody(withBias, true))}
 ${nest(slotBody(withBias, false))}
 		}`;
 	};
+	const committedMainArgs = fixedSubgroups32
+		? `@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_invocation_id) lane: u32, @builtin(subgroup_id) sg: u32`
+		: `@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${useSubgroups ? KV35_TREE_SG_PARAMS : ""}`;
+	const committedLaneInit = fixedSubgroups32
+		? ""
+		: `\tlet lane = lid.x;\n\tlet sg = lid.y;\n${useSubgroups ? kv35TreeMapVote("lane + sg * 32u") : ""}\tlet sgBase = sg * 32u;\n`;
 
 	return /* wgsl */ `${sgHeader}const LOG2E: f32 = ${LOG2E};
 const INV7: f32 = 0.14285714285714285;
@@ -896,11 +958,8 @@ fn decode3bit4(loByte: u32, hiNib: u32) -> vec4<f32> {
 }
 
 @compute @workgroup_size(32, ${SUBGROUPS}, 1)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${useSubgroups ? KV35_TREE_SG_PARAMS : ""}) {
-	let lane = lid.x;
-	let sg = lid.y;
-${useSubgroups ? kv35TreeMapVote("lane + sg * 32u") : ""}	let sgBase = sg * 32u;
-	let h = wg.x;
+fn main(${committedMainArgs}) {
+${committedLaneInit}	let h = wg.x;
 	let c = wg.y;
 	let tok = wg.z;
 	if (p.numQueries == 0u || p.numQueries > 8u || treeMeta.m2.x != p.numQueries || h >= p.kvHeads || tok >= p.numQueries) { return; }
@@ -968,10 +1027,14 @@ export function inklingTreeCommittedPartialKv35SharedWGSL(
 	queries: number,
 	group: number,
 	registerForm = false,
+	fixedSubgroups32 = false,
 ): string {
 	assertIntRange(queries, 1, DFLASH_TREE_MAX_WIDTH, "queries");
 	if (registerForm && queries !== 1) {
 		throw new RangeError("registerForm requires queries === 1");
+	}
+	if (typeof fixedSubgroups32 !== "boolean") {
+		throw new RangeError("fixedSubgroups32 must be a boolean");
 	}
 	const BLK = TREE_SHARED_BLOCK;
 	if (!Number.isInteger(group) || group < 1 || group * BLK > 32) {
@@ -980,6 +1043,340 @@ export function inklingTreeCommittedPartialKv35SharedWGSL(
 	const NV = group * BLK;
 	const J = range(BLK);
 	const GS = range(group);
+
+	if (fixedSubgroups32) {
+		// Fixed 32-lane subgroup path (mirroring Patch #14 in inkling-kv35-multi.ts): uses (subgroup_id,
+		// subgroup_invocation_id) directly, eliminating kv35_bad/flag, rs[queries*32] (-1,024 B workgroup storage at
+		// queries=8; 0 B total in registerForm), 3 startup barriers, and the workgroup fallback tree. Stages step 0/1
+		// of the exact same 5-stage butterfly per position j (0-ULP exact) to cut live dot/reduce registers from
+		// 40 -> 8 (sharedForm) or 3 (DFS + lazy-V registerForm).
+		const bFlags = `${NV > 16 ? "let b0 = (lane & 16u) != 0u; " : ""}${NV > 8 ? "let b1 = (lane & 8u) != 0u; " : ""}let b2 = (lane & 4u) != 0u; let b3 = (lane & 2u) != 0u; let b4 = (lane & 1u) != 0u;`;
+		const emitReduceR1 = (j: number, lines: string[]) => {
+			const p0 = `pd0_${j}`;
+			const p1 = group > 1 ? `pd1_${j}` : "0.0";
+			const p2 = group > 2 ? `pd2_${j}` : "0.0";
+			const p3 = group > 3 ? `pd3_${j}` : "0.0";
+			if (NV <= 16) {
+				lines.push(`\t\t\tlet r0a_${j} = ${p0} + subgroupShuffleXor(${p0}, 16u);`);
+				if (NV <= 8) {
+					lines.push(`\t\t\tlet r1_${j} = r0a_${j} + subgroupShuffleXor(r0a_${j}, 8u);`);
+				} else {
+					lines.push(`\t\t\tlet r0b_${j} = ${p1} + subgroupShuffleXor(${p1}, 16u);`);
+					lines.push(`\t\t\tlet r1_${j} = select(r0a_${j}, r0b_${j}, b1) + subgroupShuffleXor(select(r0b_${j}, r0a_${j}, b1), 8u);`);
+				}
+			} else {
+				lines.push(`\t\t\tlet r0a_${j} = select(${p0}, ${p2}, b0) + subgroupShuffleXor(select(${p2}, ${p0}, b0), 16u);`);
+				if (group === 3) {
+					lines.push(`\t\t\tlet r0b_${j} = select(${p1} + subgroupShuffleXor(${p1}, 16u), 0.0, b0);`);
+				} else {
+					lines.push(`\t\t\tlet r0b_${j} = select(${p1}, ${p3}, b0) + subgroupShuffleXor(select(${p3}, ${p1}, b0), 16u);`);
+				}
+				lines.push(`\t\t\tlet r1_${j} = select(r0a_${j}, r0b_${j}, b1) + subgroupShuffleXor(select(r0b_${j}, r0a_${j}, b1), 8u);`);
+			}
+		};
+
+		if (registerForm) {
+			const emitRegBlk = (withBias: boolean, interior: boolean) => {
+				const lines: string[] = [
+					`\t\t\tlet baseSp = select(bs, bs % p.ring, p.ring > 0u);`,
+					`\t\t\tlet noWrap = p.ring == 0u || (p.ring - baseSp >= ${BLK}u);`,
+					`\t\t\t${bFlags}`,
+				];
+				const emitRegR1 = (j: number) => {
+					lines.push(
+						`\t\t\tlet tp${j} = ${interior ? `bs + ${j}u` : `min(bs + ${j}u, t1 - 1u)`};`,
+						`\t\t\tlet sp${j} = select(select(tp${j}, tp${j} % p.ring, p.ring > 0u), baseSp + ${interior ? `${j}u` : `(tp${j} - bs)`}, noWrap);`,
+						`\t\t\tlet hs${j} = ((sp${j} >> 3u) * p.kvHeads + h) * 8u + (sp${j} & 7u);`,
+						`\t\t\tlet mt${j} = KVMeta[hs${j}];`,
+						`\t\t\tlet kSb${j} = unpack2x16float(select(mt${j}.x, mt${j}.y, grp1));`,
+						`\t\t\tlet bw${j} = hs${j} * ${KV35_DATA_WORDS_PER_SLOT}u + wordInQuad;`,
+						`\t\t\tlet kLo${j} = (KVData[bw${j}] >> byteShift) & 0xffu;`,
+						`\t\t\tlet hi${j} = (KVData[bw${j} + 16u] >> byteShift) & 0xffu;`,
+						`\t\t\tlet kr${j} = fma(decode3bit4(kLo${j}, hi${j} & 15u), vec4<f32>(kSb${j}.x * INV7), vec4<f32>(kSb${j}.y));`,
+					);
+					if (withBias) {
+						lines.push(
+							`\t\t\tvar rb${j} = 0.0;`,
+							`\t\t\t{ let dist${j} = qPos - tp${j}; if (dist${j} < p.relExtent && (p.window == 0u || dist${j} < p.window) && lane < ${D_REL}u) { rb${j} = RelTable[dist${j} * ${D_REL}u + lane]; } }`,
+						);
+						for (const g of GS) lines.push(`\t\t\tlet pd${g}_${j} = dot(q${g}, kr${j}) + rq${g} * rb${j};`);
+					} else {
+						for (const g of GS) lines.push(`\t\t\tlet pd${g}_${j} = dot(q${g}, kr${j});`);
+					}
+					emitReduceR1(j, lines);
+				};
+				const emitRegR2 = (k: number) => {
+					emitRegR1(k);
+					emitRegR1(k + 4);
+					lines.push(`\t\t\tlet r2_${k} = select(r1_${k}, r1_${k + 4}, b2) + subgroupShuffleXor(select(r1_${k + 4}, r1_${k}, b2), 4u);`);
+				};
+				emitRegR2(0);
+				emitRegR2(2);
+				lines.push(`\t\t\tlet r3_0 = select(r2_0, r2_2, b3) + subgroupShuffleXor(select(r2_2, r2_0, b3), 2u);`);
+				emitRegR2(1);
+				emitRegR2(3);
+				lines.push(`\t\t\tlet r3_1 = select(r2_1, r2_3, b3) + subgroupShuffleXor(select(r2_3, r2_1, b3), 2u);`);
+				lines.push(`\t\t\tlet r4_0 = select(r3_0, r3_1, b4) + subgroupShuffleXor(select(r3_1, r3_0, b4), 1u);`);
+				lines.push(
+					interior
+						? `\t\t\tlet valid = lane < ${NV}u;`
+						: `\t\t\tlet posLane = min(bs + jj, t1 - 1u);\n\t\t\tlet valid = lane < ${NV}u && (bs + jj) < t1 && (p.window == 0u || (qPos - posLane) < p.window);`,
+				);
+				lines.push(`\t\t\tlet s = select(-1e30, r4_0, valid);`);
+				lines.push(`\t\t\tvar bm = s; bm = max(bm, subgroupShuffleXor(bm, 1u)); bm = max(bm, subgroupShuffleXor(bm, 2u)); bm = max(bm, subgroupShuffleXor(bm, 4u));`);
+				for (const g of GS) lines.push(`\t\t\tlet mn${g} = max(m${g}, subgroupShuffle(bm, ${g * BLK}u)); let corr${g} = exp2(m${g} - mn${g});`);
+				lines.push(`\t\t\tvar mnLane = mn0;`);
+				for (const g of GS.slice(1)) lines.push(`\t\t\tmnLane = select(mnLane, mn${g}, gg == ${g}u);`);
+				lines.push(`\t\t\tlet w = select(0.0, exp2(s - mnLane), valid);`);
+				for (const g of GS) lines.push(`\t\t\to${g} = o${g} * corr${g}; l${g} = l${g} * corr${g}; m${g} = mn${g};`);
+				for (const j of J) {
+					lines.push(
+						`\t\t\t{ let vSb = unpack2x16float(select(mt${j}.z, mt${j}.w, grp1)); let vLo = (KVData[bw${j} + 8u] >> byteShift) & 0xffu; let vr = fma(decode3bit4(vLo, hi${j} >> 4u), vec4<f32>(vSb.x * INV7), vec4<f32>(vSb.y)); ${GS.map((g) => `{ let wj = subgroupShuffle(w, ${g * BLK + j}u); o${g} = o${g} + wj * vr; l${g} = l${g} + wj; }`).join(" ")} }`,
+					);
+				}
+				return lines.join("\n");
+			};
+			return /* wgsl */ `enable subgroups;
+requires subgroup_id;
+diagnostic(off, subgroup_uniformity);
+const LOG2E: f32 = ${LOG2E};
+const INV7: f32 = 0.14285714285714285;
+${KV35_TREE_ATTN_PARAMS_WGSL}
+${TREE_META_UNIFORM_WGSL}
+@group(0) @binding(1) var<storage, read> Q: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> KVData: array<u32>;
+@group(0) @binding(3) var<storage, read> KVMeta: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read_write> Pm: array<f32>;
+@group(0) @binding(5) var<storage, read_write> Pl: array<f32>;
+@group(0) @binding(6) var<storage, read_write> Po: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> R: array<f32>;
+@group(0) @binding(8) var<storage, read> RelTable: array<f32>;
+@group(0) @binding(9) var<uniform> treeMeta: TreeMetaUniform;
+
+fn decode3bit4(loByte: u32, hiNib: u32) -> vec4<f32> {
+	let c0 = (loByte & 3u) | ((hiNib & 1u) << 2u);
+	let c1 = ((loByte >> 2u) & 3u) | ((hiNib & 2u) << 1u);
+	let c2 = ((loByte >> 4u) & 3u) | (hiNib & 4u);
+	let c3 = ((loByte >> 6u) & 3u) | ((hiNib & 8u) >> 1u);
+	return vec4<f32>(f32(c0), f32(c1), f32(c2), f32(c3));
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn main(
+	@builtin(workgroup_id) wg: vec3<u32>,
+	@builtin(subgroup_invocation_id) lane: u32,
+) {
+	let h = wg.x;
+	let c = wg.y;
+	let tok = wg.z;
+	if (p.numQueries == 0u || p.numQueries > 8u || treeMeta.m2.x != p.numQueries || h >= p.kvHeads || tok >= p.numQueries) { return; }
+	if (p.chunks < 2u || c >= p.chunks - 1u || p.chunkSize == 0u || p.basePos == 0u || p.basePos > 0xfffffff7u) { return; }
+	if (p.ring > 0u && (p.ring < 8u || (p.ring % 8u) != 0u || p.ring < p.window || p.ring < p.basePos - p.start)) { return; }
+	let numH = p.kvHeads * ${group}u;
+	let grp1 = lane >= 16u;
+	let wordInQuad = lane >> 2u;
+	let byteShift = (lane & 3u) * 8u;
+	let qDepth = (treeMetaWord(treeMeta, tok) >> 20u) & 7u;
+	let qPos = p.basePos + qDepth;
+	let qScale2 = p.scale * LOG2E;
+${GS.map(
+	(g) => `	let qRow_${g} = tok * numH + h * ${group}u + ${g}u;
+	let q${g} = Q[qRow_${g} * 32u + lane] * qScale2;
+	var rq${g} = 0.0;
+	if (lane < ${D_REL}u) { rq${g} = R[qRow_${g} * ${D_REL}u + lane] * LOG2E; }
+	var m${g} = -1e30; var l${g} = 0.0; var o${g} = vec4<f32>(0.0);`,
+).join("\n")}
+	let t0 = p.start + c * p.chunkSize;
+	let t1 = min(t0 + p.chunkSize, p.basePos);
+	let jj = lane & ${BLK - 1}u;
+	let gg = lane >> 3u;
+	if (t0 < t1) {
+		let chunkHasBias = p.relExtent > 0u && (qPos - (t1 - 1u)) < p.relExtent;
+		let isInterior = !chunkHasBias && (((t1 - t0) & ${BLK - 1}u) == 0u) && (p.window == 0u || (qPos - t0) < p.window);
+		if (isInterior) {
+			for (var bs = t0; bs < t1; bs += ${BLK}u) {
+${emitRegBlk(false, true)}
+			}
+		} else {
+			for (var bs = t0; bs < t1; bs += ${BLK}u) {
+				let lastPos = min(bs + ${BLK - 1}u, t1 - 1u);
+				if (!chunkHasBias || (qPos - lastPos) >= p.relExtent) {
+${emitRegBlk(false, false)}
+				} else {
+${emitRegBlk(true, false)}
+				}
+			}
+		}
+	}
+${GS.map(
+	(g) => `	{
+		let outRow = (tok * numH + h * ${group}u + ${g}u) * p.chunks + c;
+		Po[outRow * 32u + lane] = o${g};
+		if (lane == 0u) { Pm[outRow] = m${g}; Pl[outRow] = l${g}; }
+	}`,
+).join("\n")}
+}`;
+		}
+
+		// Shared-KV form with fixed 32-lane subgroups (workgroup storage = 8,192 B: kT[256] + vT[256]).
+		const loadSharedFsg = (interior: boolean) => `			let baseSp = select(bs, bs % p.ring, p.ring > 0u);
+			let noWrap = p.ring == 0u || (p.ring - baseSp >= ${BLK}u);
+			for (var j = sg; j < ${BLK}u; j += NQ) {
+				let tp = ${interior ? "bs + j" : "min(bs + j, t1 - 1u)"};
+				let sp = select(select(tp, tp % p.ring, p.ring > 0u), baseSp + ${interior ? "j" : "(tp - bs)"}, noWrap);
+				let hs = ((sp >> 3u) * p.kvHeads + h) * 8u + (sp & 7u);
+				let mt = KVMeta[hs];
+				let kSb = unpack2x16float(select(mt.x, mt.y, grp1));
+				let vSb = unpack2x16float(select(mt.z, mt.w, grp1));
+				let bw = hs * ${KV35_DATA_WORDS_PER_SLOT}u + wordInQuad;
+				let kLo = (KVData[bw] >> byteShift) & 0xffu;
+				let vLo = (KVData[bw + 8u] >> byteShift) & 0xffu;
+				let hi = (KVData[bw + 16u] >> byteShift) & 0xffu;
+				kT[j * 32u + lane] = fma(decode3bit4(kLo, hi & 15u), vec4<f32>(kSb.x * INV7), vec4<f32>(kSb.y));
+				vT[j * 32u + lane] = fma(decode3bit4(vLo, hi >> 4u), vec4<f32>(vSb.x * INV7), vec4<f32>(vSb.y));
+			}
+			workgroupBarrier();`;
+
+		const emitSharedFsgBlock = (withBias: boolean, fullValid: boolean) => {
+			const lines: string[] = [`\t\t\t${bFlags}`];
+			for (const j of J) {
+				lines.push(`\t\t\tlet k${j} = kT[${j * 32}u + lane];`);
+				if (withBias) {
+					lines.push(
+						`\t\t\tvar rb${j} = 0.0;`,
+						`\t\t\t{ let tj${j} = min(bs + ${j}u, t1 - 1u); let dist${j} = qPos - tj${j}; if (dist${j} < p.relExtent && (p.window == 0u || dist${j} < p.window) && lane < ${D_REL}u) { rb${j} = RelTable[dist${j} * ${D_REL}u + lane]; } }`,
+					);
+					for (const g of GS) lines.push(`\t\t\tlet pd${g}_${j} = dot(q${g}, k${j}) + rq${g} * rb${j};`);
+				} else {
+					for (const g of GS) lines.push(`\t\t\tlet pd${g}_${j} = dot(q${g}, k${j});`);
+				}
+				emitReduceR1(j, lines);
+			}
+			for (let k = 0; k < 4; k++) {
+				lines.push(`\t\t\tlet r2_${k} = select(r1_${k}, r1_${k + 4}, b2) + subgroupShuffleXor(select(r1_${k + 4}, r1_${k}, b2), 4u);`);
+			}
+			lines.push(`\t\t\tlet r3_0 = select(r2_0, r2_2, b3) + subgroupShuffleXor(select(r2_2, r2_0, b3), 2u);`);
+			lines.push(`\t\t\tlet r3_1 = select(r2_1, r2_3, b3) + subgroupShuffleXor(select(r2_3, r2_1, b3), 2u);`);
+			lines.push(`\t\t\tlet r4_0 = select(r3_0, r3_1, b4) + subgroupShuffleXor(select(r3_1, r3_0, b4), 1u);`);
+			lines.push(
+				fullValid
+					? `\t\t\tlet valid = lane < ${NV}u;`
+					: `\t\t\tlet posLane = min(bs + jj, t1 - 1u);\n\t\t\tlet valid = lane < ${NV}u && (bs + jj) < t1 && (p.window == 0u || (qPos - posLane) < p.window);`,
+			);
+			lines.push(`\t\t\tlet s = select(-1e30, r4_0, valid);`);
+			lines.push(`\t\t\tvar bm = s; bm = max(bm, subgroupShuffleXor(bm, 1u)); bm = max(bm, subgroupShuffleXor(bm, 2u)); bm = max(bm, subgroupShuffleXor(bm, 4u));`);
+			for (const g of GS) lines.push(`\t\t\tlet mn${g} = max(m${g}, subgroupShuffle(bm, ${g * BLK}u)); let corr${g} = exp2(m${g} - mn${g});`);
+			lines.push(`\t\t\tvar mnLane = mn0;`);
+			for (const g of GS.slice(1)) lines.push(`\t\t\tmnLane = select(mnLane, mn${g}, gg == ${g}u);`);
+			lines.push(`\t\t\tlet w = select(0.0, exp2(s - mnLane), valid);`);
+			for (const g of GS) lines.push(`\t\t\to${g} = o${g} * corr${g}; l${g} = l${g} * corr${g};`);
+			if (group === 1) {
+				for (const j of J) lines.push(`\t\t\t{ let wj = subgroupShuffle(w, ${j}u); o0 = o0 + wj * vT[${j * 32}u + lane]; l0 = l0 + wj; }`);
+			} else {
+				for (const j of J) {
+					lines.push(`\t\t\t{ let vj = vT[${j * 32}u + lane]; ${GS.map((g) => `{ let wj = subgroupShuffle(w, ${g * BLK + j}u); o${g} = o${g} + wj * vj; l${g} = l${g} + wj; }`).join(" ")} }`);
+				}
+			}
+			for (const g of GS) lines.push(`\t\t\tm${g} = mn${g};`);
+			return lines.join("\n");
+		};
+
+		return /* wgsl */ `enable subgroups;
+requires subgroup_id;
+diagnostic(off, subgroup_uniformity);
+const LOG2E: f32 = ${LOG2E};
+const INV7: f32 = 0.14285714285714285;
+const NQ: u32 = ${queries}u;
+${KV35_TREE_ATTN_PARAMS_WGSL}
+${TREE_META_UNIFORM_WGSL}
+@group(0) @binding(1) var<storage, read> Q: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> KVData: array<u32>;
+@group(0) @binding(3) var<storage, read> KVMeta: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read_write> Pm: array<f32>;
+@group(0) @binding(5) var<storage, read_write> Pl: array<f32>;
+@group(0) @binding(6) var<storage, read_write> Po: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> R: array<f32>;
+@group(0) @binding(8) var<storage, read> RelTable: array<f32>;
+@group(0) @binding(9) var<uniform> treeMeta: TreeMetaUniform;
+var<workgroup> kT: array<vec4<f32>, ${BLK * 32}>;
+var<workgroup> vT: array<vec4<f32>, ${BLK * 32}>;
+
+fn decode3bit4(loByte: u32, hiNib: u32) -> vec4<f32> {
+	let c0 = (loByte & 3u) | ((hiNib & 1u) << 2u);
+	let c1 = ((loByte >> 2u) & 3u) | ((hiNib & 2u) << 1u);
+	let c2 = ((loByte >> 4u) & 3u) | (hiNib & 4u);
+	let c3 = ((loByte >> 6u) & 3u) | ((hiNib & 8u) >> 1u);
+	return vec4<f32>(f32(c0), f32(c1), f32(c2), f32(c3));
+}
+
+@compute @workgroup_size(${32 * queries}, 1, 1)
+fn main(
+	@builtin(workgroup_id) wg: vec3<u32>,
+	@builtin(subgroup_invocation_id) lane: u32,
+	@builtin(subgroup_id) sg: u32,
+) {
+	let h = wg.x;
+	let c = wg.y;
+	if (p.numQueries == 0u || p.numQueries > 8u || treeMeta.m2.x != p.numQueries || h >= p.kvHeads) { return; }
+	if (p.chunks < 2u || c >= p.chunks - 1u || p.chunkSize == 0u || p.basePos == 0u || p.basePos > 0xfffffff7u) { return; }
+	if (p.ring > 0u && (p.ring < 8u || (p.ring % 8u) != 0u || p.ring < p.window || p.ring < p.basePos - p.start)) { return; }
+	let tok = wg.z * NQ + sg;
+	let qLive = tok < p.numQueries;
+	let tokC = min(tok, p.numQueries - 1u);
+	let numH = p.kvHeads * ${group}u;
+	let grp1 = lane >= 16u;
+	let wordInQuad = lane >> 2u;
+	let byteShift = (lane & 3u) * 8u;
+	let qDepth = (treeMetaWord(treeMeta, tokC) >> 20u) & 7u;
+	let qPos = p.basePos + qDepth;
+	let qScale2 = p.scale * LOG2E;
+${GS.map(
+	(g) => `	let qRow_${g} = tokC * numH + h * ${group}u + ${g}u;
+	let q${g} = Q[qRow_${g} * 32u + lane] * qScale2;
+	var rq${g} = 0.0;
+	if (lane < ${D_REL}u) { rq${g} = R[qRow_${g} * ${D_REL}u + lane] * LOG2E; }
+	var m${g} = -1e30; var l${g} = 0.0; var o${g} = vec4<f32>(0.0);`,
+).join("\n")}
+	let t0 = p.start + c * p.chunkSize;
+	let t1 = min(t0 + p.chunkSize, p.basePos);
+	let jj = lane & ${BLK - 1}u;
+	let gg = lane >> 3u;
+	if (t0 < t1) {
+		let chunkHasBias = p.relExtent > 0u && (p.basePos - (t1 - 1u)) < p.relExtent;
+		let allLive = (p.numQueries / NQ) > wg.z;
+		let fullInterior = !chunkHasBias && allLive && (((t1 - t0) & ${BLK - 1}u) == 0u) && (p.window == 0u || (p.basePos + 7u - t0) < p.window);
+		if (fullInterior) {
+			for (var bs = t0; bs < t1; bs += ${BLK}u) {
+${loadSharedFsg(true)}
+${emitSharedFsgBlock(false, true)}
+				workgroupBarrier();
+			}
+		} else {
+			for (var bs = t0; bs < t1; bs += ${BLK}u) {
+${loadSharedFsg(false)}
+				if (qLive) {
+					let lastPos = min(bs + ${BLK - 1}u, t1 - 1u);
+					if (!chunkHasBias || (qPos - lastPos) >= p.relExtent) {
+${emitSharedFsgBlock(false, false)}
+					} else {
+${emitSharedFsgBlock(true, false)}
+					}
+				}
+				workgroupBarrier();
+			}
+		}
+	}
+	if (qLive) {
+${GS.map(
+	(g) => `		{
+			let outRow = (tok * numH + h * ${group}u + ${g}u) * p.chunks + c;
+			Po[outRow * 32u + lane] = o${g};
+			if (lane == 0u) { Pm[outRow] = m${g}; Pl[outRow] = l${g}; }
+		}`,
+).join("\n")}
+	}
+}`;
+	}
 
 	// 31-shuffle butterfly reduce-scatter: lane L ends with the 32-lane sum for (g = L >> 3, j = L & 7).
 	// When NV <= half (G=2 -> step 0, G=1 -> steps 0..1), the upper half is identically 0 and lanes >= NV are masked
@@ -1323,8 +1720,10 @@ ${GS.map(
  *    Writes chunk index `c = p.chunks - 1` (works when basePos == 0 too!).
  *    Storage buffers: 8. Uniform buffers: 2 (`p` + `treeMeta`). Dispatch: (numHeads, W, 1), @workgroup_size(32).
  */
-export function inklingTreeStagedPartialKv35WGSL(group: number, useSubgroups = true): string {
+export function inklingTreeStagedPartialKv35WGSL(group: number, useSubgroups = true, fixedSubgroups32 = false): string {
 	assertIntRange(group, 1, 8, "group");
+	if (typeof fixedSubgroups32 !== "boolean") throw new RangeError("fixedSubgroups32 must be a boolean");
+	if (fixedSubgroups32 && !useSubgroups) throw new RangeError("fixedSubgroups32 requires useSubgroups === true");
 	const sgHeader = useSubgroups ? "enable subgroups;\nrequires subgroup_id;\ndiagnostic(off, subgroup_uniformity);\n" : "";
 	const laneSumFn = `var<workgroup> wgRed: array<f32, 32>;
 fn laneSum(lane: u32, val: f32) -> f32 {
@@ -1339,7 +1738,11 @@ fn laneSum(lane: u32, val: f32) -> f32 {
 	workgroupBarrier();
 	return total;
 }`;
-	const wgRedDecl = useSubgroups ? `${laneSumFn}\n${KV35_TREE_MAP_DECL}` : laneSumFn;
+	const wgRedDecl = fixedSubgroups32 ? "" : useSubgroups ? `${laneSumFn}\n${KV35_TREE_MAP_DECL}` : laneSumFn;
+	const stagedMainArgs = fixedSubgroups32
+		? `@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_invocation_id) lane: u32`
+		: `@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${useSubgroups ? KV35_TREE_SG_PARAMS : ""}`;
+	const stagedLaneInit = fixedSubgroups32 ? "" : `\tlet lane = lid.x;\n${useSubgroups ? kv35TreeMapVote("lane") : ""}`;
 
 	return /* wgsl */ `${sgHeader}const LOG2E: f32 = ${LOG2E};
 const INV7: f32 = 0.14285714285714285;
@@ -1365,15 +1768,14 @@ fn decode3bit4(loByte: u32, hiNib: u32) -> vec4<f32> {
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${useSubgroups ? KV35_TREE_SG_PARAMS : ""}) {
+fn main(${stagedMainArgs}) {
 	let head = wg.x;
 	let tok = wg.y;
 	let numH = p.kvHeads * ${group}u;
 	if (p.numQueries == 0u || p.numQueries > 8u || p.chunks == 0u || treeMeta.m2.x != p.numQueries || head >= numH || tok >= p.numQueries) {
 		return;
 	}
-	let lane = lid.x;
-${useSubgroups ? kv35TreeMapVote("lane") : ""}	let kvH = head / ${group}u;
+${stagedLaneInit}	let kvH = head / ${group}u;
 	let grp1 = lane >= 16u;
 	let wordInQuad = lane >> 2u;
 	let byteShift = (lane & 3u) * 8u;
@@ -1412,7 +1814,9 @@ ${useSubgroups ? kv35TreeMapVote("lane") : ""}	let kvH = head / ${group}u;
 		if (p.relExtent > 0u && dist < p.relExtent && lane < ${D_REL}u) {
 			relTerm = rq * RelTable[dist * ${D_REL}u + lane];
 		}
-${useSubgroups
+${fixedSubgroups32
+			? `		let s = subgroupAdd(dot(q, k) + relTerm);`
+			: useSubgroups
 			? `		var s: f32;
 		if (kv35_mapped) {
 			s = subgroupAdd(dot(q, k) + relTerm);
@@ -1439,12 +1843,20 @@ ${useSubgroups
  *    Combines chunks 0..p.chunks-1 (committed + staged) for every (head, tok) in ONE dispatch.
  *    Storage buffers: 6. Uniform buffers: 2 (`p` + `treeMeta`). Dispatch: (numHeads, W, 1), @workgroup_size(32).
  */
-export function inklingTreeCombineKv35WGSL(group: number, useSubgroups = true): string {
+export function inklingTreeCombineKv35WGSL(group: number, useSubgroups = true, fixedSubgroups32 = false): string {
 	assertIntRange(group, 1, 8, "group");
+	if (typeof fixedSubgroups32 !== "boolean") throw new RangeError("fixedSubgroups32 must be a boolean");
+	if (fixedSubgroups32 && !useSubgroups) throw new RangeError("fixedSubgroups32 requires useSubgroups === true");
 	const sgHeader = useSubgroups ? "enable subgroups;\nrequires subgroup_id;\ndiagnostic(off, subgroup_uniformity);\n" : "";
-	const wgDecl = useSubgroups
+	const wgDecl = fixedSubgroups32
+		? ""
+		: useSubgroups
 		? `var<workgroup> wgFwht: array<vec4<f32>, 32>;\n${KV35_TREE_MAP_DECL}`
 		: "var<workgroup> wgFwht: array<vec4<f32>, 32>;";
+	const combineMainArgs = fixedSubgroups32
+		? `@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_invocation_id) lane: u32`
+		: `@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${useSubgroups ? KV35_TREE_SG_PARAMS : ""}`;
+	const combineLaneInit = fixedSubgroups32 ? "" : `\tlet lane = lid.x;\n${useSubgroups ? kv35TreeMapVote("lane") : ""}`;
 	return /* wgsl */ `${sgHeader}const LOG2E: f32 = ${LOG2E};
 ${KV35_TREE_ATTN_PARAMS_WGSL}
 ${TREE_META_UNIFORM_WGSL}
@@ -1464,9 +1876,8 @@ fn sigmoid4(x: vec4<f32>) -> vec4<f32> {
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${useSubgroups ? KV35_TREE_SG_PARAMS : ""}) {
-	let lane = lid.x;
-${useSubgroups ? kv35TreeMapVote("lane") : ""}	let head = wg.x;
+fn main(${combineMainArgs}) {
+${combineLaneInit}	let head = wg.x;
 	let tok = wg.y;
 	let numH = p.kvHeads * ${group}u;
 	if (p.numQueries == 0u || p.numQueries > 8u || p.chunks == 0u || treeMeta.m2.x != p.numQueries || head >= numH || tok >= p.numQueries) {
@@ -1491,7 +1902,7 @@ ${useSubgroups ? kv35TreeMapVote("lane") : ""}	let head = wg.x;
 		O += w * Po[(base + c) * 32u + lane];
 	}
 	var res = O / L;
-${useSubgroups ? emitFwht128Guarded("res") : emitFwht128("res", false)}
+${fixedSubgroups32 ? emitFwht128("res", true) : useSubgroups ? emitFwht128Guarded("res") : emitFwht128("res", false)}
 	res = res * signV(lane);
 	if (useGate) {
 		res = res * sigmoid4(Gate[qRow * 32u + lane]);
@@ -1603,6 +2014,7 @@ export interface InklingKv35TreePipelines {
 	/** 8-subgroup parallel split-K tree combine; null whenever `sharedCommittedPartials` is null. */
 	parallelCombine: GPUComputePipeline | null;
 	usesSubgroups: boolean;
+	readonly usesFixedSubgroups32?: boolean;
 }
 
 export function deviceSupportsExactSg32(device: GPUDevice): boolean {
@@ -1614,12 +2026,17 @@ export function deviceSupportsExactSg32(device: GPUDevice): boolean {
 export function createInklingKv35TreePipelines(
 	device: GPUDevice,
 	group: number,
-	opts: { subgroups?: number; useSubgroups?: boolean; shared?: boolean } = {},
+	opts: { subgroups?: number; useSubgroups?: boolean; shared?: boolean; fixedSubgroups32?: boolean } = {},
 ): InklingKv35TreePipelines {
+	if (opts.fixedSubgroups32 !== undefined && typeof opts.fixedSubgroups32 !== "boolean") {
+		throw new RangeError("fixedSubgroups32 must be a boolean");
+	}
 	const hasSgId = kv35TreeSubgroupIdPresent();
 	const useSg = opts.useSubgroups === false ? false : deviceSupportsExactSg32(device) && hasSgId;
 	const withShared =
 		opts.shared === true && useSg && hasSgId && Number.isInteger(group) && group >= 1 && group * TREE_SHARED_BLOCK <= 32;
+	const usesFixedSubgroups32 = opts.fixedSubgroups32 === false ? false : useSg;
+	const sgTag = usesFixedSubgroups32 ? "fsg32" : useSg ? "sg" : "wg";
 	const mk = (label: string, code: string) =>
 		device.createComputePipeline({
 			label,
@@ -1627,29 +2044,33 @@ export function createInklingKv35TreePipelines(
 			compute: { module: device.createShaderModule({ label, code }), entryPoint: "main" },
 		});
 	return {
-		prep: mk(`kv35_tree_prep_${useSg ? "sg" : "wg"}`, inklingTreePrepKv35WGSL(useSg)),
-		prepSplit: mk(`kv35_tree_prep_split_${useSg ? "sg" : "wg"}`, inklingTreePrepKv35SplitWGSL(useSg)),
+		prep: mk(`kv35_tree_prep_${sgTag}`, inklingTreePrepKv35WGSL(useSg, usesFixedSubgroups32)),
+		prepSplit: mk(`kv35_tree_prep_split_${sgTag}`, inklingTreePrepKv35SplitWGSL(useSg, usesFixedSubgroups32)),
 		committedPartial: mk(
-			`kv35_tree_committed_g${group}_${useSg ? "sg" : "wg"}`,
-			inklingTreeCommittedPartialKv35WGSL(group, opts.subgroups, useSg),
+			`kv35_tree_committed_g${group}_${sgTag}`,
+			inklingTreeCommittedPartialKv35WGSL(group, opts.subgroups, useSg, usesFixedSubgroups32),
 		),
 		sharedCommittedPartials: withShared
-			? Array.from({ length: DFLASH_TREE_MAX_WIDTH }, (_, i) =>
-					mk(
-						`kv35_tree_committed_shared_w${i + 1}_g${group}`,
-						inklingTreeCommittedPartialKv35SharedWGSL(i + 1, group, i === 0),
-					),
-				)
+			? Array.from({ length: DFLASH_TREE_MAX_WIDTH }, (_, i) => {
+				// On Metal the G=1 register path rounds some values differently.
+				// Keep the guarded shader for that shape until it matches exactly.
+				const fixed = usesFixedSubgroups32 && !(group === 1 && i === 0);
+				return mk(
+					`kv35_tree_committed_shared_w${i + 1}_g${group}${fixed ? "_fsg32" : ""}`,
+					inklingTreeCommittedPartialKv35SharedWGSL(i + 1, group, i === 0, fixed),
+				);
+			})
 			: null,
 		stagedPartial: mk(
-			`kv35_tree_staged_g${group}_${useSg ? "sg" : "wg"}`,
-			inklingTreeStagedPartialKv35WGSL(group, useSg),
+			`kv35_tree_staged_g${group}_${sgTag}`,
+			inklingTreeStagedPartialKv35WGSL(group, useSg, usesFixedSubgroups32),
 		),
-		combine: mk(`kv35_tree_combine_g${group}_${useSg ? "sg" : "wg"}`, inklingTreeCombineKv35WGSL(group, useSg)),
+		combine: mk(`kv35_tree_combine_g${group}_${sgTag}`, inklingTreeCombineKv35WGSL(group, useSg, usesFixedSubgroups32)),
 		parallelCombine: withShared
 			? mk(`kv35_tree_combine_parallel_g${group}`, inklingTreeCombineKv35ParallelWGSL(group, 8))
 			: null,
 		usesSubgroups: useSg,
+		usesFixedSubgroups32,
 	};
 }
 

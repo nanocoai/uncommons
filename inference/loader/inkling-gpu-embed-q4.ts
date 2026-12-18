@@ -18,6 +18,7 @@
 // top-1 no more than +-1 BF16-ulp jitter does, because embed_norm follows the lookup.
 
 import { DENSE_QUANT_GROUP, denseQuantBufferSizes, denseQuantizeDispatch, denseQuantizeParams, QUANTIZE_BF16_TO_Q4_G64_WGSL } from "../webgpu/inkling-dense-quant.ts";
+import type { CpuEmbedLookupTable } from "./inkling-cpu-embed.ts";
 
 export interface Q4EmbedTable {
 	readonly vocab: number;
@@ -89,26 +90,105 @@ export async function buildQ4EmbedTable(
 	const label = opts.label ?? "inkling_q4_embed";
 	const allocated: GPUBuffer[] = [];
 	const temporary: GPUBuffer[] = [];
+	const destroyBuffers = (buffers: readonly GPUBuffer[]): void => {
+		for (const buffer of buffers) {
+			try {
+				buffer.destroy();
+			} catch {
+				// Best-effort GPU buffer teardown; never skip remaining buffers or mask primary errors.
+			}
+		}
+	};
+	const awaitWithAbort = <T>(promise: Promise<T>, abortSignal?: AbortSignal): Promise<T> => {
+		if (!abortSignal) return promise;
+		if (abortSignal.aborted) {
+			promise.catch(() => {});
+			return Promise.reject(abortSignal.reason);
+		}
+		return new Promise<T>((resolve, reject) => {
+			let settled = false;
+			const onAbort = () => {
+				if (settled) return;
+				settled = true;
+				promise.catch(() => {});
+				reject(abortSignal.reason);
+			};
+			abortSignal.addEventListener("abort", onAbort, { once: true });
+			promise.then(
+				(value) => {
+					if (settled) return;
+					settled = true;
+					abortSignal.removeEventListener("abort", onAbort);
+					resolve(value);
+				},
+				(err) => {
+					if (settled) return;
+					settled = true;
+					abortSignal.removeEventListener("abort", onAbort);
+					reject(err);
+				},
+			);
+		});
+	};
+	const hasErrorScopes =
+		typeof device.pushErrorScope === "function" && typeof device.popErrorScope === "function";
+	const pushDualScopes = (): boolean => {
+		if (!hasErrorScopes) return false;
+		device.pushErrorScope("out-of-memory");
+		try {
+			device.pushErrorScope("validation");
+		} catch (err) {
+			try {
+				device.popErrorScope().catch(() => {});
+			} catch {
+				// Best-effort outer scope cleanup.
+			}
+			throw err;
+		}
+		return true;
+	};
+	const popDualScopes = (): {
+		validation: Promise<GPUError | null> | null;
+		oom: Promise<GPUError | null> | null;
+		hasPopError: boolean;
+		popError: unknown;
+	} => {
+		let validation: Promise<GPUError | null> | null = null;
+		let oom: Promise<GPUError | null> | null = null;
+		let hasPopError = false;
+		let popError: unknown = undefined;
+		try {
+			validation = device.popErrorScope();
+			validation.catch(() => {});
+		} catch (err) {
+			hasPopError = true;
+			popError = err;
+		}
+		try {
+			oom = device.popErrorScope();
+			oom.catch(() => {});
+		} catch (err) {
+			if (!hasPopError) {
+				hasPopError = true;
+				popError = err;
+			}
+		}
+		return { validation, oom, hasPopError, popError };
+	};
 	const allocate = (descriptor: GPUBufferDescriptor, buffers = allocated): GPUBuffer => {
 		const buffer = device.createBuffer(descriptor);
 		buffers.push(buffer);
 		return buffer;
 	};
 	try {
-		const hasErrorScopes =
-			typeof device.pushErrorScope === "function" && typeof device.popErrorScope === "function";
-		if (hasErrorScopes) {
-			device.pushErrorScope("out-of-memory");
-			device.pushErrorScope("validation");
-		}
+		const allocScopesPushed = pushDualScopes();
 		let lo4: GPUBuffer;
 		let meta: GPUBuffer;
 		let pipe: GPUComputePipeline;
 		let staging: GPUBuffer;
 		let params: GPUBuffer;
 		let bg: GPUBindGroup;
-		let allocValidation: Promise<GPUError | null> | null = null;
-		let allocOom: Promise<GPUError | null> | null = null;
+		let allocScopes: ReturnType<typeof popDualScopes> | null = null;
 		try {
 			lo4 = allocate({ label: `${label}_lo4`, size: sizes.lo4Bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
 			meta = allocate({ label: `${label}_meta`, size: sizes.metaBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
@@ -129,25 +209,26 @@ export async function buildQ4EmbedTable(
 				],
 			});
 		} finally {
-			if (hasErrorScopes) {
-				allocValidation = device.popErrorScope();
-				allocOom = device.popErrorScope();
-				allocValidation.catch(() => {});
-				allocOom.catch(() => {});
+			if (allocScopesPushed) {
+				allocScopes = popDualScopes();
 			}
 		}
-		if (allocValidation && allocOom) {
-			const [vErr, oomErr] = await Promise.all([allocValidation, allocOom]);
-			if (oomErr) {
-				throw new Error(`${label}: WebGPU out of memory allocating Q4 embedding table: ${oomErr.message}`, { cause: oomErr });
-			}
-			if (vErr) {
-				throw new Error(`${label}: WebGPU validation error allocating Q4 embedding table: ${vErr.message}`, { cause: vErr });
+		if (allocScopes) {
+			if (allocScopes.hasPopError) throw allocScopes.popError;
+			if (allocScopes.validation && allocScopes.oom) {
+				const [vErr, oomErr] = await awaitWithAbort(Promise.all([allocScopes.validation, allocScopes.oom]), signal);
+				if (oomErr) {
+					throw new Error(`${label}: WebGPU out of memory allocating Q4 embedding table: ${oomErr.message}`, { cause: oomErr });
+				}
+				if (vErr) {
+					throw new Error(`${label}: WebGPU validation error allocating Q4 embedding table: ${vErr.message}`, { cause: vErr });
+				}
 			}
 		}
+		signal?.throwIfAborted();
 		const readChunk = async (start: number, count: number): Promise<Uint8Array> => {
 			signal?.throwIfAborted();
-			const rows = await readRows(start, count);
+			const rows = await awaitWithAbort(Promise.resolve(readRows(start, count)), signal);
 			signal?.throwIfAborted();
 			if (rows.byteLength !== count * rowBytes) {
 				throw new RangeError(`readRows(${start}, ${count}) returned ${rows.byteLength} bytes, expected ${count * rowBytes}`);
@@ -160,24 +241,20 @@ export async function buildQ4EmbedTable(
 		try {
 			for (let start = 0; start < vocab; start += chunkRows) {
 				const count = Math.min(chunkRows, vocab - start);
-				let rows = await nextRowsP!;
+				let rows = await awaitWithAbort(nextRowsP!, signal);
 				nextRowsP = null;
 				signal?.throwIfAborted();
 				// Wait for the previous chunk's GPU pass before overwriting staging/params (<= 1 chunk queued in Dawn).
 				if (prevGpuDone) {
-					await prevGpuDone;
+					await awaitWithAbort(prevGpuDone, signal);
 					prevGpuDone = null;
 					signal?.throwIfAborted();
 				}
-				if (!(rows.buffer instanceof ArrayBuffer)) {
+				if (!(rows.buffer instanceof ArrayBuffer) || rows.byteOffset % 4 !== 0) {
 					rows = rows.slice();
 				}
-				if (hasErrorScopes) {
-					device.pushErrorScope("out-of-memory");
-					device.pushErrorScope("validation");
-				}
-				let stepValP: Promise<GPUError | null> | null = null;
-				let stepOomP: Promise<GPUError | null> | null = null;
+				const stepScopesPushed = pushDualScopes();
+				let stepScopes: ReturnType<typeof popDualScopes> | null = null;
 				try {
 					device.queue.writeBuffer(staging, 0, rows.buffer as ArrayBuffer, rows.byteOffset, rows.byteLength);
 					device.queue.writeBuffer(params, 0, denseQuantizeParams(count, hidden, 0, start));
@@ -189,17 +266,16 @@ export async function buildQ4EmbedTable(
 					pass.end();
 					device.queue.submit([enc.finish()]);
 				} finally {
-					if (hasErrorScopes) {
-						stepValP = device.popErrorScope();
-						stepOomP = device.popErrorScope();
-						stepValP.catch(() => {});
-						stepOomP.catch(() => {});
+					if (stepScopesPushed) {
+						stepScopes = popDualScopes();
 					}
 				}
+				if (stepScopes?.hasPopError) throw stepScopes.popError;
 				const workDone = device.queue.onSubmittedWorkDone();
+				workDone.catch(() => {});
 				prevGpuDone =
-					stepValP && stepOomP
-						? Promise.all([workDone, stepValP, stepOomP]).then(([, vErr, oomErr]) => {
+					stepScopes?.validation && stepScopes?.oom
+						? Promise.all([workDone, stepScopes.validation, stepScopes.oom]).then(([, vErr, oomErr]) => {
 								if (oomErr) {
 									throw new Error(`${label}: WebGPU out of memory quantizing Q4 embedding rows ${start}..${start + count}: ${oomErr.message}`, { cause: oomErr });
 								}
@@ -218,20 +294,20 @@ export async function buildQ4EmbedTable(
 				}
 			}
 			if (prevGpuDone) {
-				await prevGpuDone;
+				await awaitWithAbort(prevGpuDone, signal);
 				prevGpuDone = null;
 				signal?.throwIfAborted();
 			}
 		} finally {
-			if (nextRowsP) await nextRowsP.catch(() => {});
-			if (prevGpuDone) await prevGpuDone.catch(() => {});
+			if (nextRowsP && !signal?.aborted) await awaitWithAbort(nextRowsP, signal).catch(() => {});
+			if (prevGpuDone && !signal?.aborted) await awaitWithAbort(prevGpuDone, signal).catch(() => {});
 		}
 		return { vocab, hidden, lo4, meta, bytes: sizes.totalBytes };
 	} catch (error) {
-		for (const buffer of allocated) buffer.destroy();
+		destroyBuffers(allocated);
 		throw error;
 	} finally {
-		for (const buffer of temporary) buffer.destroy();
+		destroyBuffers(temporary);
 	}
 }
 
@@ -278,4 +354,101 @@ export function q4EmbedGatherParams(table: Pick<Q4EmbedTable, "vocab" | "hidden"
 /** Dispatch grid for the gather. */
 export function q4EmbedGatherWorkgroups(hidden: number, tokens: number): [number, number] {
 	return [Math.ceil(hidden / 256), tokens];
+}
+
+/**
+ * Embeds tokens whose ids the CPU knows, without the full table on the GPU. It writes their BF16 rows, quantizes them
+ * with the kernel `buildQ4EmbedTable` uses, and gathers them with `Q4_EMBED_GATHER_WGSL`. Same kernels and same input
+ * rows, so the output is bit-identical to a gather from the full table. Holds `table.maxBatchTokens` rows on the GPU.
+ */
+export class Q4EmbedRowUploader {
+	readonly table: CpuEmbedLookupTable;
+	private readonly device: GPUDevice;
+	private readonly quantizePipe: GPUComputePipeline;
+	private readonly gatherPipe: GPUComputePipeline;
+	private readonly quantizeBg: GPUBindGroup;
+	private readonly rows: GPUBuffer;
+	private readonly quantizeParams: GPUBuffer;
+	private readonly gatherParams: GPUBuffer;
+	private readonly gatherEntries: GPUBindGroupEntry[];
+	private readonly gatherBgs = new WeakMap<GPUBuffer, GPUBindGroup>();
+	private readonly buffers: GPUBuffer[] = [];
+	private paramTokens = 0;
+
+	constructor(device: GPUDevice, table: CpuEmbedLookupTable) {
+		const maxRows = table.maxBatchTokens;
+		const { hiddenSize, rowBytes, dtype } = table.spec;
+		if (dtype !== "bf16") throw new RangeError("Q4EmbedRowUploader needs BF16 rows");
+		const sizes = denseQuantBufferSizes("q4", maxRows, hiddenSize);
+		this.device = device;
+		this.table = table;
+		const buffer = (label: string, size: number, usage: GPUBufferUsageFlags): GPUBuffer => {
+			const b = device.createBuffer({ label: `q4_embed_rows_${label}`, size, usage });
+			this.buffers.push(b);
+			return b;
+		};
+		const pipeline = (label: string, code: string): GPUComputePipeline =>
+			device.createComputePipeline({
+				label,
+				layout: "auto",
+				compute: { module: device.createShaderModule({ code }), entryPoint: "main" },
+			});
+		this.quantizePipe = pipeline("quantize_bf16_to_q4_g64", QUANTIZE_BF16_TO_Q4_G64_WGSL);
+		this.gatherPipe = pipeline("inkling_q4_embed_gather", Q4_EMBED_GATHER_WGSL);
+		this.rows = buffer("bf16", maxRows * rowBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+		this.quantizeParams = buffer("quantize_params", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+		this.gatherParams = buffer("gather_params", 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+		const lo4 = buffer("lo4", sizes.lo4Bytes, GPUBufferUsage.STORAGE);
+		const meta = buffer("meta", sizes.metaBytes, GPUBufferUsage.STORAGE);
+		// Row t of the small table belongs to token t, so the ids never change.
+		const ids = buffer("ids", Math.max(16, maxRows * 4), GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+		device.queue.writeBuffer(ids, 0, Uint32Array.from({ length: maxRows }, (_, t) => t));
+		const entries = (...buffers: GPUBuffer[]): GPUBindGroupEntry[] =>
+			buffers.map((b, binding) => ({ binding, resource: { buffer: b } }));
+		this.quantizeBg = device.createBindGroup({
+			layout: this.quantizePipe.getBindGroupLayout(0),
+			entries: entries(this.quantizeParams, this.rows, lo4, meta),
+		});
+		this.gatherEntries = entries(this.gatherParams, ids, lo4, meta);
+	}
+
+	/**
+	 * Submit the embedding of `tokenIds` into `dst` at `dstOffsetFloats` (a multiple of `hiddenSize`). Throws before any
+	 * GPU write if a row is not loaded.
+	 */
+	uploadAndEncode(tokenIds: ArrayLike<number>, dst: GPUBuffer, opts: { dstOffsetFloats?: number } = {}): void {
+		const { device, table } = this;
+		const H = table.spec.hiddenSize;
+		const tokens = tokenIds.length;
+		const offset = (opts.dstOffsetFloats ?? 0) * 4;
+		const raw = table.gatherRawRows(tokenIds);
+		device.queue.writeBuffer(this.rows, 0, raw.buffer, 0, raw.byteLength);
+		if (tokens !== this.paramTokens) {
+			device.queue.writeBuffer(this.quantizeParams, 0, denseQuantizeParams(tokens, H));
+			device.queue.writeBuffer(this.gatherParams, 0, q4EmbedGatherParams({ vocab: table.maxBatchTokens, hidden: H }, tokens));
+			this.paramTokens = tokens;
+		}
+		let gatherBg = offset === 0 ? this.gatherBgs.get(dst) : undefined;
+		if (!gatherBg) {
+			gatherBg = device.createBindGroup({
+				layout: this.gatherPipe.getBindGroupLayout(0),
+				entries: [...this.gatherEntries, { binding: 4, resource: { buffer: dst, offset } }],
+			});
+			if (offset === 0) this.gatherBgs.set(dst, gatherBg);
+		}
+		const enc = device.createCommandEncoder({ label: "q4_embed_rows" });
+		const pass = enc.beginComputePass();
+		pass.setPipeline(this.quantizePipe);
+		pass.setBindGroup(0, this.quantizeBg);
+		pass.dispatchWorkgroups(...denseQuantizeDispatch(tokens, H));
+		pass.setPipeline(this.gatherPipe);
+		pass.setBindGroup(0, gatherBg);
+		pass.dispatchWorkgroups(...q4EmbedGatherWorkgroups(H, tokens));
+		pass.end();
+		device.queue.submit([enc.finish()]);
+	}
+
+	destroy(): void {
+		for (const b of this.buffers.splice(0)) b.destroy();
+	}
 }

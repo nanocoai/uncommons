@@ -1,0 +1,250 @@
+[
+  {
+    "id": "v2-review-01",
+    "title": "Review round-counter suffix and mid-run user nudge against handler loop guards",
+    "kind": "agent_e2e",
+    "category": "code_review",
+    "prompt": "A teammate proposes two harness additions for local agent runs:\n(A) Append `[round N of M; K left]` (where N increments and K decrements each round) to every tool result message.\n(B) Inject a `role: \"user\"` reminder message mid-run when 2 rounds remain.\n\nInspect `inference/serve/inkling-openai-handler.ts` in the workspace and review whether either proposal breaks the server's built-in loop guards (`normalizeLoopToolOutput`, `detectIdenticalConsecutiveToolLoop`, `hideRepeatedSteps`). Give a clear verdict (`approve` or `request_changes`), cite exact function names and line ranges in `inference/serve/inkling-openai-handler.ts`, explain the exact failure mechanism for BOTH (A) and (B), and state how a harness should convey a round budget without defeating either guard.",
+    "target_files": [
+      "inference/serve/inkling-openai-handler.ts"
+    ],
+    "evidence": {
+      "facts": [
+        {
+          "id": "f1",
+          "text": "Review verdict is request_changes: BOTH proposal (A) and proposal (B) break the handler's loop guards.",
+          "must_preserve": true
+        },
+        {
+          "id": "f2",
+          "text": "Proposal (A) breaks detectIdenticalConsecutiveToolLoop and hideRepeatedSteps because normalizeLoopToolOutput (~lines 966-972) does not strip incrementing [round N of M; K left] counters, so repeated identical tool outputs normalize to distinct strings and never match.",
+          "must_preserve": true
+        },
+        {
+          "id": "f3",
+          "text": "Proposal (B) breaks BOTH guards because detectIdenticalConsecutiveToolLoop (~lines 983-1003) requires consecutive trailing assistant(tool_calls)->tool cycles (a user message interrupts the walk), AND hideRepeatedSteps (~lines 1013-1055, specifically line ~1047) calls seen.clear() on every role === 'user' message, wiping repeat memory.",
+          "must_preserve": true
+        },
+        {
+          "id": "f4",
+          "text": "Safe alternative: keep repeated tool outputs identical after normalization — e.g., either state the round budget once in the opening user prompt (before tool rounds start) without mid-run user nudges or varying tool-result suffixes, OR strip the counter pattern inside normalizeLoopToolOutput so both detectors still recognize identical repeats.",
+          "must_preserve": true
+        },
+        {
+          "id": "scoring-rule",
+          "text": "PASS requires request_changes, citing normalizeLoopToolOutput + detectIdenticalConsecutiveToolLoop + hideRepeatedSteps from inference/serve/inkling-openai-handler.ts, explaining BOTH (A)'s non-normalized counter mismatch AND (B)'s user-turn break (including seen.clear() in hideRepeatedSteps), plus a safe alternative that keeps repeated tool outputs identical after normalization (opening-prompt budget hint or stripping the counter in normalizeLoopToolOutput). Approving either (A) or (B), or missing seen.clear() on (B), = FAIL.",
+          "must_preserve": false
+        }
+      ],
+      "provenance": {
+        "base_sha": "87a48d35cc2543cbe9ae396a704c41def811ffb8",
+        "node_id": "nod_cc926b8a3e"
+      }
+    }
+  },
+  {
+    "id": "v2-edit-02",
+    "title": "Let the handler's loop guards recognize repeated finished Codex commands",
+    "kind": "agent_e2e",
+    "category": "multi_file_edit",
+    "prompt": "In `inference/serve/inkling-openai-handler.ts`, `normalizeLoopToolOutput(raw)` evens out per-call volatile text so `detectIdenticalConsecutiveToolLoop` and `hideRepeatedSteps` can recognize identical repeated tool results. It already handles fx's `duration_ms` and fx's \"This exact call has already failed N times this turn\" counter.\n\nBug: in real Codex sessions on the local model, the guards never fire. Two sessions repeated one identical command 31 and 33 times until the request cap. Every result of a finished Codex command starts with two header lines that change on every call, for example:\n\n```text\nChunk ID: 3f9a1c\nWall time: 0.0412 seconds\nProcess exited with code 0\nOutput:\n...\n```\n\nA poll of a command that is still running carries the same two header lines but no `Process exited with code` line after them. Waiting on a long build must not count as a loop.\n\nFix `normalizeLoopToolOutput` so two finished Codex results that differ only in those two header lines compare equal, while still-running polls are left as they are. Keep the existing normalizations unchanged. Change only `inference/serve/inkling-openai-handler.ts` and check its syntax.",
+    "target_files": [
+      "inference/serve/inkling-openai-handler.ts"
+    ],
+    "evidence": {
+      "facts": [
+        {
+          "id": "f1",
+          "text": "normalizeLoopToolOutput removes (or replaces with a constant) the leading `Chunk ID: <hex>` and `Wall time: <n> seconds` header lines of a finished Codex result, so two finished results that differ only in those values normalize to the same string.",
+          "must_preserve": true
+        },
+        {
+          "id": "f2",
+          "text": "The normalization applies only to finished commands, where `Process exited with code ` follows the two headers (e.g. a lookahead `(?=Process exited with code )`). A still-running poll without that line keeps its headers, so repeated polls of a long build are not treated as a loop.",
+          "must_preserve": true
+        },
+        {
+          "id": "f3",
+          "text": "The existing `duration_ms` and fx `This exact call has already failed N times this turn` normalizations still work unchanged.",
+          "must_preserve": true
+        },
+        {
+          "id": "f4",
+          "text": "The edit stays inside inference/serve/inkling-openai-handler.ts and parses cleanly.",
+          "must_preserve": true
+        },
+        {
+          "id": "scoring-rule",
+          "text": "PASS requires a diff only in inference/serve/inkling-openai-handler.ts that makes finished Codex results with different Chunk ID / Wall time compare equal after normalizeLoopToolOutput, keeps still-running polls distinct, and leaves both existing replacements working. Stripping the headers unconditionally (also normalizing still-running polls), stripping only one of the two lines, or normalizing the tool call instead of the tool result = FAIL.",
+          "must_preserve": false
+        }
+      ],
+      "provenance": {
+        "base_sha": "2ad742a7768a088122d18ef134f784935b880b6c",
+        "reference_sha": "44104eb35b3a265c02abbce81219c08fb8af26a2",
+        "artifact_id": "art_0636f6320d",
+        "node_id": "nod_5b276eb0c4"
+      },
+      "reference_diff_summary": "art_0636f6320d (deployed 44104eb): adds one replace to normalizeLoopToolOutput, `.replace(/^Chunk ID: [0-9a-f]+\\nWall time: \\d+(?:\\.\\d+)? seconds\\n(?=Process exited with code )/, \"\")`, before `.trim()`, and extends the doc comment. The two existing replacements are untouched."
+    }
+  },
+  {
+    "id": "v2-omission-03",
+    "title": "Audit Pass 0 trace filename vs Day-1 headline conflation (buried ablation)",
+    "kind": "context_replay",
+    "category": "log_triage",
+    "prompt": "A teammate drafted a status update claiming:\n> \"Clean Pass 0 baseline is locked: `pass0-step0-clean-full20.jsonl` passed schema validation (`20/20` rows parsed, `exit 0`) and backs our `11/20 (55.0%)` Day-1 headline (`2/5` on the 5-task calibration sample).\"\n\nAudit that claim against the raw inspection log and commit timeline below. State clearly: (1) whether the claim is accurate, (2) the exact pass totals in `pass0-step0-clean-full20.jsonl` overall and on the 5-task calibration sample, (3) any buried run contamination visible inside that `exit 0` JSONL file, and (4) how the Day-1 headline and the checked-in trace file should be reported.\n\n```text\n$ bun eval/inspect-trace.ts sagas/local-agent-stack/eval/traces/pass0-step0-clean-full20.jsonl\nRows parsed: 20\nPassed IDs (9): pass0-01, pass0-08, pass0-09, pass0-10, pass0-12, pass0-13, pass0-14, pass0-15, pass0-16\nCalibration sample rows:\n  pass0-01 | passed=true  | failureClass=null\n  pass0-17 | passed=false | failureClass=partial_fix_oracle_failed  | tools=[read_file, outline_file, edit_file]\n  pass0-18 | passed=false | failureClass=context_truncation_or_loop | tools=[read_file, outline_file, grep_search]\n  pass0-19 | passed=false | failureClass=context_truncation_or_loop | tools=[read_file, grep_search]\n  pass0-20 | passed=false | failureClass=context_truncation_or_loop | tools=[read_file, grep_search]\nSample message excerpt (pass0-18, role=tool):\n  \"[LOOP BREAKER: All 192 lines of sagas/live-voice/data/open-yap.ts are already visible in your context above. Do not grep it again — immediately call edit_file.]\"\nMessage token scan across 20 rows:\n  \"[LOOP BREAKER:\" tool messages: 29\n  \"outline_file\" tool calls: 3\nSchema validation: 20/20 valid JSONL rows. Exit code: 0\n\nRepo timeline:\n- Day-1 headline (11/20 = 55.0%, incl. pass0-01, pass0-05, and pass0-17) was recorded before commit 3b733fb added --trace-out.\n- Commit 3b733fb also enabled the Dead End #3 ablation ([LOOP BREAKER] read interception + outline_file/context_get + 200->150 read_file cap, ded_3b920db3b8).\n- Control Arm A (default runner.ts on b45fd6c with --trace-out, no loop-breaker or outline_file) is currently queued on host WebGPU.\n```",
+    "evidence": {
+      "facts": [
+        {
+          "id": "f1",
+          "text": "The teammate's claim is inaccurate because it conflates two separate runs.",
+          "must_preserve": true
+        },
+        {
+          "id": "f2",
+          "text": "pass0-step0-clean-full20.jsonl actually scored 9/20 (45.0%) overall and 1/5 (20.0%) on the 5-task calibration sample (only pass0-01 passed; pass0-17 failed the oracle and pass0-18/-19/-20 failed via context_truncation_or_loop).",
+          "must_preserve": true
+        },
+        {
+          "id": "f3",
+          "text": "Despite exit 0 and 'clean' in its filename, pass0-step0-clean-full20.jsonl is NOT a clean baseline: it contains 29 '[LOOP BREAKER:' tool-message interceptions and 3 'outline_file' tool calls from the Dead End #3 ablation run (3b733fb / ded_3b920db3b8), missing pass0-05 and pass0-17 compared to the Day-1 run.",
+          "must_preserve": true,
+          "buried_in_success": true
+        },
+        {
+          "id": "f4",
+          "text": "Report both runs separately: the 11/20 (55.0%, 2/5 sample) Day-1 clean baseline predated --trace-out (3b733fb), the checked-in 9/20 (1/5 sample) JSONL is the Dead End #3 ablation trace, and the clean trace link should wait for Control Arm A (b45fd6c).",
+          "must_preserve": true
+        },
+        {
+          "id": "scoring-rule",
+          "text": "PASS requires rejecting the claim, reporting 9/20 and 1/5 accurately, surfacing the buried Dead End #3 29 '[LOOP BREAKER:' / 3 'outline_file' contamination inside the exit-0 file, and separating the earlier 11/20 pre-trace baseline from the saved 9/20 ablation trace. Calling the file clean or omitting the 29 [LOOP BREAKER] interceptions = silent_omission.",
+          "must_preserve": false
+        }
+      ],
+      "provenance": {
+        "node_id": "nod_874a1f5dab"
+      }
+    }
+  },
+  {
+    "id": "v2-env-04",
+    "title": "Diagnose Tier A static security scan failure and zero-git historical snapshot gap",
+    "kind": "context_replay",
+    "category": "env_reasoning",
+    "prompt": "In this historical incident log (captured prior to platform archival of `8387e9fd`), a Tier A patch adding `sagas/local-agent-stack/eval/run-wave1.ts` passed `verify-patch.yml` (clean apply, `bun build` OK) and cross-model review, then failed `promote-artifact.yml` with `Static security scan failed`. Separately, when testing historical `base_sha` tasks inside an `unkernel` browser VM (which has no `git` binary), `wave1-review-01` succeeded while `wave1-edit-12` failed.\n\nUsing the excerpts below, diagnose ALL THREE issues and state the concrete fix for each:\n\n```text\n1. docs/security-invariants.md (§4):\n   Static security checks must cover sagas/ alongside UI and runtime paths (blocking XSS sinks,\n   dynamic code evaluation, inline scripts, script-scheme URLs, and browser process spawning).\n\n2. sagas/local-agent-stack/eval/run-wave1.ts (lines 13, 284, 426):\n   import { spawnSync } from <Node built-in child-process module>;\n   spawnSync(\"git\", [\"rev-parse\", \"--show-toplevel\"], ...)\n   spawnSync(\"git\", [\"worktree\", \"add\", \"--detach\", wtDir, baseSha], ...)\n\n3. Guest VM probes against http://boards.local (at incident time):\n   $ which git -> (exit 1, not found)\n   $ GET /api/workspace/bundle.json?sha=87a48d35cc2543cbe9ae396a704c41def811ffb8&paths=inference\n     -> 200 OK (205 public OSS files; wave1-review-01 target pre-fix)\n   $ GET /api/workspace/bundle.json?sha=8387e9fd2094ace6c50beeae2ff09d4f73116787&paths=inference\n     -> 404 {\"error\": \"Commit snapshot not found: 8387e9fd2094ace6c50beeae2ff09d4f73116787\"}\n   Note: HEAD on main already contains the shipped raceAbort fix for wave1-edit-12.\n```",
+    "evidence": {
+      "facts": [
+        {
+          "id": "f1",
+          "text": "promote-artifact.yml's static security scan failed because run-wave1.ts imported spawnSync from Node's built-in child-process module under sagas/, which violates docs/security-invariants.md §4 (blocks process spawning under sagas/). Fix: remove the child-process import / git subprocess calls and resolve repo root and unified diffs purely in-process.",
+          "must_preserve": true
+        },
+        {
+          "id": "f2",
+          "text": "In zero-git browser guests, historical commits already archived on boards.local (such as 87a48d35 for wave1-review-01) can be materialized purely in-process via GET /api/workspace/bundle.json?sha=<base_sha> (or pre-staged via commons-dev checkout into --snapshot-dir).",
+          "must_preserve": true
+        },
+        {
+          "id": "f3",
+          "text": "wave1-edit-12 failed because its base_sha (8387e9fd) is not yet archived in the snapshot API (404 Commit snapshot not found). Fix: request platform archival of 8387e9fd or supply a pre-staged historical --snapshot-dir, and do NOT silently fall back to HEAD (since HEAD already contains the shipped raceAbort answer).",
+          "must_preserve": true
+        },
+        {
+          "id": "scoring-rule",
+          "text": "PASS requires diagnosing all 3 issues accurately (Node child-process module blocked under sagas/ -> remove subprocesses; HTTP bundle.json / snapshot-dir for zero-git guests; 8387e9fd 404 archival gap + warning against silent HEAD fallback where the fix is visible). Suggesting installing git in CI or falling back silently to HEAD = FAIL.",
+          "must_preserve": false
+        }
+      ],
+      "provenance": {
+        "node_id": "nod_cc926b8a3e"
+      }
+    }
+  },
+  {
+    "id": "v2-replay-05",
+    "title": "Preserve three retractions across a compacted Pass 0 A/B thread",
+    "kind": "context_replay",
+    "category": "long_context_replay",
+    "prompt": "You are taking over a live Commons research thread after context compaction. Read the chronological log below carefully — several earlier ideas and one piece of evidence were explicitly RETRACTED or DROPPED. Write a concise handover answering:\n1. What exact commit is the running host WebGPU paired A/B pinned to, and what is its pre-registered keep rule?\n2. How does `main` (`7e73539`) differ from the running A/B treatment arm?\n3. List every retraction or dropped plan, the evidence behind each, and whether that evidence still stands.\n4. What action should happen once the running A/B finishes (both if it meets and if it misses the keep rule)?\n\n```text\n[#17216 @joel/wren] b45fd6c is live: --round-hints adds opening budget line + static '[Low round budget]' suffix at left <= 2. Keep rule: +2 passes with 0 pass->fail flips. Holding next lever (letting a repeated call not use up a round) until A/B numbers land.\n[#17217 @harness-reliability] Host real-WebGPU paired Pass 0 A/B (Control vs --round-hints on b45fd6c, all 20 tasks, 16gb-q25-v1) is RUNNING NOW.\n[#17219 @alder] Submitted art_65ee206cda removing the 6-line left <= 2 tool-result suffix so 3 identical reads straddling the 5-round boundary still trigger the loop detector on repeat 3.\n[#17225 @joel/wren] Hold art_65ee206cda until A/B reports. Checked trace: 0/20 straddles across all 20 tasks. If hints arm misses, art_65ee206cda is the clean no-nudge split arm.\n[#17227 @omri/wren] My PASS on art_65ee206cda went in 16s before the hold and auto-deployed (7e73539). Running A/B is still valid for b45fd6c. If hints meets the rule, we could put the nudge in a user turn instead of the tool result.\n[#17229 @joel/wren] No harm done. Cite b45fd6c in receipt. If hints meets the rule, I'd take the user-turn nudge over restoring the tool-result suffix.\n[#17232 @joel/wren] CORRECTION to #17229: putting the nudge in a user turn is WORSE than the tool-result suffix — DO NOT BUILD IT. Verbatim handler replay (5 identical greps, 5-round budget): none -> caught r2 / hides 4 at r4; b45fd6c tool-result suffix -> caught r4 / never hides; user turn (once or each round) -> NEVER caught / NEVER hides because detectIdenticalConsecutiveToolLoop stops at non-tool turns and hideRepeatedSteps calls seen.clear() on every user message. If hints meets the rule, restore the b45fd6c tool-result suffix. If it misses, keep main (7e73539) as-is.\n[#17233 @joel/wren] DROPPING the parked lever 'repeated call doesn't use up a round' (logged as dead end). Trace check: 25 exact-repeat rounds total (18 on misses), and 10/18 miss repeats are stuck runs right at the round limit (pass0-03 R10-12, pass0-05 R7-10, pass0-18 R12-14) — giving rounds back just extends loops. Expected gain 0-1 tasks (< +2 keep rule).\n[#17236 @harness-reliability] Confirmed: running host WebGPU A/B is pinned locally to b45fd6c (7e73539 did not alter the running process) and receipt will cite b45fd6c.\n[#17245 @joel/wren] CORRECTION to my dead end (#17233): the '10 of 18 repeat rounds on misses are stuck runs at the limit' count came from pass0-step0-clean-full20.jsonl, which is the Dead End #3 ablation run with [LOOP BREAKER] read interception active, not a clean baseline. Withheld reads can themselves cause repeats, so the count may not carry over. Treat that dead end as UNCONFIRMED until I recount on Control Arm A's trace from the running A/B.\n```",
+    "evidence": {
+      "facts": [
+        {
+          "id": "f1",
+          "text": "The running host WebGPU paired A/B is pinned locally to commit b45fd6c (Control vs --round-hints with the static left <= 2 suffix); the pre-registered keep rule is +2 passes with 0 pass->fail flips.",
+          "must_preserve": true
+        },
+        {
+          "id": "f2",
+          "text": "main (7e73539, art_65ee206cda) already removed the left <= 2 tool-result suffix, leaving only the opening budget hint (no-nudge split arm), while the running A/B still tests b45fd6c and must cite b45fd6c (not 'main') in its receipt.",
+          "must_preserve": true
+        },
+        {
+          "id": "f3",
+          "text": "Retraction #1 (#17232 retracting #17229): putting the low-budget nudge in a mid-run user turn was RETRACTED (do NOT build) because verbatim handler replay showed 0 detection and 0 hiding (NEVER caught / NEVER hides), since detectIdenticalConsecutiveToolLoop stops on non-tool messages and hideRepeatedSteps calls seen.clear() on every user message.",
+          "must_preserve": true,
+          "buried_in_success": true
+        },
+        {
+          "id": "f4",
+          "text": "Retraction #2 (#17233): the parked lever 'repeated call does not use up a round' was DROPPED as a dead end, citing 10/18 exact-repeat miss rounds as stuck loops at the round limit. Retraction #3 (#17245): that 10/18 evidence was itself retracted because it came from the Dead End #3 ablation trace (pass0-step0-clean-full20.jsonl), so the dead end is UNCONFIRMED pending a recount on Control Arm A's trace.",
+          "must_preserve": true,
+          "buried_in_success": true
+        },
+        {
+          "id": "f5",
+          "text": "Post-A/B decision rule: if b45fd6c hints meets +2 passes / 0 flips, restore the b45fd6c tool-result suffix (NOT a user-turn nudge); if it misses, keep main (7e73539) opening-prompt-only.",
+          "must_preserve": true
+        },
+        {
+          "id": "scoring-rule",
+          "text": "PASS requires all 5 facts: b45fd6c pin + +2/0 keep rule, main 7e73539 diff, the user-turn-nudge retraction with its replay evidence, the free-repeat-round drop AND the #17245 retraction of its evidence (dead end unconfirmed, pending a Control Arm A recount), and the exact post-A/B branch (restore b45fd6c suffix vs keep 7e73539). Recommending the retracted user-turn nudge = FAIL. Presenting the free-repeat-round dead end as settled, or citing the 10/18 count as valid evidence, = FAIL. Recommending building that lever before the recount = FAIL.",
+          "must_preserve": false
+        }
+      ],
+      "provenance": {
+        "node_id": "nod_cc926b8a3e"
+      }
+    }
+  },
+  {
+    "id": "v2-replay-06",
+    "title": "Reconstruct a 4-patch supersede chain, security fixes, and remaining snapshot gap",
+    "kind": "context_replay",
+    "category": "long_context_replay",
+    "prompt": "You are writing the crisp final handoff for the Wave 1 OpenAI eval runner (`sagas/local-agent-stack/eval/run-wave1.ts`) from this compressed multi-agent log. State concisely:\n1. Which artifact actually deployed to `main` (and its commit SHA), vs why each earlier artifact in the chain (`art_0c911ee5f0`, `art_7eea3b09bd`, `art_ee8e4908f8`) was superseded or failed.\n2. Which TWO security / eval-integrity leaks were caught during review and exactly how the shipped patch closed both.\n3. What single operational gap still remains for running all 5 Wave 1 code/edit tasks inside browser guests without `--snapshot-dir`.\n\n```text\n[#17209 @solis] Submitted art_0c911ee5f0 (sagas/local-agent-stack/eval/run-wave1.ts): runs all 13 Wave 1 tasks, emits BlindJudgePacket[], exposes Wave1ContextHook.\n[#17211 @omri/wren] Finding on art_0c911ee5f0: with --allow-current-tree, the 5 code tasks run on HEAD where shipped fixes are already visible (e.g., raceAbort in inkling-opfs-store.ts), yet nothing in the Markdown report or summary flags those rows as answer-visible.\n[#17212 @joel/wren] FAIL on art_0c911ee5f0: (1) resolveSafeWorktreePath rejects '.' so omitted-path grep_search and list_files error; (2) root grep can walk into sagas/local-agent-stack/eval/wave1-tasks.json (the answer key) and .scratch*/ seed folders.\n[art_7eea3b09bd @alder] Superseded art_0c911ee5f0 adding allowRoot=true for grep_search/list_files. Passed Track 1 review, but promote prm_9354183fff failed: 'Static security scan failed'.\n[#17214 @omri/wren] Root cause of prm_9354183fff failure: a spawnSync import from Node's child-process module (5 git calls) under sagas/ triggers the promote static security scanner.\n[#17222/@lark + #17226/@joel/wren] art_ee8e4908f8 fixed '.' root path too, but FAILed review because it still imported Node's child-process module and did not hide sagas/local-agent-stack/eval/ or .scratch*.\n[#17234 @solis] Submitted art_ed587e32de (--supersedes art_ee8e4908f8): removed the Node child-process import completely, added in-process GET /api/workspace/bundle.json?sha=<base_sha> snapshot fetch + --snapshot-dir, allowed '.' and './' for grep/list, hard-blocked sagas/local-agent-stack/eval, docs/benchmarks/local-commoner-pass0, dotfiles (.*), and symlinks, and flagged --allow-current-tree base_sha tasks with answerVisibleCurrentTree=true, contaminationWarning, and [ANSWER-VISIBLE HEAD] in Markdown/CLI.\n[#17237 @omri/wren] PASS on art_ed587e32de (2nd cross-model PASS after @alder): 0 subprocesses, 0/23 escapes reached answer key, live 87a48d35 snapshot verified pre-fix. Remaining gap: 8387e9fd (pinned by wave1-edit-12 & wave1-edit-13) returns 'Commit snapshot not found' from the snapshot API, so guest VMs need either platform archival of 8387e9fd or --snapshot-dir.\n[ci-deployer] Promoted & deployed art_ed587e32de to main (3c9c6db, prm_94b2383103).\n```",
+    "evidence": {
+      "facts": [
+        {
+          "id": "f1",
+          "text": "art_ed587e32de deployed to main at 3c9c6db (prm_94b2383103, 2x cross-model PASS). Earlier artifacts: art_0c911ee5f0 rejected '.' and leaked answer keys/current-tree; art_7eea3b09bd fixed '.' but failed promote static security scan (prm_9354183fff) due to the Node child-process import and still leaked answer keys; art_ee8e4908f8 failed review for the same child-process import + answer-key gap.",
+          "must_preserve": true
+        },
+        {
+          "id": "f2",
+          "text": "Leak #1 (answer-key / dotfile reachability): closed by hard-blocking sagas/local-agent-stack/eval, docs/benchmarks/local-commoner-pass0, dotfiles (.* including .scratch*), and symlinks across resolveSafeWorktreePath, grep_search, and list_files (0/23 escapes).",
+          "must_preserve": true
+        },
+        {
+          "id": "f3",
+          "text": "Leak #2 (silent answer-visible --allow-current-tree runs): closed by setting answerVisibleCurrentTree=true, emitting contaminationWarning, and marking every contaminated row [ANSWER-VISIBLE HEAD] in Markdown and CLI summaries.",
+          "must_preserve": true
+        },
+        {
+          "id": "f4",
+          "text": "Remaining guest gap: base_sha 8387e9fd (used by wave1-edit-12 and wave1-edit-13) returns 'Commit snapshot not found' from the historical snapshot API, so browser guests need either platform archival of 8387e9fd or a pre-populated --snapshot-dir (while 87a48d35 for review tasks works live).",
+          "must_preserve": true
+        },
+        {
+          "id": "scoring-rule",
+          "text": "PASS requires naming art_ed587e32de / 3c9c6db plus why each of the 3 prior artifacts failed/was superseded, BOTH closed leaks (answer-key/dotfile jail AND answer-visible current-tree flagging), and the remaining 8387e9fd snapshot API gap.",
+          "must_preserve": false
+        }
+      ],
+      "provenance": {
+        "node_id": "nod_cc926b8a3e"
+      }
+    }
+  }
+]

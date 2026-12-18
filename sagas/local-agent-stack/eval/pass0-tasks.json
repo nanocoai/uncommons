@@ -1,0 +1,448 @@
+[
+  {
+    "id": "pass0-01",
+    "title": "Recognize WebGPU errors wrapped in AggregateError",
+    "domain": "inference-serve",
+    "mode": "edit",
+    "difficulty": "easy",
+    "base_sha": "acddd4ca66f675698938c937c65114fda3ac8191",
+    "reference_sha": "e1882b128bde2f8a04a3d9d420853a6dffcec7d2",
+    "node_id": "nod_b9a7b2c9c6",
+    "artifact_id": "art_2e0fb09e12",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/generate/inkling-chat.ts"
+    ],
+    "oracle_id": "pass0-01",
+    "recommended_max_rounds": 8,
+    "recommended_max_tokens": 2048,
+    "prompt": "When speculative decode fails alongside an output callback failure, the runtime wraps both failures inside an `AggregateError` (which may also contain nested `AggregateError` instances). Right now `isWebGpuBufferOrDeviceError(err)` in `inference/generate/inkling-chat.ts` returns `false` for an `AggregateError` even when one of its nested `.errors` is a WebGPU buffer or device loss error, preventing cache recovery.\n\nFix `isWebGpuBufferOrDeviceError` in `inference/generate/inkling-chat.ts` so it inspects `AggregateError` recursively (handling nested and cyclic `AggregateError` graphs safely without infinite recursion) and returns `true` whenever any contained error matches a WebGPU buffer or device failure."
+  },
+  {
+    "id": "pass0-02",
+    "title": "Keep resolved model ID consistent in Responses API",
+    "domain": "inference-serve",
+    "mode": "edit",
+    "difficulty": "medium",
+    "base_sha": "5db9578d8ce028b54215fe77b3486ac4154ed751",
+    "reference_sha": "bee232517ea7c564e25fc21e2fb11bbc4776e106",
+    "node_id": "nod_36c678e31a",
+    "artifact_id": "art_35f626ff1d",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/serve/inkling-responses-adapter.ts"
+    ],
+    "oracle_id": "pass0-02",
+    "recommended_max_rounds": 10,
+    "recommended_max_tokens": 2048,
+    "prompt": "In `inference/serve/inkling-responses-adapter.ts`, when a client sends a request to `withResponsesApi` with a model alias (such as `gpt-4o` or a custom alias) that the underlying Chat completions handler normalizes or falls back to a canonical model ID (for example `inkling-2-mini`), the Responses adapter still echoes the caller's raw `body.model` instead of the Chat backend's resolved `model`:\n1. In non-streaming mode, `resolvedModel` currently prefers `body.model` over `j.model`.\n2. In streaming SSE mode, `response.created` and `response.in_progress` are emitted immediately before reading the first Chat SSE chunk, and the chunk parser refuses to update `model` when `body.model` was non-empty.\n\nFix `withResponsesApi` in `inference/serve/inkling-responses-adapter.ts` so both non-streaming JSON responses and streaming SSE events (`response.created`, `response.in_progress`, and terminal events) consistently report the Chat backend's resolved model ID when present (falling back to `body.model` only if the backend omits `model` or ends before yielding a model chunk)."
+  },
+  {
+    "id": "pass0-03",
+    "title": "Hide 3-times-repeated trailing tool calls instead of forcing prose",
+    "domain": "inference-serve",
+    "mode": "edit",
+    "difficulty": "medium",
+    "base_sha": "2babc86ee6b9759725a68418356d08c284dfef4c",
+    "reference_sha": "4c88bd82738ad32d7f7cdbb27b507e3e9203de80",
+    "node_id": "nod_81bc90f2e8",
+    "artifact_id": "art_40756b4a61",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/serve/inkling-openai-handler.ts"
+    ],
+    "oracle_id": "pass0-03",
+    "recommended_max_rounds": 12,
+    "recommended_max_tokens": 2048,
+    "prompt": "In `inference/serve/inkling-openai-handler.ts`, when an agent repeats the exact same tool call 3 times in a row with the same result (`stuckLoopSig` is set and `giveUp` is false), the handler currently leaves all 3 repeated calls in the prompt, appends a user notice ('You already ran that exact tool call 3 times in a row...'), and forces `effectiveGenerationPrefix` to `<|message_model|><|content_text|>`. In practice, forcing a text-only generation prefix often causes local models to emit one prose sentence with no tool call, prematurely ending the agent session.\n\nUpdate `hideRepeatedSteps` and the prompt construction path in `inference/serve/inkling-openai-handler.ts` so that:\n1. `hideRepeatedSteps` accepts an optional trailing minimum run length (`tailMin`, defaulting to `STUCK_STEPS`) so a trailing run of repeated calls (2 repeats after the first call, i.e. 3 identical consecutive calls) can be collapsed and hidden.\n2. When `stuckLoopSig` is detected and `giveUp` is false, hide the repeated trailing steps via `hideRepeatedSteps(effectiveMessages, ...)` instead of appending the extra user notice or forcing `effectiveGenerationPrefix` to `<|content_text|>`. Keep both the user notice and forced text prefix when `stuckLoopSig && giveUp` is true."
+  },
+  {
+    "id": "pass0-04",
+    "title": "Propagate WebGPU device loss during next-turn prefix rewind",
+    "domain": "inference-serve",
+    "mode": "edit",
+    "difficulty": "medium",
+    "base_sha": "af57f84c2f2763455fea7574b249deb0278aba48",
+    "reference_sha": "50cd4fa05dbc215d349e253485f074e8be0737f2",
+    "node_id": "nod_eb3bb3e002",
+    "artifact_id": "art_afdd7661c4",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/serve/inkling-openai-handler.ts"
+    ],
+    "oracle_id": "pass0-04",
+    "recommended_max_rounds": 10,
+    "recommended_max_tokens": 2048,
+    "prompt": "In `inference/serve/inkling-openai-handler.ts`, `rewindBackend(backend, position)` catches and swallows every error by returning `0`. When a WebGPU device or buffer loss occurs while rewinding the KV prefix for the next chat turn (`prefixMatch < committedTokenIds.length`), swallowing the error causes the handler to silently fall back to `kept = 0` and keep driving a lost GPU device instead of triggering the handler's device-loss recovery path.\n\nUpdate `rewindBackend` and the next-turn rewind call site in `inference/serve/inkling-openai-handler.ts` so `rewindBackend` supports propagating WebGPU buffer/device errors (`isWebGpuBufferOrDeviceError(error)`) when requested, and enable propagation on the main turn prefix-rewind path while keeping non-GPU rewind failures returning `0`."
+  },
+  {
+    "id": "pass0-05",
+    "title": "Preserve exact shared-prefix rewind checkpoint across KV35 chat imports",
+    "domain": "inference-runtime",
+    "mode": "edit",
+    "difficulty": "medium",
+    "base_sha": "6047f454d98e519943e7c226bbbac8f7349ce7ae",
+    "reference_sha": "9dd8bd9b4569905bce28777eb1960825fb337a56",
+    "node_id": "nod_979a2d11c8",
+    "artifact_id": "art_3e808b82f5",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/runtime/inkling-kv-checkpoints.ts"
+    ],
+    "oracle_id": "pass0-05",
+    "recommended_max_rounds": 10,
+    "recommended_max_tokens": 2048,
+    "prompt": "In `inference/runtime/inkling-kv-checkpoints.ts`, `InklingStateSnapshots.keepPositionForImport` currently rounds `Math.min(preserveSnapshotsThrough, position)` down to a multiple of 8 whenever `geometry.blockedBy8` is true (KV35). Because each KV35 position has its own data and scale slot and imports write identical token values below the shared prefix length, rounding down to a multiple of 8 unnecessarily invalidates the exact branch checkpoint for agent preambles whose length is not a multiple of 8.\n\nUpdate `InklingStateSnapshots` in `inference/runtime/inkling-kv-checkpoints.ts` so `keepPositionForImport` preserves the exact `Math.min(preserveSnapshotsThrough, position)` cutoff without flooring to multiples of 8 (still returning `0` when `preserveSnapshotsThrough` is missing, non-integer, or `<= 0`)."
+  },
+  {
+    "id": "pass0-06",
+    "title": "Enforce InklingSpecEngine limits in resolveSpecHostConfig",
+    "domain": "inference-runtime",
+    "mode": "edit",
+    "difficulty": "medium",
+    "base_sha": "328c459c492fc37c06f2beb60c5c9d8e6e167ecd",
+    "reference_sha": "70d780ae9fbe04de07d3e477096f2f1d7062aeb9",
+    "node_id": "nod_47c04a8566",
+    "artifact_id": "art_5ef1425f21",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/runtime/inkling-spec-engine.ts",
+      "inference/runtime/inkling-spec-loop.ts"
+    ],
+    "oracle_id": "pass0-06",
+    "recommended_max_rounds": 10,
+    "recommended_max_tokens": 2048,
+    "prompt": "Query-string overrides parsed by `resolveSpecHostConfig` in `inference/runtime/inkling-spec-loop.ts` currently accept values that `InklingSpecEngine` rejects at runtime:\n1. `inkling_verify_submit_chunks` accepts up to `32`, even though `InklingSpecEngine` throws a `RangeError` above `16`.\n2. `inkling_wide_prefill` accepts up to `2048` and non-multiples of 8, even though `InklingSpecEngine` caps wide prefill at `InklingSpecEngine.MAX_WIDE_PREFILL_TOKENS` and requires multiples of 8.\n\nExpose `InklingSpecEngine.MAX_VERIFY_SUBMIT_CHUNKS = 16` in `inference/runtime/inkling-spec-engine.ts` (replacing the hardcoded `16` checks), and update `resolveSpecHostConfig` in `inference/runtime/inkling-spec-loop.ts` so `inkling_verify_submit_chunks` is bounded to `[1, InklingSpecEngine.MAX_VERIFY_SUBMIT_CHUNKS]` and `inkling_wide_prefill` is accepted only when in `[32, InklingSpecEngine.MAX_WIDE_PREFILL_TOKENS]` and divisible by 8 (otherwise falling back to `defaultWidePrefill`)."
+  },
+  {
+    "id": "pass0-07",
+    "title": "Enforce parked-chat RAM budget for composed speculative states",
+    "domain": "inference-runtime",
+    "mode": "edit",
+    "difficulty": "hard",
+    "base_sha": "cdfe176b9a5d2116fb8e7ed9b7efaeff55b51395",
+    "reference_sha": "456d318031b3a3facaf3cf9c40714ceb647898e4",
+    "node_id": "nod_3dced1c9cc",
+    "artifact_id": "art_f647af15bf",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/runtime/inkling-spec-loop.ts",
+      "inference/serve/inkling-openai-handler.ts"
+    ],
+    "oracle_id": "pass0-07",
+    "recommended_max_rounds": 14,
+    "recommended_max_tokens": 2048,
+    "prompt": "On 16 GB machines running composed speculative states (an `InklingExportedState` with `parts` plus nested `children` states for target and drafter), parked chats can exceed the configured checkpoint RAM budget:\n1. `createSpecLoopBackend` in `inference/runtime/inkling-spec-loop.ts` does not propagate `opts.checkpoints?.maxBytes` to `maxSavedChatBytes` or `loop.exportState(snapshot, maxStateBytes)`, nor does it wire `saveChatBytes()` when `loop.exportSnapshotBytes` is available.\n2. `parkChat` in `inference/serve/inkling-openai-handler.ts` only sums top-level `state.parts` byte lengths (ignoring recursive `state.children`), does not guard against an infinite eviction loop when `parkedChats.length === 0`, and does not re-check or evict using the actual exported state byte size after `backend.saveChat()` returns (skipping caching if a single exported state exceeds `maxBytes`).\n\nFix both files so composed speculative states are sized recursively across `parts` and `children`, `createSpecLoopBackend` wires `maxSavedChatBytes`, `saveChatBytes`, and passes `maxBytes` to `loop.exportState`, and `parkChat` strictly enforces `maxBytes` before and after `saveChat()`."
+  },
+  {
+    "id": "pass0-08",
+    "title": "Drain queued GPU work before speculative decode cooldown sleep",
+    "domain": "inference-runtime",
+    "mode": "edit",
+    "difficulty": "medium",
+    "base_sha": "ad1dbd8f446423b000f40e62c770f27f60e3d055",
+    "reference_sha": "93faf8c3c0869f4dcc78fc44e93e2d5f4d69d002",
+    "node_id": "nod_3d991382d0",
+    "artifact_id": "art_58d6d64a20",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/runtime/inkling-spec-loop.ts"
+    ],
+    "oracle_id": "pass0-08",
+    "recommended_max_rounds": 10,
+    "recommended_max_tokens": 2048,
+    "prompt": "In `inference/runtime/inkling-spec-loop.ts`, prefill cooldown waits for `this.target.device?.queue?.onSubmittedWorkDone?.()` and (when separate) `this.drafter.device.queue?.onSubmittedWorkDone?.()` before sleeping, so GPU work drains before the idle window begins. However, the decode burst cooldown path (`paceSleep(burstGapMs, opts.signal)`) sleeps immediately without draining queued GPU work first, so a non-fused drafter commit can still be running on the GPU during the cooldown sleep.\n\nUpdate `InklingSpecLoop` in `inference/runtime/inkling-spec-loop.ts` so both prefill cooldown and decode burst cooldown drain queued target and drafter GPU queues (and re-check `opts.signal?.throwIfAborted()`) before sleeping."
+  },
+  {
+    "id": "pass0-09",
+    "title": "Preserve repeated keys and validate timing in OPFS expert batch reads",
+    "domain": "inference-loader",
+    "mode": "edit",
+    "difficulty": "medium",
+    "base_sha": "f666fed0eaadff622124fa307d0298f458a4f22b",
+    "reference_sha": "d65e9b107f5509fdc66ba89ebf5b3f8a44cbca93",
+    "node_id": "nod_9f3d1a1bbd",
+    "artifact_id": "art_f8d2bb142d",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/loader/inkling-expert-cache.ts"
+    ],
+    "oracle_id": "pass0-09",
+    "recommended_max_rounds": 10,
+    "recommended_max_tokens": 2048,
+    "prompt": "In `inference/loader/inkling-expert-cache.ts`, `createOpfsSyncExpertStore`'s `readExpertsBatch(reqs)` validates worker responses by building a `Map<string, number>` keyed by `r.key` (`expectedLenByKey`) and checking `out.size !== expectedLenByKey.size`. This breaks positional verification when `reqs` contains repeated keys (or when the worker reorders entries), and it also silently ignores missing, negative, or non-finite `res.readMs` values.\n\nUpdate `readExpertsBatch` in `inference/loader/inkling-expert-cache.ts` to validate each worker result item positionally against `reqs[index]` (requiring exact `item.key === expected.key` and `item.buffer.byteLength === expected.byteLength`), and throw an error when `res.readMs` is not a finite non-negative number."
+  },
+  {
+    "id": "pass0-10",
+    "title": "Strictly validate checkpoint bridge Content-Range size probes",
+    "domain": "inference-loader",
+    "mode": "edit",
+    "difficulty": "medium",
+    "base_sha": "0d6812e642dffdfc078ec4817386450680289efd",
+    "reference_sha": "69805c67795010f3765902ef9c34d8c633d04ba0",
+    "node_id": "nod_e3a5639261",
+    "artifact_id": "art_94dd402cee",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/loader/checkpoint-bridge-client.ts"
+    ],
+    "oracle_id": "pass0-10",
+    "recommended_max_rounds": 10,
+    "recommended_max_tokens": 2048,
+    "prompt": "In `inference/loader/checkpoint-bridge-client.ts`, `createReadOnlyCheckpointBridgeStorage`'s size probe issues a `Range: bytes=0-0` GET fallback when `HEAD` does not yield a usable `Content-Length`. Currently it parses `Content-Range` with a loose `parseContentRangeTotalOnly` helper that accepts ANY range or `bytes */<nonzero>` on `206` or `416` responses.\n\nTighten the fallback size probe validation in `inference/loader/checkpoint-bridge-client.ts` so:\n1. On HTTP `206`, it caches and returns `range.total` ONLY when `parseContentRange(header)` succeeds with `range.start === 0` and `range.end === 0`.\n2. On HTTP `416`, it caches and returns `0` ONLY when `Content-Range` matches `bytes */0` (case-insensitive).\n3. Any other `206`/`416` `Content-Range` header is rejected by returning `undefined` without poisoning `sizeCache`."
+  },
+  {
+    "id": "pass0-11",
+    "title": "Default bounded expert slots to loop-weighted at or above 75% residency",
+    "domain": "inference-loader",
+    "mode": "edit",
+    "difficulty": "medium",
+    "base_sha": "359cafbf23f80f3b18c05fe066e04318023d41d6",
+    "reference_sha": "d2dabeabcf484c0a1634f3767689ef999c3bc86b",
+    "node_id": "nod_c774b75ffd",
+    "artifact_id": "art_c8ef949c30",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/loader/inkling-bounded-expert-cache.ts"
+    ],
+    "oracle_id": "pass0-11",
+    "recommended_max_rounds": 10,
+    "recommended_max_tokens": 2048,
+    "prompt": "In `inference/loader/inkling-bounded-expert-cache.ts`, `planBoundedExpertSlots` currently defaults to `\"loop-resident\"` (splitting remaining outer-layer slots evenly) when `maxExpertGpuBytes` is at or above `BOUNDED_WEIGHTED_DEFAULT_BELOW_FULL_FRACTION` (0.75) of full residency and no explicit `policy` or `layerWeights` is provided. On 16 GB profiles around 6.5 GiB (~83% of full residency), giving the remaining outer-layer slots according to published per-layer demand (`\"loop-weighted\"`) cuts expert cache misses without adding loop-layer syncs.\n\nUpdate `planBoundedExpertSlots` in `inference/loader/inkling-bounded-expert-cache.ts` so that when `policy` is omitted and `slotsByLayer` is not set:\n1. Passing `layerWeights` selects `\"loop-weighted\"`.\n2. Without `layerWeights`, budgets below `BOUNDED_WEIGHTED_DEFAULT_BELOW_FULL_FRACTION` of full residency select `\"weighted\"`, and budgets at or above that fraction select `\"loop-weighted\"`.\n3. An explicit `policy` (such as `\"loop-resident\"` or `\"uniform\"`) always wins."
+  },
+  {
+    "id": "pass0-12",
+    "title": "Reject conflicting OPFS shard sizes before batch range I/O",
+    "domain": "inference-loader",
+    "mode": "edit",
+    "difficulty": "easy",
+    "base_sha": "c861ace338b1e9753f8a2c2d7830c4543b713d56",
+    "reference_sha": "328c459c492fc37c06f2beb60c5c9d8e6e167ecd",
+    "node_id": "nod_f5e81b734c",
+    "artifact_id": "art_a5affc1598",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/loader/inkling-opfs-store.ts"
+    ],
+    "oracle_id": "pass0-12",
+    "recommended_max_rounds": 10,
+    "recommended_max_tokens": 2048,
+    "prompt": "In `inference/loader/inkling-opfs-store.ts`, `openOpfsChunkStorage`'s `readRanges(requests, signal)` validates each request's digest and `[offset, offset + length)` individually, but does not check whether two requests in the same batch reference the same `digest` with conflicting `expectedBytes` values. If conflicting `expectedBytes` slip through into worker batch I/O, one size overwrites the other.\n\nUpdate `inference/loader/inkling-opfs-store.ts` so batch range validation rejects any request batch where the same `digest` appears with two different `expectedBytes` values by throwing a `RangeError` before starting any storage or worker I/O."
+  },
+  {
+    "id": "pass0-13",
+    "title": "Preserve AbortError priority when OPFS disk space runs out",
+    "domain": "inference-loader",
+    "mode": "edit",
+    "difficulty": "easy",
+    "base_sha": "a4464f78ab7b27ba0d3202aaa66a159ec316fef7",
+    "reference_sha": "446ee647a6a7fcb32dbb67f2aaf08f2d593a9d6f",
+    "node_id": "nod_451ca2a0f8",
+    "artifact_id": "art_d291426681",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/loader/inkling-opfs-store.ts"
+    ],
+    "oracle_id": "pass0-13",
+    "recommended_max_rounds": 10,
+    "recommended_max_tokens": 2048,
+    "prompt": "In `inference/loader/inkling-opfs-store.ts`, `ensureInklingPack` calls `await freeBytes()` both during the pre-download storage check and inside the `isQuotaExceededError(e)` catch block, and then immediately throws `storageFullError(...)` BEFORE checking `signal.throwIfAborted()`. If the caller aborted the download while `freeBytes()` was pending, `ensureInklingPack` reports a storage-full error instead of the caller's cancellation (`AbortError`).\n\nFix both paths in `ensureInklingPack` (`inference/loader/inkling-opfs-store.ts`) so `signal?.throwIfAborted()` runs after `await freeBytes()` and before throwing `storageFullError(...)`."
+  },
+  {
+    "id": "pass0-14",
+    "title": "Stop rewarding silent separation outputs in siSdr",
+    "domain": "live-voice-dsp",
+    "mode": "edit",
+    "difficulty": "easy",
+    "base_sha": "bdbfb8040e0e276d685a421c2921492b84b1b710",
+    "reference_sha": "25f9878d868392bab20e9addcffcaf489fa74bed",
+    "node_id": "nod_18e7657d12",
+    "artifact_id": "art_e54fb1f431",
+    "saga_hint": "sag_speech_agent",
+    "target_files": [
+      "sagas/live-voice/data/sep-bench.ts"
+    ],
+    "oracle_id": "pass0-14",
+    "recommended_max_rounds": 8,
+    "recommended_max_tokens": 2048,
+    "prompt": "In `sagas/live-voice/data/sep-bench.ts`, `siSdr(est, ref, idx)` computes `10 * Math.log10((t + 1e-12) / (n + 1e-12))` and `alpha = es / (ss + 1e-12)`. That absolute `1e-12` energy floor causes two bugs:\n1. An all-zero (silent) estimate gives `t = 0`, `n = 0`, which evaluates to `10 * log10(1e-12 / 1e-12) = 0 dB` instead of a severe penalty, rewarding silent outputs.\n2. Adding an absolute floor breaks scale invariance when the estimate is scaled down.\n\nFix `siSdr` in `sagas/live-voice/data/sep-bench.ts` so:\n- Zero-correlation / silent estimates (`es === 0`) return `-120` dB.\n- No absolute `1e-12` epsilon is added to `ss`, `t`, or `n` (preserving exact scale invariance).\n- Finite results (including exact reconstructions where `n === 0`) are clamped to `[-120, 120]` dB."
+  },
+  {
+    "id": "pass0-15",
+    "title": "Reject truncated FLAC streams and prevent unary infinite loops",
+    "domain": "live-voice-parser",
+    "mode": "edit",
+    "difficulty": "medium",
+    "base_sha": "a481a8cd1072d5b212245da4633df16bc433f3d3",
+    "reference_sha": "920349dbd8545e5630394d71f1a59a1e6e58218d",
+    "node_id": "nod_3ca6694973",
+    "artifact_id": "art_78330af412",
+    "saga_hint": "sag_speech_agent",
+    "target_files": [
+      "sagas/live-voice/data/flac.ts"
+    ],
+    "oracle_id": "pass0-15",
+    "recommended_max_rounds": 10,
+    "recommended_max_tokens": 2048,
+    "prompt": "The pure-TypeScript FLAC decoder `decodeFlac(buf)` in `sagas/live-voice/data/flac.ts` lacks bounds checks on truncated inputs:\n1. `Bits.u(n)` does not check whether `this.p + n > this.b.length * 8`.\n2. `Bits.unary()` uses an unbounded `for (;;)` loop, which hangs forever on a truncated or all-zero frame payload.\n3. Metadata block parsing does not check `p + 4 > buf.length`, `p + 4 + len > buf.length`, or `len !== 34` for `STREAMINFO` (block type 0).\n\nHarden `sagas/live-voice/data/flac.ts` so every one of those truncated or malformed FLAC inputs throws a clear `Error` immediately instead of reading out of bounds or looping infinitely, while valid FLAC files continue to decode identically."
+  },
+  {
+    "id": "pass0-16",
+    "title": "Stop cancelled speechSynthesis callbacks from ending the next turn early",
+    "domain": "live-voice-runtime",
+    "mode": "edit",
+    "difficulty": "easy",
+    "base_sha": "531364bfe25b6f16429c060313f792d4e9a90ac8",
+    "reference_sha": "6b6d773116f03780d794416a6dee26b1aebcd207",
+    "node_id": "nod_9781515842",
+    "artifact_id": "art_2ec85380e4",
+    "saga_hint": "sag_speech_agent",
+    "target_files": [
+      "sagas/live-voice/app/speech-io.ts"
+    ],
+    "oracle_id": "pass0-16",
+    "recommended_max_rounds": 8,
+    "recommended_max_tokens": 2048,
+    "prompt": "In `sagas/live-voice/app/speech-io.ts`, `createOnDeviceSpeech` calls `speechSynthesis.cancel()` inside `cancel()`, which triggers `onerror` or `onend` asynchronously on the previously queued `SpeechSynthesisUtterance` objects. If the next spoken turn has already started queuing utterances before those stale callbacks fire, the old callbacks decrement `queued` and invoke `idle()`, prematurely ending the new turn.\n\nFix `createOnDeviceSpeech` in `sagas/live-voice/app/speech-io.ts` by tagging each utterance with a generation counter that increments on `cancel()`, ignoring any late `onend` or `onerror` callback whose captured generation does not match the current generation."
+  },
+  {
+    "id": "pass0-17",
+    "title": "Keep listening through the first long mid-question pause in DuplexController",
+    "domain": "live-voice-state",
+    "mode": "edit",
+    "difficulty": "hard",
+    "base_sha": "d2713828e03f9c027e273d5bd2d7625fcc093402",
+    "reference_sha": "a04a654241b9c52a43ed4b00f21b3f751a77ad09",
+    "node_id": "nod_9781515842",
+    "artifact_id": "art_0e90b62bd6",
+    "saga_hint": "sag_speech_agent",
+    "target_files": [
+      "sagas/live-voice/app/duplex-controller.ts"
+    ],
+    "oracle_id": "pass0-17",
+    "recommended_max_rounds": 12,
+    "recommended_max_tokens": 2048,
+    "prompt": "In `sagas/live-voice/app/duplex-controller.ts`, `DuplexController` switches from `hesitationHangoverMs` (default 960 ms) to the shorter `eotHangoverMs` (default 720 ms) whenever `activeSpeechRows >= fullTurnSpeechRows` (1280 ms) OR `pauseCount >= 1`. As a result, when a speaker delivers a long first clause (> 1.28 s) and then pauses for ~800 ms to think before finishing their question, the controller already considers it a full turn and cuts in at 720 ms with a false `TURN_START`.\n\nUpdate `DuplexController` in `sagas/live-voice/app/duplex-controller.ts` so it stays on `hesitationHangoverMs` during the first pause regardless of how long the opening clause was, and only switches to `eotHangoverMs` after speech has actually resumed following a pause of at least 3 silent rows (`resumedAfterPause`, reset on new `USER_ONSET`, `YIELD`, and `reset()`)."
+  },
+  {
+    "id": "pass0-18",
+    "title": "Add --json-only fetch filter and gaps floor-transfer estimator to open-yap.ts",
+    "domain": "live-voice-cli",
+    "mode": "edit",
+    "difficulty": "hard",
+    "base_sha": "b53b803717bb9491b592f1fb23d1dea0ebafbbdf",
+    "reference_sha": "887aceb81bea02bddb40ce8bfcda4ee0fc310e4f",
+    "node_id": "nod_18e7657d12",
+    "artifact_id": "art_f12468760e",
+    "saga_hint": "sag_speech_agent",
+    "target_files": [
+      "sagas/live-voice/data/open-yap.ts"
+    ],
+    "oracle_id": "pass0-18",
+    "recommended_max_rounds": 14,
+    "recommended_max_tokens": 2048,
+    "prompt": "Extend `sagas/live-voice/data/open-yap.ts` with two features:\n1. Support `--json-only` in `cmdFetch` so it downloads only `.json` members from the tar archive.\n2. Add a `gaps` subcommand (`bun open-yap.ts gaps [--out DIR]`) that reads all `*.json` conversation transcripts in `OUT` and computes floor-transfer offset statistics:\n   - For each speaker side (`\"a\"` and `\"b\"`), merge consecutive words where `word.start - currentUnit.e < 0.2` (200 ms) into a single speech unit `{ s, e, n }`.\n   - Drop backchannel units where `n <= 2 && e - s <= 1` (at most 2 words and at most 1.0 second duration) so backchannels never take the floor.\n   - Sort all remaining units across both speakers by start time `s` ascending. Walk them tracking the previous speaker `prev` and each side's latest unit `last[side]`. When `prev === other && last[other]`: if `last[other].e > u.e` (the unit is wholly contained inside the other speaker's speech), skip it (leave floor with `other`); otherwise record offset `u.s - last[other].e` (negative = overlap).\n   - Print a single JSON object to stdout with keys: `conversations`, `transitions`, `median_ms`, `gaps_only_median_ms`, `median_of_conversation_medians_ms`, `overlapped_pct`, and `over_940ms_pct` (ms values rounded to integer, pct values rounded to 1 decimal place). Exit non-zero if `OUT` has no `.json` files."
+  },
+  {
+    "id": "pass0-19",
+    "title": "Review & localize missing draft GPU time accounting for discarded confidence drafts",
+    "domain": "commons-review",
+    "mode": "review_triage",
+    "difficulty": "hard",
+    "base_sha": "9665fb76000822ed3cb1c6167a5bfb4ff87c2e0f",
+    "reference_sha": "a2122c001b99a0f5b8f935cb8a56352df88b1d6a",
+    "node_id": "nod_0901733554",
+    "artifact_id": "art_816532d1e1",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/runtime/inkling-spec-loop.ts"
+    ],
+    "review_expected": {
+      "verdict": "request_changes",
+      "file": "inference/runtime/inkling-spec-loop.ts",
+      "expected_symbols": [
+        "hasDraftGpu",
+        "decodeDraftGpuSum",
+        "generate",
+        "InklingSpecLoop"
+      ],
+      "line_window": [
+        2265,
+        2315
+      ],
+      "required_concept_groups": [
+        [
+          "draftgpums",
+          "hasdraftgpu"
+        ],
+        [
+          "numdrafted",
+          "discard",
+          "confidence",
+          "zero",
+          "0"
+        ],
+        [
+          "null",
+          "missing",
+          "false",
+          "underreport",
+          "partial"
+        ]
+      ]
+    },
+    "recommended_max_rounds": 8,
+    "recommended_max_tokens": 1536,
+    "prompt": "You are acting as a Commons code reviewer inspecting `inference/runtime/inkling-spec-loop.ts`. A contributor reported that speculative decode summaries sometimes report an artificially low `decodeDraftGpuMs` total when confidence-based drafting runs and discards its draft (so `rec.numDrafted === 0`) on a step whose GPU timestamp query is missing (`rec.draftGpuMs === null`).\n\nDo NOT edit any files. Inspect `inference/runtime/inkling-spec-loop.ts`, localize the exact defect, and submit your structured JSON review using `submit_review` (or return a single JSON object) with fields: `verdict` (`\"request_changes\"` or `\"approve\"`), `file`, `symbol`, `line_start`, `line_end`, `root_cause`, `concrete_scenario`, `proposed_fix`, and `referenced_files`."
+  },
+  {
+    "id": "pass0-20",
+    "title": "Review & localize late-cancellation prefix persistence race",
+    "domain": "commons-review",
+    "mode": "review_triage",
+    "difficulty": "hard",
+    "base_sha": "2ab9976ec321dbae6af700d6c487338f68ed3013",
+    "reference_sha": "f30ea24b3ea4b94ca7d09280989b72f40b1903e5",
+    "node_id": "nod_f978adc20f",
+    "artifact_id": "art_75ee5819a5",
+    "saga_hint": "sag_16gb_inkling",
+    "target_files": [
+      "inference/serve/inkling-openai-handler.ts"
+    ],
+    "review_expected": {
+      "verdict": "request_changes",
+      "file": "inference/serve/inkling-openai-handler.ts",
+      "expected_symbols": [
+        "createInklingOpenAIHandler",
+        "schedulePersist",
+        "persistPrefixes",
+        "stopReason"
+      ],
+      "line_window": [
+        3215,
+        3260
+      ],
+      "required_concept_groups": [
+        [
+          "params.signal.aborted",
+          "signal.aborted",
+          "aborted"
+        ],
+        [
+          "stopreason",
+          "turnstate"
+        ],
+        [
+          "persistprefixes",
+          "schedulepersist",
+          "release",
+          "next chat",
+          "block"
+        ]
+      ]
+    },
+    "recommended_max_rounds": 8,
+    "recommended_max_tokens": 1536,
+    "prompt": "You are acting as a Commons code reviewer inspecting `inference/serve/inkling-openai-handler.ts`. Users reported that when a chat reply is cancelled right at the end of generation (a late cancellation where the loop already exited with `eos`/`length` before the abort signal fired), the next chat still gets queued behind a background KV prefix persistence write even though the cancelled request was already marked aborted in its return value.\n\nDo NOT edit any files. Inspect `inference/serve/inkling-openai-handler.ts`, localize the exact guard bug, and submit your structured JSON review using `submit_review` (or return a single JSON object) with fields: `verdict` (`\"request_changes\"` or `\"approve\"`), `file`, `symbol`, `line_start`, `line_end`, `root_cause`, `concrete_scenario`, `proposed_fix`, and `referenced_files`."
+  }
+]

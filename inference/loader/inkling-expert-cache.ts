@@ -182,12 +182,31 @@ self.onmessage = async (ev) => {
 			if (typeof fileHandle.createSyncAccessHandle !== "function") {
 				throw new Error("FileSystemSyncAccessHandle is unavailable in this Worker");
 			}
-			syncHandle = await fileHandle.createSyncAccessHandle();
-			const curSize = syncHandle.getSize();
-			if (curSize < openedTotalBytes) {
-				syncHandle.truncate(openedTotalBytes);
+			const handle = await fileHandle.createSyncAccessHandle();
+			try {
+				const curSize = handle.getSize();
+				if (curSize < openedTotalBytes) {
+					handle.truncate(openedTotalBytes);
+				}
+				const size = handle.getSize();
+				syncHandle = handle;
+				reply(id, true, { size });
+			} catch (openErr) {
+				try { handle.close(); } catch (_) {}
+				throw openErr;
 			}
-			reply(id, true, { size: syncHandle.getSize() });
+			return;
+		}
+		if (msg.cmd === "close") {
+			if (syncHandle) {
+				try { syncHandle.flush(); } catch (_) {}
+				try { syncHandle.close(); } catch (_) {}
+				syncHandle = null;
+			}
+			if (msg.removeFile && dirHandle && openedFileName) {
+				try { await dirHandle.removeEntry(openedFileName); } catch (_) {}
+			}
+			reply(id, true, { closed: true });
 			return;
 		}
 		if (!syncHandle) throw new Error("OPFS sync handle is not open");
@@ -196,9 +215,14 @@ self.onmessage = async (ev) => {
 			if (msg.offset < 0 || msg.offset + view.byteLength > openedTotalBytes) {
 				throw new RangeError("OPFS write out of bounds");
 			}
-			const written = syncHandle.write(view, { at: msg.offset });
-			if (written !== view.byteLength) {
-				throw new Error("Short OPFS write: " + written + " != " + view.byteLength);
+			let written = 0;
+			while (written < view.byteLength) {
+				const chunk = written === 0 ? view : view.subarray(written);
+				const n = syncHandle.write(chunk, { at: msg.offset + written });
+				if (!(n > 0)) {
+					throw new Error("Short OPFS write: " + written + " != " + view.byteLength);
+				}
+				written += n;
 			}
 			reply(id, true, { written });
 			return;
@@ -220,25 +244,20 @@ self.onmessage = async (ev) => {
 				}
 				const ab = new ArrayBuffer(r.byteLength);
 				const view = new Uint8Array(ab);
-				const got = syncHandle.read(view, { at: r.offset });
-				if (got !== r.byteLength) {
-					throw new Error("Short OPFS read: " + got + " != " + r.byteLength);
+				let read = 0;
+				while (read < r.byteLength) {
+					const chunk = read === 0 ? view : view.subarray(read);
+					const got = syncHandle.read(chunk, { at: r.offset + read });
+					if (!(got > 0)) {
+						throw new Error("Short OPFS read: " + read + " != " + r.byteLength);
+					}
+					read += got;
 				}
 				results.push({ key: r.key, buffer: ab });
 				transfers.push(ab);
 			}
 			const readMs = performance.now() - t0;
 			reply(id, true, { results, readMs }, transfers);
-			return;
-		}
-		if (msg.cmd === "close") {
-			try { syncHandle.flush(); } catch (_) {}
-			try { syncHandle.close(); } catch (_) {}
-			syncHandle = null;
-			if (msg.removeFile && dirHandle && openedFileName) {
-				try { await dirHandle.removeEntry(openedFileName); } catch (_) {}
-			}
-			reply(id, true, { closed: true });
 			return;
 		}
 		throw new Error("Unknown worker command: " + msg.cmd);
@@ -302,6 +321,8 @@ export async function createOpfsSyncExpertStore(opts: {
 
 	let nextId = 1;
 	let destroyed = false;
+	let closing = false;
+	let terminated = false;
 	let closePromise: Promise<void> | undefined;
 	let workerFatalError: Error | null = null;
 	const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
@@ -312,30 +333,65 @@ export async function createOpfsSyncExpertStore(opts: {
 	let writeOps = 0;
 	let bytesWritten = 0;
 
+	const detachWorker = () => {
+		worker.onmessage = null;
+		worker.onerror = null;
+		worker.onmessageerror = null;
+	};
+
+	const terminateWorker = () => {
+		if (terminated) return;
+		terminated = true;
+		try {
+			worker.terminate();
+		} catch {
+			// ignore terminate errors on already-dead workers
+		}
+	};
+
 	const rejectAllPending = (err: Error) => {
 		workerFatalError = workerFatalError ?? err;
 		for (const p of pending.values()) p.reject(err);
 		pending.clear();
 	};
 
+	const failWorker = (err: Error) => {
+		const fatal = workerFatalError ?? err;
+		workerFatalError = fatal;
+		detachWorker();
+		revokeBlob();
+		terminateWorker();
+		rejectAllPending(fatal);
+	};
+
 	worker.onmessage = (ev: MessageEvent) => {
-		const msg = ev.data as { id?: number; ok?: boolean; payload?: unknown; error?: string } | null;
-		if (!msg || typeof msg.id !== "number") return;
+		const msg = ev.data as { id?: unknown; ok?: unknown; payload?: unknown; error?: unknown } | null;
+		if (!msg || typeof msg !== "object" || typeof msg.id !== "number" || typeof msg.ok !== "boolean") {
+			failWorker(new Error("OPFS worker sent malformed reply"));
+			return;
+		}
 		const entry = pending.get(msg.id);
 		if (!entry) return;
 		pending.delete(msg.id);
 		if (msg.ok) entry.resolve(msg.payload);
-		else entry.reject(new Error(msg.error || "OPFS worker error"));
+		else entry.reject(new Error(typeof msg.error === "string" && msg.error ? msg.error : "OPFS worker error"));
 	};
 	worker.onerror = (ev: ErrorEvent) => {
-		rejectAllPending(new Error(`OPFS worker crashed: ${ev.message || "load/runtime error"}`));
+		ev.preventDefault?.();
+		failWorker(new Error(`OPFS worker crashed: ${ev.message || "load/runtime error"}`));
 	};
 	worker.onmessageerror = () => {
-		rejectAllPending(new Error("OPFS worker message deserialization error"));
+		failWorker(new Error("OPFS worker message deserialization error"));
 	};
 
-	const rpc = <T>(cmd: Record<string, unknown>, transfers: Transferable[] = []): Promise<T> => {
-		if (destroyed || closePromise) return Promise.reject(new Error("OpfsSyncExpertStore has been destroyed"));
+	const rpc = <T>(
+		cmd: Record<string, unknown>,
+		transfers: Transferable[] = [],
+		allowDuringClose = false,
+	): Promise<T> => {
+		if (destroyed || (!allowDuringClose && (closing || closePromise))) {
+			return Promise.reject(new Error("OpfsSyncExpertStore has been destroyed"));
+		}
 		if (workerFatalError) return Promise.reject(workerFatalError);
 		const id = nextId++;
 		return new Promise<T>((resolve, reject) => {
@@ -366,9 +422,8 @@ export async function createOpfsSyncExpertStore(opts: {
 		}
 		revokeBlob();
 	} catch (err) {
-		revokeBlob();
 		destroyed = true;
-		worker.terminate();
+		failWorker(err instanceof Error ? err : new Error(String(err)));
 		throw err;
 	}
 
@@ -379,16 +434,32 @@ export async function createOpfsSyncExpertStore(opts: {
 				throw new RangeError(`OPFS readExpertsBatch out of bounds: ${r.offset}+${r.byteLength}`);
 			}
 		}
-		const res = await rpc<{ results: Array<{ key: string; buffer: ArrayBuffer }>; readMs: number }>({
+		const res = await rpc<{ results?: unknown; readMs?: unknown }>({
 			cmd: "readBatch",
 			reqs: reqs.map((r) => ({ key: r.key, offset: r.offset, byteLength: r.byteLength })),
 		});
+		if (!res || typeof res !== "object" || !Array.isArray(res.results) || res.results.length !== reqs.length) {
+			throw new Error("OPFS worker returned malformed readBatch response");
+		}
 		const out = new Map<string, Uint8Array>();
 		let batchBytes = 0;
-		for (const item of res.results) {
+		for (const [index, rawItem] of res.results.entries()) {
+			const expected = reqs[index]!;
+			const item = rawItem as { key?: unknown; buffer?: unknown } | null;
+			if (!item || typeof item !== "object" || typeof item.key !== "string" || !(item.buffer instanceof ArrayBuffer)) {
+				throw new Error("OPFS worker returned malformed readBatch item");
+			}
+			if (item.key !== expected.key || item.buffer.byteLength !== expected.byteLength) {
+				throw new Error(
+					`OPFS worker readBatch mismatch for key "${item.key}": got ${item.buffer.byteLength} B, expected ${expected.byteLength} B for key "${expected.key}"`,
+				);
+			}
 			const u8 = new Uint8Array(item.buffer);
 			out.set(item.key, u8);
 			batchBytes += u8.byteLength;
+		}
+		if (typeof res.readMs !== "number" || !Number.isFinite(res.readMs) || res.readMs < 0) {
+			throw new Error("OPFS worker returned invalid readBatch timing");
 		}
 		readOps += reqs.length;
 		bytesRead += batchBytes;
@@ -429,24 +500,32 @@ export async function createOpfsSyncExpertStore(opts: {
 		},
 		destroy(destroyOpts: { removeFile?: boolean } = {}): Promise<void> {
 			// The first caller owns close, including whether the file is removed.
-			return closePromise ??= (async () => {
-				let closeTimer: ReturnType<typeof setTimeout> | undefined;
-				try {
-					await Promise.race([
-						rpc({ cmd: "close", removeFile: destroyOpts.removeFile !== false }),
-						new Promise<never>((_, reject) => {
-							closeTimer = setTimeout(() => reject(new Error("OPFS worker close timed out")), 1000);
-						}),
-					]);
-				} catch {
-					// ignore close error on teardown
-				} finally {
-					clearTimeout(closeTimer);
-					destroyed = true;
-					rejectAllPending(new Error("OpfsSyncExpertStore destroyed"));
-					worker.terminate();
-				}
-			})();
+			if (!closePromise) {
+				closing = true;
+				closePromise = (async () => {
+					let closeTimer: ReturnType<typeof setTimeout> | undefined;
+					try {
+						if (!destroyed && !workerFatalError) {
+							await Promise.race([
+								rpc({ cmd: "close", removeFile: destroyOpts.removeFile !== false }, [], true),
+								new Promise<never>((_, reject) => {
+									closeTimer = setTimeout(() => reject(new Error("OPFS worker close timed out")), 1000);
+								}),
+							]);
+						}
+					} catch {
+						// ignore close error on teardown
+					} finally {
+						clearTimeout(closeTimer);
+						destroyed = true;
+						detachWorker();
+						revokeBlob();
+						rejectAllPending(new Error("OpfsSyncExpertStore destroyed"));
+						terminateWorker();
+					}
+				})();
+			}
+			return closePromise;
 		},
 	};
 }
@@ -656,7 +735,7 @@ export class InklingExpertCache {
 	private readonly slots: SlotRecord[];
 	private readonly expertToSlot: Int32Array;
 	private readonly slotTableHost: Uint32Array;
-	private readonly inFlightLoads = new Map<string, { promise: Promise<number>; fromPrefetch: boolean }>();
+	private readonly inFlightLoads = new Map<string, Promise<number | Uint8Array>>();
 	private readonly pendingDemandLoads = new Set<string>();
 	private acquireTail: Promise<void> = Promise.resolve();
 
@@ -904,16 +983,17 @@ export class InklingExpertCache {
 					// A failed optional read can be retried by a demand waiter. Upload failures still propagate.
 					if (bytes === undefined) return -1;
 					const slotIdx = this.installIntoGpuSlot(item.layer, item.expertId, bytes, true);
-					this.prefetchesCompleted++;
+					if (slotIdx >= 0) this.prefetchesCompleted++;
+					if (slotIdx < 0 && this.pendingDemandLoads.has(item.key)) return bytes;
 					return slotIdx;
 				})
 				.finally(() => {
 					const cur = this.inFlightLoads.get(item.key);
-					if (cur && cur.promise === perExpertPromise) this.inFlightLoads.delete(item.key);
+					if (cur === perExpertPromise) this.inFlightLoads.delete(item.key);
 				});
 			// Prevent unhandled rejection when prefetch is fire-and-forget and destroyed mid-flight
 			perExpertPromise.catch(() => {});
-			this.inFlightLoads.set(item.key, { promise: perExpertPromise, fromPrefetch: true });
+			this.inFlightLoads.set(item.key, perExpertPromise);
 		}
 		return scheduled;
 	}
@@ -957,7 +1037,7 @@ export class InklingExpertCache {
 		let stepColdMisses = 0;
 
 		const pinnedHere: number[] = [];
-		const inFlightAwaits: Array<{ eid: number; promise: Promise<number> }> = [];
+		const inFlightAwaits: Array<{ eid: number; promise: Promise<number | Uint8Array> }> = [];
 		const coldFetchList: Array<{ eid: number; key: string; offset: number }> = [];
 
 		const unpinRollback = () => {
@@ -994,7 +1074,7 @@ export class InklingExpertCache {
 					this.pendingDemandLoads.add(key);
 					const inflight = this.inFlightLoads.get(key);
 					if (inflight) {
-						inFlightAwaits.push({ eid, promise: inflight.promise });
+						inFlightAwaits.push({ eid, promise: inflight });
 					} else {
 						this.coldMisses++;
 						stepColdMisses++;
@@ -1018,10 +1098,15 @@ export class InklingExpertCache {
 			if (inFlightAwaits.length > 0) {
 				const resolvedSlots = await Promise.all(inFlightAwaits.map((x) => x.promise));
 				this.assertAlive();
-				const fallbackEids: number[] = [];
+				const fallbacks: Array<{ eid: number; bytes?: Uint8Array }> = [];
 				for (let i = 0; i < inFlightAwaits.length; i++) {
 					const eid = inFlightAwaits[i]!.eid;
-					const slotIdx = resolvedSlots[i]!;
+					const result = resolvedSlots[i]!;
+					if (typeof result !== "number") {
+						fallbacks.push({ eid, bytes: result });
+						continue;
+					}
+					const slotIdx = result;
 					const rec = this.slots[slotIdx];
 					if (rec?.layer === layer && rec.expertId === eid) {
 						this.prefetchCoalesced++;
@@ -1032,14 +1117,22 @@ export class InklingExpertCache {
 						rec.fromPrefetchUnused = false;
 						pinnedHere.push(slotIdx);
 					} else {
-						fallbackEids.push(eid);
+						fallbacks.push({ eid });
 					}
 				}
-				for (const eid of fallbackEids) {
-					// Read on demand if the prefetch failed or was evicted before this waiter pinned it.
+				for (let i = 0; i < fallbacks.length; i++) {
+					const { eid, bytes: prefetched } = fallbacks[i]!;
 					this.coldMisses++;
 					stepColdMisses++;
-					const bytes = await this.coldStore.readExpert(this.coldOffsetOf(layer, eid), this.expertByteLength);
+					// Preserve the read's opportunity for earlier leases to release unless
+					// every remaining fallback can install with the current capacity.
+					let slotsNeeded = fallbacks.length - i + coldFetchList.length;
+					const canReuse = prefetched !== undefined && this.slots.some(
+						(slot) => slot.pinCount === 0 && --slotsNeeded === 0,
+					);
+					const bytes = canReuse
+						? prefetched
+						: await this.coldStore.readExpert(this.coldOffsetOf(layer, eid), this.expertByteLength);
 					this.assertAlive();
 					const freshSlot = this.installIntoGpuSlot(layer, eid, bytes, false, true);
 					pinnedHere.push(freshSlot);
@@ -1104,7 +1197,7 @@ export class InklingExpertCache {
 	/** Wait for all currently scheduled background prefetches to settle. */
 	async drainPrefetches(): Promise<void> {
 		if (this.inFlightLoads.size === 0) return;
-		await Promise.allSettled(Array.from(this.inFlightLoads.values(), (x) => x.promise));
+		await Promise.allSettled(this.inFlightLoads.values());
 	}
 
 	telemetry(): ExpertCacheTelemetry {
@@ -1181,7 +1274,7 @@ export class InklingExpertCache {
 		}
 	}
 
-	private pickVictimSlot(): SlotRecord {
+	private pickVictimSlot(): SlotRecord | null {
 		// 1. Prefer any free slot first
 		for (const s of this.slots) {
 			if (s.layer < 0 && s.pinCount === 0) return s;
@@ -1206,9 +1299,6 @@ export class InklingExpertCache {
 				best = s;
 				bestScore = score;
 			}
-		}
-		if (!best) {
-			throw new Error("All GPU expert cache slots are currently pinned — cannot evict");
 		}
 		return best;
 	}
@@ -1242,6 +1332,11 @@ export class InklingExpertCache {
 		}
 
 		const victim = this.pickVictimSlot();
+		if (!victim) {
+			// A joined demand can retry once the previous visit releases its lease.
+			if (fromPrefetch) return -1;
+			throw new Error("All GPU expert cache slots are currently pinned — cannot evict");
+		}
 		if (victim.layer >= 0) {
 			const oldFlat = this.flatIdx(victim.layer, victim.expertId);
 			this.writeSlotTableEntry(oldFlat, INKLING_COLD_SLOT_SENTINEL);

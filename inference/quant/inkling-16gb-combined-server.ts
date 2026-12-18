@@ -152,7 +152,7 @@ Bun.serve({
 			return respond("Method Not Allowed", 405, "text/plain; charset=utf-8");
 		}
 		if (path === "/" || path === "/index.html") {
-			return respond(HTML, 200, "text/html; charset=utf-8");
+			return respond(HTML.replace('src="/app.js"', 'src="app.js"'), 200, "text/html; charset=utf-8");
 		}
 		if (path === "/app.js") {
 			return respond(appJs, 200, "application/javascript; charset=utf-8");

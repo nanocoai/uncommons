@@ -3,7 +3,7 @@
 // Each conversation has one clean track per speaker, so a+b is a natural two-speaker mixture with
 // exact references. Clips are cut around word-timed overlap and labelled backchannel or overlap.
 //
-//   bun sep-bench.ts build  [--src DIR] [--out DIR] [--rate 16000] [--per-conv 30|all]
+//   bun sep-bench.ts build  [--src DIR] [--out DIR] [--rate 16000] [--per-conv 30|all] [--only conv_x,conv_y]
 //   bun sep-bench.ts score  --est DIR [--out DIR]     # DIR holds <clip>.s1.wav and <clip>.s2.wav
 //   bun sep-bench.ts baseline mixture|oracle-irm [--out DIR]
 //
@@ -11,10 +11,10 @@
 // Scores are permutation-invariant SI-SDR and SI-SDRi (vs. the unprocessed mixture), on the whole
 // clip and on the overlap regions alone, aggregated by kind.
 
-import { existsSync, mkdirSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { decodeFlac } from "./flac.ts";
+import { openFlacStream, type FlacStream } from "./flac.ts";
 
 const args = process.argv.slice(2);
 const opt = (k: string, d?: string) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
@@ -95,14 +95,19 @@ async function readWav(path: string): Promise<{ x: Float32Array; rate: number }>
 }
 
 // ---- resampling: integer-factor decimation with a windowed-sinc lowpass ----
-export function decimate(src: Int16Array | Int32Array, from: number, to: number, f: number): Float32Array {
-  const n = Math.floor((to - from) / f), out = new Float32Array(n);
-  if (f === 1) { for (let i = 0; i < n; i++) out[i] = (src[from + i] ?? 0) / 32768; return out; }
+function blackmanSincKernel(f: number): Float32Array {
   const half = 16 * f, fc = 0.45 / f, h = new Float32Array(2 * half + 1);
   for (let k = -half; k <= half; k++) {
     const w = 0.42 + 0.5 * Math.cos((Math.PI * k) / half) + 0.08 * Math.cos((2 * Math.PI * k) / half); // Blackman
     h[k + half] = (k ? Math.sin(2 * Math.PI * fc * k) / (Math.PI * k) : 2 * fc) * w;
   }
+  return h;
+}
+
+export function decimate(src: Int16Array | Int32Array, from: number, to: number, f: number): Float32Array {
+  const n = Math.floor((to - from) / f), out = new Float32Array(n);
+  if (f === 1) { for (let i = 0; i < n; i++) out[i] = (src[from + i] ?? 0) / 32768; return out; }
+  const half = 16 * f, h = blackmanSincKernel(f);
   for (let i = 0; i < n; i++) {
     const c = from + i * f;
     let s = 0;
@@ -112,14 +117,162 @@ export function decimate(src: Int16Array | Int32Array, from: number, to: number,
   return out;
 }
 
+// Streaming 20 ms (960-sample) frame-level collector matching medDb() bit-for-bit over sorted spans.
+class SpanLevelCursor {
+  private spanIdx = 0;
+  nextFrame = -1;
+  private spanLimit = 0;
+  readonly levels: number[] = [];
+
+  constructor(private readonly spans: Span[], private readonly trackSamples: number) {
+    this.advanceSpan();
+  }
+
+  private advanceSpan(): void {
+    this.nextFrame = -1;
+    while (this.spanIdx < this.spans.length) {
+      const [a, b] = this.spans[this.spanIdx++]!;
+      const start = Math.ceil(a * 50) * 960;
+      const limit = Math.min(this.trackSamples, b * 48000);
+      if (start + 960 <= limit) {
+        this.nextFrame = start;
+        this.spanLimit = limit;
+        return;
+      }
+    }
+  }
+
+  drain(buf: Int32Array, bufStart: number, bufEnd: number): void {
+    while (this.nextFrame >= 0 && this.nextFrame + 960 <= bufEnd) {
+      const off = this.nextFrame - bufStart;
+      let e = 0;
+      for (let j = 0; j < 960; j++) {
+        const v = buf[off + j]!;
+        e += v * v;
+      }
+      this.levels.push(10 * Math.log10(e / 960 + 1e-3));
+      this.nextFrame += 960;
+      if (this.nextFrame + 960 > this.spanLimit) this.advanceSpan();
+    }
+  }
+
+  median(): number {
+    return this.levels.sort((p, q) => p - q)[this.levels.length >> 1] ?? NaN;
+  }
+}
+
+// Single-pass streaming FLAC track reader for sep-bench build: computes exact 20 ms crosstalk medians
+// and decimated clips in ascending order with bounded ~16-32 KiB sample buffering (bit-exact vs decodeFlac).
+export class StreamingSepTrack {
+  private buf = new Int32Array(16384);
+  private bufStart = 0;
+  private bufLen = 0;
+  private eof = false;
+  private readonly half: number;
+  private readonly h: Float32Array | null;
+  private readonly cursorA: SpanLevelCursor;
+  private readonly cursorB: SpanLevelCursor;
+
+  constructor(private readonly stream: FlacStream, private readonly f: number, spansA: Span[], spansB: Span[]) {
+    this.half = f === 1 ? 0 : 16 * f;
+    this.h = f === 1 ? null : blackmanSincKernel(f);
+    this.cursorA = new SpanLevelCursor(spansA, stream.info.samples);
+    this.cursorB = new SpanLevelCursor(spansB, stream.info.samples);
+  }
+
+  private append(src: Int32Array, count: number): void {
+    const need = this.bufLen + count;
+    if (need > this.buf.length) {
+      let cap = this.buf.length;
+      while (cap < need) cap *= 2;
+      const next = new Int32Array(cap);
+      next.set(this.buf.subarray(0, this.bufLen));
+      this.buf = next;
+    }
+    this.buf.set(src.subarray(0, count), this.bufLen);
+    this.bufLen += count;
+  }
+
+  private prune(clipFloor: number): void {
+    const availEnd = this.bufStart + this.bufLen;
+    this.cursorA.drain(this.buf, this.bufStart, availEnd);
+    this.cursorB.drain(this.buf, this.bufStart, availEnd);
+    let keep = clipFloor;
+    if (this.cursorA.nextFrame >= 0 && this.cursorA.nextFrame < keep) keep = this.cursorA.nextFrame;
+    if (this.cursorB.nextFrame >= 0 && this.cursorB.nextFrame < keep) keep = this.cursorB.nextFrame;
+    if (keep > this.bufStart) {
+      const drop = Math.min(this.bufLen, keep - this.bufStart);
+      if (drop < this.bufLen) this.buf.copyWithin(0, drop, this.bufLen);
+      this.bufStart += drop;
+      this.bufLen -= drop;
+    }
+  }
+
+  private pumpTo(needEnd: number, clipFloor: number): void {
+    while (!this.eof && this.bufStart + this.bufLen < needEnd) {
+      const frame = this.stream.nextFrame();
+      if (frame === null) {
+        this.eof = true;
+        break;
+      }
+      this.append(frame.channels[0]!, frame.count);
+      this.prune(clipFloor);
+    }
+  }
+
+  readClip(from: number, to: number): Float32Array {
+    const f = this.f, half = this.half, h = this.h;
+    const n = Math.floor((to - from) / f), out = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const c = from + i * f;
+      const clipFloor = Math.max(0, c - half);
+      this.pumpTo(c + half + 1, clipFloor);
+      const availEnd = this.bufStart + this.bufLen;
+      if (h === null) {
+        out[i] = c >= 0 && c < availEnd ? this.buf[c - this.bufStart]! / 32768 : 0;
+        continue;
+      }
+      let s = 0;
+      const buf = this.buf;
+      if (c >= half && c + half < availEnd) {
+        const base = c - this.bufStart - half;
+        for (let t = 0; t < h.length; t++) s += h[t]! * buf[base + t]!;
+      } else {
+        for (let k = -half; k <= half; k++) {
+          const j = c + k;
+          if (j >= 0 && j < availEnd) s += h[k + half]! * buf[j - this.bufStart]!;
+        }
+      }
+      out[i] = s / 32768;
+    }
+    this.prune(Math.max(0, to - half));
+    return out;
+  }
+
+  finish(): [number, number] {
+    while (!this.eof) {
+      const frame = this.stream.nextFrame();
+      if (frame === null) {
+        this.eof = true;
+        break;
+      }
+      this.append(frame.channels[0]!, frame.count);
+      this.prune(this.bufStart + this.bufLen);
+    }
+    this.prune(this.bufStart + this.bufLen);
+    return [this.cursorA.median(), this.cursorB.median()];
+  }
+}
+
 // ---- build ----
 async function cmdBuild() {
   const rate = +opt("--rate", "16000")!, perConv = opt("--per-conv", "30")!;
-  if (48000 % rate) throw new Error("--rate must divide 48000 (e.g. 8000, 16000, 24000, 48000)");
+  if (!Number.isSafeInteger(rate) || rate <= 0 || 48000 % rate) throw new Error("--rate must divide 48000 (e.g. 8000, 16000, 24000, 48000)");
   const f = 48000 / rate;
   if (!existsSync(SRC)) throw new Error(`no ${SRC}; run: bun open-yap.ts fetch`);
   mkdirSync(join(OUT, "clips"), { recursive: true });
-  const convs = [...new Bun.Glob("*.json").scanSync(SRC)].map((x) => x.slice(0, -5)).sort();
+  const only = opt("--only")?.split(",").map((s: string) => s.trim()).filter(Boolean);
+  const convs = [...new Bun.Glob("*.json").scanSync(SRC)].map((x) => x.slice(0, -5)).filter((c) => !only || only.includes(c)).sort();
   const clips: Clip[] = [], crosstalk: Record<string, { a_in_b_db: number; b_in_a_db: number }> = {};
   for (const conv of convs) {
     const meta = await Bun.file(join(SRC, conv + ".json")).json();
@@ -136,39 +289,45 @@ async function cmdBuild() {
     }
     const pick = perConv === "all" || wins.length <= +perConv ? wins
       : Array.from({ length: +perConv }, (_, i) => wins[Math.floor(((i + 0.5) * wins.length) / +perConv)]);
-    const fa = decodeFlac(new Uint8Array(await Bun.file(join(SRC, conv + ".a.flac")).arrayBuffer())).data[0];
-    const fb = decodeFlac(new Uint8Array(await Bun.file(join(SRC, conv + ".b.flac")).arrayBuffer())).data[0];
     // crosstalk: median 20 ms frame level of each track while only the OTHER speaker talks, minus its
     // median while its own speaker talks. Medians, because untranscribed laughter dominates a mean.
-    const medDb = (x: Int16Array | Int32Array, spans: Span[]) => {
-      const lv: number[] = [];
-      for (const [a, b] of spans) for (let i = Math.ceil(a * 50) * 960; i + 960 <= Math.min(x.length, b * 48000); i += 960) {
-        let e = 0;
-        for (let j = i; j < i + 960; j++) e += x[j] * x[j];
-        lv.push(10 * Math.log10(e / 960 + 1e-3));
-      }
-      return lv.sort((p, q) => p - q)[lv.length >> 1] ?? NaN;
-    };
     const onlyA = subtract(sp.a, sp.b), onlyB = subtract(sp.b, sp.a);
     const db = (x: number, y: number) => +(x - y).toFixed(1);
-    crosstalk[conv] = { a_in_b_db: db(medDb(fb, onlyA), medDb(fb, onlyB)), b_in_a_db: db(medDb(fa, onlyB), medDb(fa, onlyA)) };
-    for (const w of pick) {
-      const i0 = Math.floor(w.s * 48000), i1 = Math.floor(w.e * 48000);
-      const a = decimate(fa, i0, i1, f), b = decimate(fb, i0, i1, f), mix = a.map((v, i) => v + b[i]);
-      const id = `${conv}_${Math.round(w.s * 1000).toString().padStart(7, "0")}`;
-      // backchannel: in every overlap region, one side says <=2 words inside a speech run of <=1 s
-      const isBc = w.regions.every(([s, e]) => (["a", "b"] as const).some((k) => {
-        const inside = words[k].filter((x) => x.end > s && x.start < e).length;
-        const run = sp[k].find(([p, q]) => q > s && p < e);
-        return inside <= 2 && run !== undefined && run[1] - run[0] <= 1.0;
-      }));
-      const energy = (x: Float32Array) => x.reduce((t, v) => t + v * v, 0);
-      clips.push({ id, conv, start: +w.s.toFixed(3), end: +w.e.toFixed(3), kind: isBc ? "backchannel" : "overlap",
-        overlaps: w.regions.map(([s, e]) => [+(s - w.s).toFixed(3), +(e - w.s).toFixed(3)] as Span),
-        mix_level_db: +(10 * Math.log10(energy(a) / energy(b))).toFixed(1) });
-      for (const [k, x] of [["mix", mix], ["a", a], ["b", b]] as const) await Bun.write(join(OUT, "clips", `${id}.${k}.wav`), wav(x, rate));
+    const fdA = openSync(join(SRC, conv + ".a.flac"), "r");
+    let fdB = -1;
+    try {
+      fdB = openSync(join(SRC, conv + ".b.flac"), "r");
+      const streamA = openFlacStream((dst, off, len) => readSync(fdA, dst, off, len, null));
+      const streamB = openFlacStream((dst, off, len) => readSync(fdB, dst, off, len, null));
+      if (streamA.info.rate !== 48000 || streamB.info.rate !== 48000) {
+        throw new Error(`${conv}: FLAC rates ${streamA.info.rate}/${streamB.info.rate} Hz, expected 48000`);
+      }
+      const trackA = new StreamingSepTrack(streamA, f, onlyA, onlyB);
+      const trackB = new StreamingSepTrack(streamB, f, onlyA, onlyB);
+      for (const w of pick) {
+        const i0 = Math.floor(w.s * 48000), i1 = Math.floor(w.e * 48000);
+        const a = trackA.readClip(i0, i1), b = trackB.readClip(i0, i1), mix = a.map((v, i) => v + b[i]);
+        const id = `${conv}_${Math.round(w.s * 1000).toString().padStart(7, "0")}`;
+        // backchannel: in every overlap region, one side says <=2 words inside a speech run of <=1 s
+        const isBc = w.regions.every(([s, e]) => (["a", "b"] as const).some((k) => {
+          const inside = words[k].filter((x) => x.end > s && x.start < e).length;
+          const run = sp[k].find(([p, q]) => q > s && p < e);
+          return inside <= 2 && run !== undefined && run[1] - run[0] <= 1.0;
+        }));
+        const energy = (x: Float32Array) => x.reduce((t, v) => t + v * v, 0);
+        clips.push({ id, conv, start: +w.s.toFixed(3), end: +w.e.toFixed(3), kind: isBc ? "backchannel" : "overlap",
+          overlaps: w.regions.map(([s, e]) => [+(s - w.s).toFixed(3), +(e - w.s).toFixed(3)] as Span),
+          mix_level_db: +(10 * Math.log10(energy(a) / energy(b))).toFixed(1) });
+        for (const [k, x] of [["mix", mix], ["a", a], ["b", b]] as const) await Bun.write(join(OUT, "clips", `${id}.${k}.wav`), wav(x, rate));
+      }
+      const [aOnlyA, aOnlyB] = trackA.finish();
+      const [bOnlyA, bOnlyB] = trackB.finish();
+      crosstalk[conv] = { a_in_b_db: db(bOnlyA, bOnlyB), b_in_a_db: db(aOnlyB, aOnlyA) };
+      console.error(`${conv}: ${ov.length} overlap regions, ${wins.length} windows, kept ${pick.length}; crosstalk a->b ${crosstalk[conv].a_in_b_db} dB, b->a ${crosstalk[conv].b_in_a_db} dB`);
+    } finally {
+      closeSync(fdA);
+      if (fdB >= 0) closeSync(fdB);
     }
-    console.error(`${conv}: ${ov.length} overlap regions, ${wins.length} windows, kept ${pick.length}; crosstalk a->b ${crosstalk[conv].a_in_b_db} dB, b->a ${crosstalk[conv].b_in_a_db} dB`);
   }
   await Bun.write(join(OUT, "clips.json"), JSON.stringify({ source: "open-yap-1k sample @ b4b4a69", rate, clips, crosstalk }, null, 1));
   const kinds = clips.reduce((m, c) => ((m[c.kind] = (m[c.kind] ?? 0) + 1), m), {} as Record<string, number>);

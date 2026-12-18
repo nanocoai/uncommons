@@ -1,0 +1,16 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+.output/
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local environment & OS clutter
+.env
+.env.*
+.DS_Store
+tmp/

@@ -224,37 +224,204 @@ export function parseSafetensorsBuffer(bytes: Uint8Array): ParsedSafetensorsHead
 	return parseSafetensorsHeader(headerText, headerLen, bytes.byteLength);
 }
 
-/** Read exactly one inclusive byte range, optionally pinned to the file size from its header. */
-export async function fetchExactRange(url: string, start: number, end: number, doFetch: typeof fetch, expectedTotal?: number | null): Promise<{ bytes: Uint8Array; total: number }> {
-	if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || !Number.isSafeInteger(end - start + 1) || start < 0 || end < start) throw new RangeError("Invalid safetensors byte range");
-	const response = await doFetch(url, { headers: { range: `bytes=${start}-${end}` } });
+function abortReason(signal: AbortSignal): unknown {
+	return signal.reason !== undefined ? signal.reason : new DOMException("The operation was aborted.", "AbortError");
+}
+
+function cancelResponseBody(response: Response, signal?: AbortSignal): void {
+	if (response.body && !response.body.locked) {
+		void response.body.cancel(signal?.aborted ? abortReason(signal) : undefined).catch(() => {});
+	}
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return promise;
+	if (signal.aborted) {
+		promise.catch(() => {});
+		return Promise.reject(abortReason(signal));
+	}
+	return new Promise<T>((resolve, reject) => {
+		let settled = false;
+		const onAbort = () => {
+			if (settled) return;
+			settled = true;
+			reject(abortReason(signal));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(val) => {
+				if (settled) return;
+				settled = true;
+				signal.removeEventListener("abort", onAbort);
+				resolve(val);
+			},
+			(err) => {
+				if (settled) return;
+				settled = true;
+				signal.removeEventListener("abort", onAbort);
+				reject(signal.aborted ? abortReason(signal) : err);
+			},
+		);
+	});
+}
+
+/** Read a validated range body without buffering bytes beyond the requested length. Reuses `scratch.subarray(0, count)` when provided and large enough. */
+export async function readExactSafetensorsRangeBody(
+	response: Response,
+	count: number,
+	signal?: AbortSignal,
+	scratch?: Uint8Array,
+): Promise<Uint8Array> {
+	if (!Number.isSafeInteger(count) || count < 0) {
+		cancelResponseBody(response, signal);
+		throw new RangeError(`Invalid safetensors range byte count: ${count}`);
+	}
+	if (signal?.aborted) {
+		cancelResponseBody(response, signal);
+		throw abortReason(signal);
+	}
+	if (!response.body) {
+		if (count === 0) return new Uint8Array(0);
+		throw new Error("Missing safetensors range body");
+	}
+	const bytes =
+		count === 0
+			? new Uint8Array(0)
+			: scratch instanceof Uint8Array && scratch.buffer instanceof ArrayBuffer && scratch.byteLength >= count
+				? scratch.subarray(0, count)
+				: new Uint8Array(count);
+	const reader = response.body.getReader();
+	let offset = 0;
+	let complete = false;
+	let cancelled = false;
+	let wakeRead: ((err: unknown) => void) | undefined;
+	const cancelOnce = () => {
+		if (cancelled || complete) return;
+		cancelled = true;
+		void reader.cancel(signal?.aborted ? abortReason(signal) : undefined).catch(() => {});
+	};
+	const onAbort = () => {
+		cancelOnce();
+		const wake = wakeRead;
+		wakeRead = undefined;
+		wake?.(abortReason(signal!));
+	};
+	if (signal) {
+		if (signal.aborted) {
+			cancelOnce();
+			try {
+				reader.releaseLock();
+			} catch {
+				// Best-effort lock release.
+			}
+			throw abortReason(signal);
+		}
+		signal.addEventListener("abort", onAbort, { once: true });
+	}
 	try {
+		while (true) {
+			const next = await new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+				if (signal?.aborted) {
+					reject(abortReason(signal));
+					return;
+				}
+				wakeRead = reject;
+				reader.read().then(
+					(res) => {
+						wakeRead = undefined;
+						resolve(res);
+					},
+					(err) => {
+						wakeRead = undefined;
+						reject(signal?.aborted ? abortReason(signal) : err);
+					},
+				);
+			});
+			if (signal?.aborted) throw abortReason(signal);
+			if (next.done) {
+				complete = true;
+				break;
+			}
+			const chunk = next.value;
+			if (!chunk || chunk.byteLength === 0) continue;
+			if (chunk.byteLength > count - offset) throw new Error("Safetensors range body exceeds requested bytes");
+			bytes.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		if (offset !== count) throw new Error(`Safetensors range body truncated: got ${offset}, expected ${count}`);
+	} finally {
+		signal?.removeEventListener("abort", onAbort);
+		wakeRead = undefined;
+		if (!complete) cancelOnce();
+		try {
+			reader.releaseLock();
+		} catch {
+			// Best-effort lock release; never mask primary abort or stream error.
+		}
+	}
+	return bytes;
+}
+
+/** Read exactly one inclusive byte range, optionally pinned to the file size from its header. */
+export async function fetchExactRange(
+	url: string,
+	start: number,
+	end: number,
+	doFetch: typeof fetch,
+	expectedTotal?: number | null,
+	signal?: AbortSignal,
+	scratch?: Uint8Array,
+): Promise<{ bytes: Uint8Array; total: number }> {
+	if (typeof url !== "string" || url.trim().length === 0) {
+		throw new RangeError("Safetensors URL must be a non-empty string");
+	}
+	if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || !Number.isSafeInteger(end - start + 1) || start < 0 || end < start) {
+		throw new RangeError("Invalid safetensors byte range");
+	}
+	if (expectedTotal != null && (!Number.isSafeInteger(expectedTotal) || expectedTotal < 0)) {
+		throw new RangeError(`Invalid safetensors expected total length: ${expectedTotal}`);
+	}
+	if (signal?.aborted) throw abortReason(signal);
+	let gotResponse = false;
+	const fetchP = new Promise<Response>((resolve, reject) => {
+		try {
+			doFetch(url, {
+				headers: { range: `bytes=${start}-${end}` },
+				...(signal ? { signal } : {}),
+			}).then(resolve, reject);
+		} catch (err) {
+			reject(err);
+		}
+	});
+	fetchP.then(
+		(lateRes) => {
+			if (!gotResponse && signal?.aborted) cancelResponseBody(lateRes, signal);
+		},
+		() => {},
+	);
+	const response = await awaitWithAbort(fetchP, signal);
+	gotResponse = true;
+	let bodyConsumed = false;
+	try {
+		if (signal?.aborted) throw abortReason(signal);
 		if (response.status !== 206) throw new Error(`Safetensors requires HTTP206 Range support (got HTTP ${response.status})`);
 		const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get("content-range") ?? "");
 		const first = Number(match?.[1]), last = Number(match?.[2]), total = Number(match?.[3]);
-		if (!match || ![first, last, total].every(Number.isSafeInteger) || first !== start || last !== end || total <= end || (expectedTotal != null && total !== expectedTotal)) throw new Error("Safetensors Content-Range does not match the requested interval or file length");
+		if (!match || ![first, last, total].every(Number.isSafeInteger) || first !== start || last !== end || total <= end || (expectedTotal != null && total !== expectedTotal)) {
+			throw new Error("Safetensors Content-Range does not match the requested interval or file length");
+		}
 		const count = end - start + 1;
 		const length = response.headers.get("content-length");
-		if (length !== null && (!/^\d+$/.test(length) || Number(length) !== count)) throw new Error("Safetensors Content-Length does not match requested bytes");
-		if (!response.body) throw new Error("Missing safetensors range body");
-		const bytes = new Uint8Array(count);
-		const reader = response.body.getReader();
-		let offset = 0, complete = false;
-		try {
-			while (true) {
-				const next = await reader.read();
-				if (next.done) { complete = true; break; }
-				if (next.value.byteLength > count - offset) throw new Error("Safetensors range body exceeds requested bytes");
-				bytes.set(next.value, offset); offset += next.value.byteLength;
-			}
-			if (offset !== count) throw new Error(`Safetensors range body truncated: got ${offset}, expected ${count}`);
-		} finally {
-			if (!complete) await reader.cancel().catch(() => {});
-			reader.releaseLock();
+		const trimmedLength = length?.trim() ?? null;
+		if (trimmedLength !== null && (!/^\d+$/.test(trimmedLength) || Number(trimmedLength) !== count)) {
+			throw new Error("Safetensors Content-Length does not match requested bytes");
 		}
+		bodyConsumed = true;
+		const bytes = await readExactSafetensorsRangeBody(response, count, signal, scratch);
 		return { bytes, total };
 	} catch (error) {
-		if (response.body && !response.body.locked) await response.body.cancel().catch(() => {});
+		// A reader already handled cleanup if body consumption started.
+		if (!bodyConsumed) cancelResponseBody(response, signal);
 		throw error;
 	}
 }
@@ -265,16 +432,21 @@ export async function fetchExactRange(url: string, start: number, end: number, d
  */
 export async function fetchSafetensorsHeader(
 	url: string,
-	opts: { fetchFn?: typeof fetch } = {},
+	opts: { fetchFn?: typeof fetch; signal?: AbortSignal } = {},
 ): Promise<ParsedSafetensorsHeader> {
+	if (opts.signal?.aborted) throw abortReason(opts.signal);
 	const doFetch = opts.fetchFn ?? fetch;
-	const { bytes: buf0, total } = await fetchExactRange(url, 0, 7, doFetch);
+	const { bytes: buf0, total } = await fetchExactRange(url, 0, 7, doFetch, null, opts.signal);
 	const headerLenBig = new DataView(buf0.buffer, buf0.byteOffset, 8).getBigUint64(0, true);
 	if (headerLenBig < 2n || headerLenBig > BigInt(MAX_SAFETENSORS_HEADER_BYTES)) {
 		throw new RangeError(`Invalid remote safetensors header length ${headerLenBig}`);
 	}
 	const headerLen = Number(headerLenBig);
-	const { bytes: headerBytes } = await fetchExactRange(url, 8, 8 + headerLen - 1, doFetch, total);
+	if (8 + headerLen > total) {
+		throw new RangeError(`Remote safetensors header (${headerLen} B) exceeds total file length (${total} B)`);
+	}
+	const { bytes: headerBytes } = await fetchExactRange(url, 8, 8 + headerLen - 1, doFetch, total, opts.signal);
+	if (opts.signal?.aborted) throw abortReason(opts.signal);
 	return parseSafetensorsHeader(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(headerBytes), headerLen, total);
 }
 
@@ -283,14 +455,25 @@ export async function fetchSafetensorsTensor(
 	url: string,
 	header: ParsedSafetensorsHeader,
 	tensorName: string,
-	opts: { fetchFn?: typeof fetch } = {},
+	opts: { fetchFn?: typeof fetch; signal?: AbortSignal; scratch?: Uint8Array } = {},
 ): Promise<{ entry: SafetensorsTensorEntry; bytes: Uint8Array }> {
+	if (opts.signal?.aborted) throw abortReason(opts.signal);
 	const entry = header.tensors.get(tensorName);
 	if (!entry) throw new Error(`Tensor "${tensorName}" not found in safetensors header`);
+	if (
+		!Number.isSafeInteger(entry.fileOffset) ||
+		entry.fileOffset < 0 ||
+		!Number.isSafeInteger(entry.byteLength) ||
+		entry.byteLength < 0 ||
+		!Number.isSafeInteger(entry.fileOffset + entry.byteLength) ||
+		(header.totalFileBytes != null && entry.fileOffset + entry.byteLength > header.totalFileBytes)
+	) {
+		throw new RangeError(`Tensor "${tensorName}" byte range exceeds safetensors file length`);
+	}
 	if (entry.byteLength === 0) return { entry, bytes: new Uint8Array(0) };
 	const doFetch = opts.fetchFn ?? fetch;
 	const end = entry.fileOffset + entry.byteLength - 1;
-	const { bytes } = await fetchExactRange(url, entry.fileOffset, end, doFetch, header.totalFileBytes);
+	const { bytes } = await fetchExactRange(url, entry.fileOffset, end, doFetch, header.totalFileBytes, opts.signal, opts.scratch);
 	return { entry, bytes };
 }
 
@@ -483,6 +666,9 @@ export function extractInklingMessageQueries(
 	numLoopLayers: number,
 	hiddenSize: number,
 ): Float32Array {
+	if (!Number.isSafeInteger(numLoopLayers) || numLoopLayers < 0 || !Number.isSafeInteger(hiddenSize) || hiddenSize < 0) {
+		throw new RangeError(`Invalid cross-pass query dimensions (${numLoopLayers}, ${hiddenSize})`);
+	}
 	const expected = 2 * numLoopLayers * hiddenSize;
 	if (crossPassQueries.length !== expected || crossPassKvQueries.length !== expected) {
 		throw new RangeError(

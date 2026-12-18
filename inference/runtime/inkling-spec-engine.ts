@@ -157,7 +157,7 @@ import {
 	specSconvParams,
 	type SpecVerifyPipelines,
 } from "../webgpu/inkling-spec-verify.ts";
-import { SAMPLE_PARAMS_BYTES, sampleParams, type InklingSampling } from "../webgpu/inkling-sampling.ts";
+import { SAMPLE_PARAMS_BYTES, sampleParams, snapshotSampling, type InklingSampling } from "../webgpu/inkling-sampling.ts";
 import {
 	DFLASH_TREE_ACCEPT_STATE_U32S,
 	DFLASH_TREE_MAX_WIDTH,
@@ -512,6 +512,8 @@ export interface InklingVerifyTreeCpuInput {
 export type InklingVerifyTreeInput = InklingVerifyTreeGpuInput | InklingVerifyTreeCpuInput;
 
 export interface InklingVerifyTreeOptions {
+	/** Cancel before encoding, including while growing the cache. Submitted trees still finish. */
+	signal?: Pick<AbortSignal, "throwIfAborted">;
 	readLogits?: boolean;
 	readTaps?: boolean;
 	/** Commit winning tree branch taps on GPU via `InklingDFlash2Drafter.encodeCommitTreeFromGpu`. */
@@ -541,6 +543,185 @@ export interface InklingVerifyTreeResult {
 	wallMs: number;
 	logits?: Float32Array;
 	taps?: Map<number, Float32Array>;
+}
+
+function destroyResourceSafely(resource: { destroy(): void } | null | undefined): void {
+	try {
+		resource?.destroy();
+	} catch {
+		// Isolate GPU resource teardown so one failing handle cannot leak remaining VRAM or mask primary errors.
+	}
+}
+
+class GlobalKvGrewDuringExport extends Error {
+	constructor() {
+		super("InklingSpecEngine: global KV grew during export");
+	}
+}
+
+function unmapBufferSafely(buf: GPUBuffer | null | undefined): void {
+	try {
+		if (buf && buf.mapState !== "unmapped") buf.unmap();
+	} catch {
+		// Isolate unmap cleanup so subsequent buffers still unmap/destroy cleanly and primary errors are preserved.
+	}
+}
+
+function startMapRead(buf: GPUBuffer): Promise<void> {
+	const p = Promise.resolve(buf.mapAsync(GPUMapMode.READ));
+	p.catch(() => {});
+	return p;
+}
+
+function abortReason(signal?: AbortSignal): unknown {
+	return signal?.reason !== undefined ? signal.reason : new DOMException("The operation was aborted.", "AbortError");
+}
+
+function cancelResponseBodySafely(response: Response | null | undefined, signal?: AbortSignal): void {
+	try {
+		const body = response?.body;
+		if (body && !body.locked) void body.cancel(signal?.aborted ? abortReason(signal) : undefined).catch(() => {});
+	} catch {
+		// Best-effort response body cleanup; never mask primary error.
+	}
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return promise;
+	if (signal.aborted) {
+		promise.catch(() => {});
+		return Promise.reject(abortReason(signal));
+	}
+	return new Promise<T>((resolve, reject) => {
+		let settled = false;
+		const onAbort = () => {
+			if (settled) return;
+			settled = true;
+			promise.catch(() => {});
+			reject(abortReason(signal));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				if (settled) return;
+				settled = true;
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(err) => {
+				if (settled) return;
+				settled = true;
+				signal.removeEventListener("abort", onAbort);
+				reject(signal.aborted ? abortReason(signal) : err);
+			},
+		);
+	});
+}
+
+async function fetchWithAbort(
+	input: RequestInfo | URL,
+	init: RequestInit | undefined,
+	signal?: AbortSignal,
+): Promise<Response> {
+	if (signal?.aborted) throw abortReason(signal);
+	let settled = false;
+	const reqInit: RequestInit | undefined = signal ? { ...init, signal } : init;
+	const fetchP = new Promise<Response>((resolve, reject) => {
+		try {
+			Promise.resolve(fetch(input, reqInit)).then(resolve, reject);
+		} catch (err) {
+			reject(err);
+		}
+	});
+	fetchP.then(
+		(lateRes) => {
+			if (!settled && signal?.aborted) cancelResponseBodySafely(lateRes, signal);
+		},
+		() => {},
+	);
+	const response = await raceAbort(fetchP, signal);
+	settled = true;
+	if (signal?.aborted) {
+		cancelResponseBodySafely(response, signal);
+		throw abortReason(signal);
+	}
+	return response;
+}
+
+async function readBodyWithAbort(
+	body: ReadableStream<Uint8Array>,
+	signal: AbortSignal | undefined,
+	onChunk: (chunk: Uint8Array) => void,
+): Promise<void> {
+	const reader = body.getReader();
+	let complete = false;
+	let cancelled = false;
+	const cancelOnce = () => {
+		if (cancelled) return;
+		cancelled = true;
+		try {
+			void reader.cancel(signal?.aborted ? abortReason(signal) : undefined).catch(() => {});
+		} catch {
+			// Best-effort reader cancellation.
+		}
+	};
+	const onAbort = () => cancelOnce();
+	if (signal) {
+		if (signal.aborted) {
+			cancelOnce();
+			try {
+				reader.releaseLock();
+			} catch {
+				// Best-effort lock release.
+			}
+			throw abortReason(signal);
+		}
+		signal.addEventListener("abort", onAbort, { once: true });
+	}
+	try {
+		while (true) {
+			const next = await raceAbort(reader.read(), signal);
+			if (signal?.aborted) throw abortReason(signal);
+			if (next.done) {
+				complete = true;
+				break;
+			}
+			if (next.value && next.value.byteLength > 0) onChunk(next.value);
+		}
+	} finally {
+		signal?.removeEventListener("abort", onAbort);
+		// A stalled cancellation must not delay releasing GPU buffers or aborting startup.
+		if (!complete) cancelOnce();
+		try {
+			reader.releaseLock();
+		} catch {
+			// Best-effort lock release; never mask primary error.
+		}
+	}
+}
+
+async function readResponseTextWithAbort(response: Response, signal?: AbortSignal): Promise<string> {
+	if (signal?.aborted) {
+		cancelResponseBodySafely(response, signal);
+		throw abortReason(signal);
+	}
+	if (!response.body) {
+		const text = await raceAbort(response.text(), signal);
+		if (signal?.aborted) throw abortReason(signal);
+		return text;
+	}
+	const decoder = new TextDecoder();
+	let text = "";
+	await readBodyWithAbort(response.body, signal, (chunk) => {
+		text += decoder.decode(chunk, { stream: true });
+	});
+	return text + decoder.decode();
+}
+
+function waitQueueWorkDone(device: GPUDevice, signal?: AbortSignal): Promise<void> {
+	signal?.throwIfAborted();
+	const done = Promise.resolve(device.queue.onSubmittedWorkDone());
+	return raceAbort(done, signal);
 }
 
 interface TreeVerifyResources {
@@ -724,6 +905,26 @@ function f32BytesToF32(raw: Uint8Array): Float32Array {
 // ---------------------------------------------------------------------------
 // Batched K = 1..8 WGSL Shaders (All <= 7 Storage Buffers/Stage)
 // ---------------------------------------------------------------------------
+
+// One logical row is 32 consecutive local invocations, even if a physical subgroup is smaller or larger.
+// Used only by uniform scalar sums in 32x(1,2,4) and 128x1 workgroups. The final barrier protects
+// the result from a following sum reusing the same scratch, including paired rows of a GEMM.
+const SPEC_ROW_SUM_WGSL = /* wgsl */ `
+var<workgroup> specRow: array<f32, 128>;
+fn specRowSum(lid: vec3<u32>, x: f32) -> f32 {
+	let i = lid.x + 32u * lid.y;
+	let lane = i & 31u;
+	specRow[i] = x;
+	workgroupBarrier();
+	for (var stride = 16u; stride > 0u; stride >>= 1u) {
+		if (lane < stride) { specRow[i] += specRow[i + stride]; }
+		workgroupBarrier();
+	}
+	let result = specRow[i - lane];
+	workgroupBarrier();
+	return result;
+}
+`;
 
 const BF16_HELPERS_WGSL = /* wgsl */ `
 fn unpack_bf16_lo(w: u32) -> f32 { return bitcast<f32>(w << 16u); }
@@ -5146,20 +5347,23 @@ async function streamRangeToGpuBuffer(
 	totalFileBytes: number | null,
 	dstBuf: GPUBuffer,
 	label: string,
+	signal?: AbortSignal,
 ): Promise<void> {
 	const alignedLen = alignUp4(byteLength);
 	if (dstBuf.size < alignedLen) {
 		throw new RangeError(`Staging buffer (${dstBuf.size} B) too small for ${label} (${alignedLen} B)`);
 	}
 	const bytes = new Uint8Array(Math.min(Q3_STREAM_CHUNK_BYTES, alignedLen));
+	let observedTotal = totalFileBytes;
 	let written = 0;
 	while (written < byteLength) {
 		const chunkLen = Math.min(Q3_STREAM_CHUNK_BYTES, byteLength - written);
 		const start = fileOffset + written;
 		const end = start + chunkLen - 1;
-		const res = await fetch(url, { headers: { Range: `bytes=${start}-${end}` } });
+		if (signal?.aborted) throw abortReason(signal);
+		const res = await fetchWithAbort(url, { headers: { Range: `bytes=${start}-${end}` } }, signal);
 		if (res.status !== 206) {
-			if (res.body && !res.body.locked) await res.body.cancel().catch(() => {});
+			cancelResponseBodySafely(res, signal);
 			throw new Error(`Expected HTTP 206 for ${label} (${start}-${end}), got HTTP ${res.status}`);
 		}
 		const cr = res.headers.get("content-range") ?? "";
@@ -5173,36 +5377,26 @@ async function streamRangeToGpuBuffer(
 			first !== start ||
 			last !== end ||
 			total <= end ||
-			(totalFileBytes !== null && total !== totalFileBytes)
+			(observedTotal !== null && total !== observedTotal)
 		) {
-			if (res.body && !res.body.locked) await res.body.cancel().catch(() => {});
+			cancelResponseBodySafely(res, signal);
 			throw new Error(`Invalid Content-Range "${cr}" for ${label} (${start}-${end})`);
 		}
+		observedTotal ??= total;
 		const length = res.headers.get("content-length");
 		if (length !== null && (!/^\d+$/.test(length) || Number(length) !== chunkLen)) {
-			if (res.body && !res.body.locked) await res.body.cancel().catch(() => {});
+			cancelResponseBodySafely(res, signal);
 			throw new Error(`Invalid Content-Length for ${label}: expected ${chunkLen} B`);
 		}
 		if (!res.body) throw new Error(`Missing HTTP 206 body for ${label}`);
-		const reader = res.body.getReader();
 		let offset = 0;
-		let complete = false;
-		try {
-			while (true) {
-				const next = await reader.read();
-				if (next.done) {
-					if (offset !== chunkLen) throw new Error(`Short HTTP 206 read for ${label}: got ${offset} B, expected ${chunkLen} B`);
-					complete = true;
-					break;
-				}
-				if (next.value.byteLength > chunkLen - offset) throw new Error(`HTTP 206 body exceeds requested bytes for ${label}`);
-				bytes.set(next.value, offset);
-				offset += next.value.byteLength;
-			}
-		} finally {
-			if (!complete) await reader.cancel().catch(() => {});
-			reader.releaseLock();
-		}
+		await readBodyWithAbort(res.body, signal, (chunk) => {
+			if (chunk.byteLength > chunkLen - offset) throw new Error(`HTTP 206 body exceeds requested bytes for ${label}`);
+			bytes.set(chunk, offset);
+			offset += chunk.byteLength;
+		});
+		if (offset !== chunkLen) throw new Error(`Short HTTP 206 read for ${label}: got ${offset} B, expected ${chunkLen} B`);
+		if (signal?.aborted) throw abortReason(signal);
 		const alignedChunk = alignUp4(chunkLen);
 		bytes.fill(0, chunkLen, alignedChunk);
 		device.queue.writeBuffer(dstBuf, written, bytes.buffer, 0, alignedChunk);
@@ -5232,6 +5426,7 @@ interface PreQuantizedSpecWeights {
 }
 
 export class InklingSpecEngine {
+	static readonly MAX_VERIFY_SUBMIT_CHUNKS = 16;
 	readonly device: GPUDevice;
 	readonly config: InklingRealConfig;
 	readonly kvFormat: InklingSpecKvFormat;
@@ -5292,6 +5487,7 @@ export class InklingSpecEngine {
 	readonly maxGlobalPositions: number;
 	private allocatedGlobalPositions: number;
 	private globalGrowth: Promise<void> | null = null;
+	private globalGrowthEpoch = 0;
 	readonly messageGateDownPolicy: "stored_bf16" | "float32";
 	readonly schedule: VisitStepSpec[];
 	readonly streamStats: SafetensorsStreamStats | null;
@@ -5368,6 +5564,7 @@ export class InklingSpecEngine {
 	private readonly routerTopKPipe: GPUComputePipeline;
 	private readonly fusedRouterTilePipes = new Map<string, GPUComputePipeline>();
 	private readonly parSg32RouterPipes = new Map<string, GPUComputePipeline>();
+	private readonly nativeRowSums: boolean;
 	private readonly canMinSg8: boolean;
 	private readonly canExactSg32: boolean;
 	private readonly addPipe: GPUComputePipeline;
@@ -5469,6 +5666,7 @@ export class InklingSpecEngine {
 	turnEndToken = 0;
 	/** See `setSampling`. */
 	private sampling: InklingSampling | null = null;
+	private samplingSeq = 0;
 	/** Sampled argmax pass 1 and its per-call params, built on the first sampled turn. */
 	private sampledPass1: { pipe: GPUComputePipeline; params: GPUBuffer } | null = null;
 	/** Position whose next token the last speculative verify left in `acceptStateBuf` (u32 index 2), or -1. */
@@ -5508,6 +5706,14 @@ export class InklingSpecEngine {
 	private readonly bufIds = new WeakMap<GPUBuffer, number>();
 	private readonly pipeIds = new WeakMap<GPUComputePipeline, number>();
 	private nextResId = 1;
+
+	// Specialize at pipeline creation. All logical row kernels call subgroupAdd in main with local id lid.
+	private rowModule(code: string): GPUShaderModule {
+		if (!this.nativeRowSums && code.includes("subgroupAdd(")) {
+			code = code.replaceAll("subgroupAdd(", "specRowSum(lid, ") + SPEC_ROW_SUM_WGSL;
+		}
+		return this.device.createShaderModule({ code });
+	}
 
 	private constructor(
 		device: GPUDevice,
@@ -5566,7 +5772,8 @@ export class InklingSpecEngine {
 			typeof navigator !== "undefined" &&
 			Boolean((navigator as Navigator & { gpu?: { wgslLanguageFeatures?: ReadonlySet<string> } }).gpu?.wgslLanguageFeatures?.has("subgroup_id"));
 		this.canMinSg8 = sgMinSize >= 8;
-		this.canExactSg32 = hasSubgroupId && sgMinSize === 32 && sgMaxSize === 32;
+		this.nativeRowSums = sgMinSize === 32 && sgMaxSize === 32;
+		this.canExactSg32 = hasSubgroupId && this.nativeRowSums;
 		this.moeKernel = validateMoeKernel(opts.moeKernel);
 		this.moeFormat = validateMoeFormat(opts.moeFormat);
 		assertMoeConfigCompatible(this.moeFormat, this.moeKernel, cfg);
@@ -5780,7 +5987,7 @@ export class InklingSpecEngine {
 			device.createComputePipeline({
 				label,
 				layout: "auto",
-				compute: { module: device.createShaderModule({ code }), entryPoint: "main" },
+				compute: { module: this.rowModule(code), entryPoint: "main" },
 			});
 
 		this.embedNormPipe = mkPipe("spec_embed_norm", SPEC_EMBED_NORM_WGSL);
@@ -5874,7 +6081,7 @@ export class InklingSpecEngine {
 			// Compiles while the weights load; prefillWide keeps the stock kernels until it is ready (or if it fails).
 			createQ3PrefillRows4Pipelines(device, { gateCap: cfg.mlpGateSoftcap, upCap: cfg.mlpUpSoftcap }).then(
 				(pipes) => {
-					this.q3PrefillRows4Pipes = pipes;
+					if (!this.destroyed) this.q3PrefillRows4Pipes = pipes;
 				},
 				() => {},
 			);
@@ -6096,7 +6303,7 @@ export class InklingSpecEngine {
 					}
 				}
 			} catch (err) {
-				this.destroy();
+				destroyResourceSafely(this);
 				throw err;
 			}
 		} else if (
@@ -6113,7 +6320,7 @@ export class InklingSpecEngine {
 					this.initQ25ExpertsInMemory();
 				}
 			} catch (err) {
-				this.destroy();
+				destroyResourceSafely(this);
 				throw err;
 			}
 		}
@@ -6138,7 +6345,7 @@ export class InklingSpecEngine {
 		const E = cfg.nRoutedExperts;
 		const I = cfg.intermediateSize;
 		const H = cfg.hiddenSize;
-		const enc = this.device.createCommandEncoder();
+		const enc = this.device.createCommandEncoder({ label: "spec_load_experts" });
 		const pass = enc.beginComputePass();
 		const dedup = new Map<string, Q3ExpertBuffers>();
 		const requant = (
@@ -6195,7 +6402,7 @@ export class InklingSpecEngine {
 		const E = cfg.nRoutedExperts;
 		const I = cfg.intermediateSize;
 		const H = cfg.hiddenSize;
-		const enc = this.device.createCommandEncoder();
+		const enc = this.device.createCommandEncoder({ label: "spec_load_experts" });
 		const pass = enc.beginComputePass();
 		const dedup = new Map<string, Q25ExpertBuffers>();
 		const requant = (
@@ -6251,9 +6458,11 @@ export class InklingSpecEngine {
 		safetensorsUrl: string,
 		header: ParsedSafetensorsHeader,
 		maxBufferBytes: number,
+		signal?: AbortSignal,
 	): Promise<void> {
 		const pipes = this.q3MoePipes;
 		if (!pipes) return;
+		if (signal?.aborted) throw abortReason(signal);
 		const cfg = this.config;
 		const E = cfg.nRoutedExperts;
 		const I = cfg.intermediateSize;
@@ -6314,6 +6523,7 @@ export class InklingSpecEngine {
 					header.totalFileBytes,
 					stageW,
 					wName,
+					signal,
 				);
 				await streamRangeToGpuBuffer(
 					this.device,
@@ -6323,6 +6533,7 @@ export class InklingSpecEngine {
 					header.totalFileBytes,
 					stageS,
 					sName,
+					signal,
 				);
 
 				const req = q3RequantDispatch(mode, E, rowsPerExpert, cols);
@@ -6362,17 +6573,17 @@ export class InklingSpecEngine {
 								];
 					const bg = this.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries });
 					const t0 = performance.now();
-					const enc = this.device.createCommandEncoder();
+					const enc = this.device.createCommandEncoder({ label: "spec_load_experts" });
 					const pass = enc.beginComputePass();
 					pass.setPipeline(pipe);
 					pass.setBindGroup(0, bg);
 					pass.dispatchWorkgroups(req.wgX, req.wgY);
 					pass.end();
 					this.device.queue.submit([enc.finish()]);
-					await this.device.queue.onSubmittedWorkDone();
+					await waitQueueWorkDone(this.device, signal);
 					requantMs += performance.now() - t0;
 				} finally {
-					uBuf.destroy();
+					destroyResourceSafely(uBuf);
 				}
 				return { lo, hi, scales };
 			};
@@ -6385,7 +6596,7 @@ export class InklingSpecEngine {
 			}
 			this.expertRequantMs = requantMs;
 		} finally {
-			for (const buf of staging) buf.destroy();
+			for (const buf of staging) destroyResourceSafely(buf);
 		}
 	}
 
@@ -6398,9 +6609,11 @@ export class InklingSpecEngine {
 		safetensorsUrl: string,
 		header: ParsedSafetensorsHeader,
 		maxBufferBytes: number,
+		signal?: AbortSignal,
 	): Promise<void> {
 		const pipes = this.q25MoePipes;
 		if (!pipes) return;
+		if (signal?.aborted) throw abortReason(signal);
 		const cfg = this.config;
 		const E = cfg.nRoutedExperts;
 		const I = cfg.intermediateSize;
@@ -6461,6 +6674,7 @@ export class InklingSpecEngine {
 					header.totalFileBytes,
 					stageW,
 					wName,
+					signal,
 				);
 				await streamRangeToGpuBuffer(
 					this.device,
@@ -6470,6 +6684,7 @@ export class InklingSpecEngine {
 					header.totalFileBytes,
 					stageS,
 					sName,
+					signal,
 				);
 
 				const req = q25RequantDispatch(mode, E, rowsPerExpert, cols);
@@ -6505,17 +6720,17 @@ export class InklingSpecEngine {
 								];
 					const bg = this.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries });
 					const t0 = performance.now();
-					const enc = this.device.createCommandEncoder();
+					const enc = this.device.createCommandEncoder({ label: "spec_load_experts" });
 					const pass = enc.beginComputePass();
 					pass.setPipeline(pipe);
 					pass.setBindGroup(0, bg);
 					pass.dispatchWorkgroups(req.wgX, req.wgY);
 					pass.end();
 					this.device.queue.submit([enc.finish()]);
-					await this.device.queue.onSubmittedWorkDone();
+					await waitQueueWorkDone(this.device, signal);
 					requantMs += performance.now() - t0;
 				} finally {
-					uBuf.destroy();
+					destroyResourceSafely(uBuf);
 				}
 				return { packed, scales };
 			};
@@ -6528,7 +6743,7 @@ export class InklingSpecEngine {
 			}
 			this.expertRequantMs = requantMs;
 		} finally {
-			for (const buf of staging) buf.destroy();
+			for (const buf of staging) destroyResourceSafely(buf);
 		}
 	}
 
@@ -6541,7 +6756,7 @@ export class InklingSpecEngine {
 		const nDyn = cfg.numKeyValueHeads * cfg.sconvKernelSize;
 		const dqPipes = createInklingDenseQuantPipelines(this.device);
 		const quantPipe = format === "q8" ? dqPipes.quantizeQ8 : format === "q6" ? dqPipes.quantizeQ6 : dqPipes.quantizeQ4;
-		const enc = this.device.createCommandEncoder();
+		const enc = this.device.createCommandEncoder({ label: "spec_load_dense" });
 		const pass = enc.beginComputePass();
 		const dedup = new Map<string, QuantizedSpecWeight>();
 		const fusedDedup = new Map<string, FusedSpecAttnWeight>();
@@ -6779,8 +6994,8 @@ export class InklingSpecEngine {
 			);
 			return engine;
 		} catch (err) {
-			if (engine) engine.destroy();
-			else for (const b of bankBuffers) b.destroy();
+			if (engine) destroyResourceSafely(engine);
+			else for (const b of bankBuffers) destroyResourceSafely(b);
 			throw err;
 		}
 	}
@@ -6792,8 +7007,10 @@ export class InklingSpecEngine {
 	static async fromUrl(
 		device: GPUDevice,
 		urls: { safetensorsUrl: string; configUrl: string; quantConfigUrl: string },
-		opts: InklingSpecEngineOptions = {},
+		opts: InklingSpecEngineOptions & { signal?: AbortSignal } = {},
 	): Promise<InklingSpecEngine> {
+		const { signal } = opts;
+		signal?.throwIfAborted();
 		validateSpecKvFormat(opts.kvFormat);
 		const denseFormat = validateDenseFormat(opts.denseFormat);
 		const moeKernel = validateMoeKernel(opts.moeKernel);
@@ -6801,12 +7018,31 @@ export class InklingSpecEngine {
 		if ((moeFormat === "q3" || moeFormat === "q25") && moeKernel !== "kstep") {
 			throw new RangeError(`moeFormat "${moeFormat}" requires moeKernel "kstep" (received "${moeKernel}")`);
 		}
-		const [cfgRes, qRes] = await Promise.all([fetch(urls.configUrl), fetch(urls.quantConfigUrl)]);
-		if (!cfgRes.ok) throw new Error(`Failed to fetch config.json: HTTP ${cfgRes.status}`);
-		if (!qRes.ok) throw new Error(`Failed to fetch hf_quant_config.json: HTTP ${qRes.status}`);
-		const cfg = parseInklingRealConfig(await cfgRes.json());
-		const modes = parseInklingQuantConfig(await qRes.json());
-		assertMoeConfigCompatible(moeFormat, moeKernel, cfg);
+		const metadata = new AbortController();
+		const metadataSignal = signal ? AbortSignal.any([signal, metadata.signal]) : metadata.signal;
+		const readMetadata = async (url: string, name: string): Promise<unknown> => {
+			const response = await fetchWithAbort(url, undefined, metadataSignal);
+			if (metadataSignal.aborted || !response.ok) {
+				cancelResponseBodySafely(response, metadataSignal);
+				if (metadataSignal.aborted) throw abortReason(metadataSignal);
+				throw new Error(`Failed to fetch ${name}: HTTP ${response.status}`);
+			}
+			const text = await readResponseTextWithAbort(response, metadataSignal);
+			if (metadataSignal.aborted) throw abortReason(metadataSignal);
+			return JSON.parse(text);
+		};
+		const [cfg, modes] = await Promise.all([
+			readMetadata(urls.configUrl, "config.json").then((raw) => {
+				const config = parseInklingRealConfig(raw);
+				assertMoeConfigCompatible(moeFormat, moeKernel, config);
+				return config;
+			}),
+			readMetadata(urls.quantConfigUrl, "hf_quant_config.json").then(parseInklingQuantConfig),
+		]).catch((error) => {
+			metadata.abort(error);
+			if (signal?.aborted) throw abortReason(signal);
+			throw error;
+		});
 
 		const retainNames = new Set<string>([
 			"model.llm.norm.weight",
@@ -6841,7 +7077,7 @@ export class InklingSpecEngine {
 			}
 		}
 
-		const header = await fetchSafetensorsHeader(urls.safetensorsUrl);
+		const header = await fetchSafetensorsHeader(urls.safetensorsUrl, { signal });
 		const validation = validateInklingSafetensorsHeader(header, cfg, modes);
 		if (!validation.ok) {
 			throw new Error(
@@ -6875,12 +7111,14 @@ export class InklingSpecEngine {
 			useOpfs: opts.useOpfsCache ?? true,
 			cacheKey: opts.cacheKey,
 			onProgress: opts.onProgress,
+			signal,
 		});
 
 		// Coalesce tiny CPU-derived metadata tensors over HTTP 206 (< 0.5 MB parity, ~18 MB full model)
 		const cpuMeta = new Map<string, Uint8Array>();
 		let engine: InklingSpecEngine | undefined;
 		try {
+			signal?.throwIfAborted();
 			const sorted = Array.from(retainNames)
 				.map((name) => {
 					const e = header.tensors.get(name);
@@ -6897,7 +7135,7 @@ export class InklingSpecEngine {
 					end = sorted[j]!.fileOffset + sorted[j]!.byteLength;
 					j++;
 				}
-				const { bytes: buf } = await fetchExactRange(urls.safetensorsUrl, start, end - 1, fetch, header.totalFileBytes);
+				const { bytes: buf } = await fetchExactRange(urls.safetensorsUrl, start, end - 1, fetch, header.totalFileBytes, signal);
 				for (let k = i; k < j; k++) {
 					const item = sorted[k]!;
 					const rel = item.fileOffset - start;
@@ -6934,19 +7172,20 @@ export class InklingSpecEngine {
 			);
 			if (releaseSources) {
 				// Wait for constructor quantizer dispatches to finish reading BF16 source banks before freeing them.
-				await device.queue.onSubmittedWorkDone();
+				await waitQueueWorkDone(device, signal);
 				engine.releaseSourceBanks(isSpecQuantizedSource);
 			}
 			if (moeFormat === "q3") {
 				// Stream raw experts one tensor at a time into reusable staging buffers AFTER freeing BF16 dense sources.
-				await engine.streamQ3ExpertsFromUrl(urls.safetensorsUrl, header, maxBufferBytes);
+				await engine.streamQ3ExpertsFromUrl(urls.safetensorsUrl, header, maxBufferBytes, signal);
 			} else if (moeFormat === "q25") {
-				await engine.streamQ25ExpertsFromUrl(urls.safetensorsUrl, header, maxBufferBytes);
+				await engine.streamQ25ExpertsFromUrl(urls.safetensorsUrl, header, maxBufferBytes, signal);
 			}
+			signal?.throwIfAborted();
 			return engine;
 		} catch (err) {
-			if (engine) engine.destroy();
-			else loaded.destroy();
+			if (engine) destroyResourceSafely(engine);
+			else destroyResourceSafely(loaded);
 			throw err;
 		}
 	}
@@ -6961,12 +7200,12 @@ export class InklingSpecEngine {
 		opts: InklingSpecPackOptions = {},
 	): Promise<InklingSpecEngine> {
 		opts.signal?.throwIfAborted();
-		const configBytes = await pack.readObject("config");
+		const configBytes = await raceAbort(pack.readObject("config", { signal: opts.signal }), opts.signal);
 		opts.signal?.throwIfAborted();
 		const cfg = parseInklingRealConfig(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(configBytes)));
 		const modes = new Map<number, "nvfp4" | "mxfp8">();
 		if (pack.manifest.files.hf_quant_config) {
-			const hfQuantBytes = await pack.readObject("hf_quant_config");
+			const hfQuantBytes = await raceAbort(pack.readObject("hf_quant_config", { signal: opts.signal }), opts.signal);
 			opts.signal?.throwIfAborted();
 			const parsed = parseInklingQuantConfig(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(hfQuantBytes)));
 			for (const [k, v] of parsed) modes.set(k, v);
@@ -7055,18 +7294,21 @@ export class InklingSpecEngine {
 		let loadedBytes = 0;
 		const totalBytes = plan.totalUploadBytes;
 		let queuedUploadBytes = 0;
-		const uploads = new PackUploadQueue();
+		const loadAbort = new AbortController();
+		const loadSignal = opts.signal ? AbortSignal.any([opts.signal, loadAbort.signal]) : loadAbort.signal;
+		const uploads = new PackUploadQueue((error) => loadAbort.abort(error));
 
 		// Fence each ~16 MiB batch but wait only for the batch before it, so the GPU copies one batch while the next is
 		// read. Draining the whole queue here made reads and copies take turns (~0.4 s of each M5 load).
 		let uploadFence: Promise<void> | null = null;
 		const reserveUpload = async (alignedBytes: number) => {
+			loadSignal.throwIfAborted();
 			if (queuedUploadBytes + alignedBytes > PACK_UPLOAD_CHUNK_BYTES) {
 				const prev = uploadFence;
-				uploadFence = device.queue.onSubmittedWorkDone();
+				uploadFence = Promise.resolve(device.queue.onSubmittedWorkDone());
 				uploadFence.catch(() => {});
 				queuedUploadBytes = 0;
-				if (prev) await prev;
+				if (prev) await raceAbort(prev, loadSignal);
 			}
 			queuedUploadBytes += alignedBytes;
 		};
@@ -7089,27 +7331,30 @@ export class InklingSpecEngine {
 			return buf;
 		};
 		const readSlice = (offset: number, length: number): Promise<Uint8Array> => {
-			opts.signal?.throwIfAborted();
-			return pack.readTensorSlice ? pack.readTensorSlice(offset, length, { signal: opts.signal }) : pack.readGlobal(offset, length);
+			loadSignal.throwIfAborted();
+			const read = pack.readTensorSlice
+				? pack.readTensorSlice(offset, length, { signal: loadSignal })
+				: pack.readGlobal(offset, length, { signal: loadSignal });
+			return raceAbort(read, loadSignal);
 		};
 
 		try {
 			// 1. Raw GPU banks (embed, norms, sconv, routers, queries) + capture retained CPU metadata slices
 			for (const bank of bankPlan.banks) {
-				opts.signal?.throwIfAborted();
+				loadSignal.throwIfAborted();
 				const buf = device.createBuffer({
 					size: Math.max(4, bank.byteLength),
 					usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
 				});
 				bankBuffers.push(buf);
 				for (const s of bank.slices) {
-					opts.signal?.throwIfAborted();
+					loadSignal.throwIfAborted();
 					if (retainNames.has(s.name)) {
 						await uploads.run(async () => {
 							const raw = await readSlice(s.fileOffset, s.byteLength);
 							cpuMeta.set(s.name, raw.slice());
 							await reserveUpload(alignUp4(s.byteLength));
-							opts.signal?.throwIfAborted();
+							loadSignal.throwIfAborted();
 							const ab = new ArrayBuffer(alignUp4(s.byteLength));
 							new Uint8Array(ab).set(raw);
 							device.queue.writeBuffer(buf, s.bankOffset, ab);
@@ -7127,7 +7372,7 @@ export class InklingSpecEngine {
 							(n) => bump("Loading base weights", n),
 							reserveUpload,
 							readSlice,
-							opts.signal,
+							loadSignal,
 						);
 					}
 				}
@@ -7137,7 +7382,7 @@ export class InklingSpecEngine {
 
 			// 2. Any CPU-only retained metadata tensors not already in raw GPU banks
 			for (const t of plan.cpuMetaTensors) {
-				opts.signal?.throwIfAborted();
+				loadSignal.throwIfAborted();
 				if (!retainNames.has(t.name) || cpuMeta.has(t.name)) continue;
 				const raw = await readSlice(t.globalOffset, t.bytes);
 				cpuMeta.set(t.name, raw.slice());
@@ -7153,7 +7398,7 @@ export class InklingSpecEngine {
 				fusedAttnByLayer = [];
 				const rowStrides = densePlaneRowBytes("q4", cfg.hiddenSize);
 				for (let l = 0; l < cfg.numHiddenLayers; l++) {
-					opts.signal?.throwIfAborted();
+					loadSignal.throwIfAborted();
 					const sliding = isSlidingLayer(cfg, l);
 					const layout = computeFusedSpecAttnLayout(cfg, sliding);
 					const sizes = denseQuantBufferSizes("q4", layout.totalRows, cfg.hiddenSize);
@@ -7199,7 +7444,7 @@ export class InklingSpecEngine {
 								(n) => bump("Loading quantized attention", n),
 								reserveUpload,
 								readSlice,
-								opts.signal,
+								loadSignal,
 							);
 						}
 					}
@@ -7208,7 +7453,7 @@ export class InklingSpecEngine {
 			}
 
 			for (const spec of plan.denseBySourceName.values()) {
-				opts.signal?.throwIfAborted();
+				loadSignal.throwIfAborted();
 				if (fusedSourceNames.has(spec.sourceName)) continue;
 				const data = mkStorage(spec.uploadBytes[0]!);
 				const meta = mkStorage(spec.uploadBytes[1]!);
@@ -7223,7 +7468,7 @@ export class InklingSpecEngine {
 					(n) => bump("Loading quantized dense weights", n),
 					reserveUpload,
 					readSlice,
-					opts.signal,
+					loadSignal,
 				);
 				await uploads.stream(
 					device,
@@ -7236,7 +7481,7 @@ export class InklingSpecEngine {
 					(n) => bump("Loading quantized dense weights", n),
 					reserveUpload,
 					readSlice,
-					opts.signal,
+					loadSignal,
 				);
 				denseByName.set(spec.sourceName, { data, meta });
 			}
@@ -7247,7 +7492,7 @@ export class InklingSpecEngine {
 			if (moeFormat === "q25") {
 				q25ExpertsByLayer = [];
 				for (const layerSpec of plan.expertsByLayer) {
-					opts.signal?.throwIfAborted();
+					loadSignal.throwIfAborted();
 					if (layerSpec.format !== "q25") {
 						throw new RangeError(`Layer ${layerSpec.layerIdx} expert format "${layerSpec.format}" is not "q25"`);
 					}
@@ -7271,7 +7516,7 @@ export class InklingSpecEngine {
 								(n) => bump(`Loading layer ${layerSpec.layerIdx + 1}/${cfg.numHiddenLayers} Q25 experts`, n),
 								reserveUpload,
 								readSlice,
-								opts.signal,
+								loadSignal,
 							);
 						}
 						return { packed, scales };
@@ -7284,7 +7529,7 @@ export class InklingSpecEngine {
 			} else {
 				q3ExpertsByLayer = [];
 				for (const layerSpec of plan.expertsByLayer) {
-					opts.signal?.throwIfAborted();
+					loadSignal.throwIfAborted();
 					if (layerSpec.format !== "q3") {
 						throw new RangeError(`Layer ${layerSpec.layerIdx} expert format "${layerSpec.format}" is not "q3"`);
 					}
@@ -7308,7 +7553,7 @@ export class InklingSpecEngine {
 								(n) => bump(`Loading layer ${layerSpec.layerIdx + 1}/${cfg.numHiddenLayers} Q3 experts`, n),
 								reserveUpload,
 								readSlice,
-								opts.signal,
+								loadSignal,
 							);
 						}
 						return { lo, hi, scales };
@@ -7321,8 +7566,8 @@ export class InklingSpecEngine {
 			}
 
 			await uploads.finish();
-			await device.queue.onSubmittedWorkDone();
-			opts.signal?.throwIfAborted();
+			await waitQueueWorkDone(device, loadSignal);
+			loadSignal.throwIfAborted();
 
 			const resolveSlice = (name: string): BufferSlice => {
 				const loc = bankPlan.byName.get(name);
@@ -7369,11 +7614,12 @@ export class InklingSpecEngine {
 			);
 			return engine;
 		} catch (err) {
+			loadAbort.abort(err);
 			await uploads.settle();
-			if (engine) engine.destroy();
+			if (engine) destroyResourceSafely(engine);
 			else {
-				for (const b of preQuantOwned) b.destroy();
-				for (const b of bankBuffers) b.destroy();
+				for (const b of preQuantOwned) destroyResourceSafely(b);
+				for (const b of bankBuffers) destroyResourceSafely(b);
 			}
 			throw err;
 		}
@@ -7442,12 +7688,12 @@ export class InklingSpecEngine {
 				device.queue.writeBuffer(srcBuf, 0, sAb);
 				const total = src.byteLength * repeats;
 				const dst = allocBuf(total);
-				const enc = device.createCommandEncoder();
+				const enc = device.createCommandEncoder({ label: "spec_timing_rig" });
 				for (let r = 0; r < repeats; r++) enc.copyBufferToBuffer(srcBuf, 0, dst, r * src.byteLength, src.byteLength);
 				device.queue.submit([enc.finish()]);
 				return { buffer: dst, offset: 0, size: alignUp4(total) };
 			} finally {
-				srcBuf.destroy();
+				destroyResourceSafely(srcBuf);
 			}
 		};
 
@@ -7563,8 +7809,8 @@ export class InklingSpecEngine {
 			);
 			return engine;
 		} catch (err) {
-			if (engine) engine.destroy();
-			else for (const b of bankBuffers) b.destroy();
+			if (engine) destroyResourceSafely(engine);
+			else for (const b of bankBuffers) destroyResourceSafely(b);
 			throw err;
 		}
 	}
@@ -7657,7 +7903,7 @@ export class InklingSpecEngine {
 		this.position = 0;
 		this.gpuAnchorPos = -1;
 		this.stateSnapshots.invalidateAll();
-		const enc = this.device.createCommandEncoder();
+		const enc = this.device.createCommandEncoder({ label: "spec_reset" });
 		for (const vc of this.visitCaches) {
 			enc.clearBuffer(vc.slotA);
 			enc.clearBuffer(vc.slotB);
@@ -7694,45 +7940,116 @@ export class InklingSpecEngine {
 		return this.stateSnapshots.isPrefixIntact(mark, position);
 	}
 
+	private async withStableGlobalKv<T>(
+		snapshot: InklingStateSnapshot,
+		run: (checkEpoch: () => void) => Promise<T>,
+	): Promise<T> {
+		for (let attempt = 0; ; attempt++) {
+			while (this.globalGrowth) await this.globalGrowth.catch(() => {});
+			this.assertAlive();
+			const epoch = this.globalGrowthEpoch;
+			try {
+				const result = await run(() => {
+					if (this.globalGrowthEpoch !== epoch) throw new GlobalKvGrewDuringExport();
+				});
+				this.assertAlive();
+				return result;
+			} catch (err) {
+				// Retry if a concurrent KV growth bumped globalGrowthEpoch and retired old KV buffers mid-export
+				// (which can surface either via checkEpoch() or as a WebGPU validation error on an in-flight batch).
+				const grewDuringExport =
+					!this.destroyed &&
+					snapshot.valid &&
+					(err instanceof GlobalKvGrewDuringExport || this.globalGrowthEpoch !== epoch);
+				if (grewDuringExport && attempt < 4) continue;
+				throw err;
+			}
+		}
+	}
+
 	/**
 	 * Copy a valid snapshot's decode state to the CPU for persistence: the global-KV prefix for positions below it
 	 * (read from the live caches, unchanged while the snapshot is valid) plus its sliding rings and conv states.
 	 */
-	async exportState(snapshot: InklingStateSnapshot): Promise<InklingExportedState> {
-		this.assertAlive();
-		if (this.globalGrowth) await this.globalGrowth;
-		this.assertAlive();
-		return this.stateSnapshots.exportSnapshot(snapshot, this.stateLayout(), this.exportGlobals(snapshot.position));
+	async exportState(snapshot: InklingStateSnapshot, maxStateBytes = Number.POSITIVE_INFINITY): Promise<InklingExportedState> {
+		if (typeof maxStateBytes !== "number" || Number.isNaN(maxStateBytes) || maxStateBytes < 0) {
+			throw new RangeError(`InklingSpecEngine: invalid maxStateBytes ${maxStateBytes}`);
+		}
+		return this.withStableGlobalKv(snapshot, (checkEpoch) => {
+			const globals = this.exportGlobals(snapshot.position);
+			if (snapshot.bytes + globals.reduce((sum, range) => sum + range.bytes, 0) > maxStateBytes) {
+				throw new RangeError("InklingSpecEngine: checkpoint exceeds the export byte budget");
+			}
+			return this.stateSnapshots.exportSnapshot(snapshot, this.stateLayout(), globals, checkEpoch);
+		});
 	}
 
 	/**
 	 * Copy only newly grown global-KV ranges `[startPosition .. snapshot.position)` plus sliding rings & conv states
 	 * to the CPU for incremental v3 persistence.
 	 */
-	async exportStateDelta(snapshot: InklingStateSnapshot, startPosition: number): Promise<InklingDeltaExportedState> {
-		this.assertAlive();
-		if (this.globalGrowth) await this.globalGrowth;
-		this.assertAlive();
-		if (!Number.isSafeInteger(startPosition) || startPosition < 0 || startPosition > snapshot.position || startPosition % 8 !== 0) {
-			throw new RangeError(`InklingSpecEngine: invalid delta startPosition ${startPosition}`);
+	async exportStateDelta(
+		snapshot: InklingStateSnapshot,
+		startPosition: number,
+		maxStateBytes = Number.POSITIVE_INFINITY,
+	): Promise<InklingDeltaExportedState> {
+		if (typeof maxStateBytes !== "number" || Number.isNaN(maxStateBytes) || maxStateBytes < 0) {
+			throw new RangeError(`InklingSpecEngine: invalid maxStateBytes ${maxStateBytes}`);
 		}
-		const globals = this.exportGlobals(snapshot.position).map((g) => {
-			if (!g.strideBytes) throw new RangeError("InklingSpecEngine: global KV buffer stride is not aligned");
-			const offset = startPosition * g.strideBytes;
-			return {
-				buffer: g.buffer,
-				offset,
-				bytes: g.bytes - offset,
-				fullBytes: g.bytes,
-				strideBytes: g.strideBytes,
-			};
+		return this.withStableGlobalKv(snapshot, (checkEpoch) => {
+			if (!Number.isSafeInteger(startPosition) || startPosition < 0 || startPosition > snapshot.position || startPosition % 8 !== 0) {
+				throw new RangeError(`InklingSpecEngine: invalid delta startPosition ${startPosition}`);
+			}
+			const meta = this.exportGlobals(snapshot.position);
+			if (snapshot.bytes + meta.reduce((sum, range) => sum + range.bytes, 0) > maxStateBytes) {
+				throw new RangeError("InklingSpecEngine: checkpoint exceeds the export byte budget");
+			}
+			const globals = meta.map((g) => {
+				if (!g.strideBytes) throw new RangeError("InklingSpecEngine: global KV buffer stride is not aligned");
+				const offset = startPosition * g.strideBytes;
+				return {
+					buffer: g.buffer,
+					offset,
+					bytes: g.bytes - offset,
+					fullBytes: g.bytes,
+					strideBytes: g.strideBytes,
+					blockHeads: g.blockHeads,
+				};
+			});
+			return this.stateSnapshots.exportSnapshotRange(snapshot, this.stateLayout(), globals, startPosition, checkEpoch);
 		});
-		return this.stateSnapshots.exportSnapshotRange(snapshot, this.stateLayout(), globals, startPosition);
 	}
 
-	/** Lower bound while the global cache is growing; the existing buffers describe a valid snapshot. */
-	exportBytes(snapshot: InklingStateSnapshot): number {
-		return this.exportGlobals(snapshot.position).reduce((sum, range) => sum + range.bytes, snapshot.bytes);
+	/** Bytes `exportState` returns for a snapshot (or the current position), without reading GPU buffers. */
+	exportBytes(snapshot?: InklingStateSnapshot): number {
+		this.assertAlive();
+		const position = snapshot?.position ?? this.position;
+		if (!Number.isSafeInteger(position) || position < 0 || position > this.maxGlobalPositions) {
+			throw new RangeError(`InklingSpecEngine: position ${position} exceeds maxGlobalPositions ${this.maxGlobalPositions}`);
+		}
+		const bytes = snapshot ? snapshot.bytes : this.stateSources().reduce((sum, buffer) => sum + buffer.size, 0);
+		if (!Number.isSafeInteger(bytes) || bytes < 0) {
+			throw new RangeError(`InklingSpecEngine: invalid snapshot bytes ${bytes}`);
+		}
+		const blocked = this.kvFormat === "kv35_hadamard";
+		const targetSlots =
+			position <= this.allocatedGlobalPositions
+				? this.allocatedGlobalPositions
+				: this.nextAllocatedGlobalPositions(position);
+		const exportSlots = blocked
+			? Math.ceil(position / 8) * 8
+			: Math.min(targetSlots, Math.ceil(position / 8) * 8);
+		const slotDivisor = blocked
+			? kvPaddedPositionsKv35(this.allocatedGlobalPositions)
+			: this.allocatedGlobalPositions;
+		let total = bytes;
+		for (const buffer of this.globalKvBuffers()) {
+			if (slotDivisor <= 0 || buffer.size % slotDivisor !== 0) {
+				throw new RangeError(`InklingSpecEngine: KV buffer size is not divisible by ${slotDivisor} slots`);
+			}
+			total += exportSlots * (buffer.size / slotDivisor);
+		}
+		return total;
 	}
 
 	private exportGlobals(position: number) {
@@ -7749,7 +8066,59 @@ export class InklingSpecEngine {
 				blockedBy8,
 			),
 			...(slotDivisor > 0 && buffer.size % slotDivisor === 0 ? { strideBytes: buffer.size / slotDivisor } : {}),
+			blockHeads: blockedBy8 ? this.config.numKeyValueHeads : 1,
 		}));
+	}
+
+	/** Validate engine/layout/part lengths before growing lazy global KV buffers on GPU. */
+	private validateImportPreflight(header: InklingStateImportHeader): void {
+		if (!Number.isSafeInteger(header.position) || header.position < 0 || header.position > this.maxGlobalPositions) {
+			throw new RangeError(`InklingSpecEngine: exported position ${header.position} exceeds maxGlobalPositions`);
+		}
+		if (header.engine !== "InklingSpecEngine" || header.layout !== this.stateLayout()) {
+			throw new Error("InklingSpecEngine: exported state is for a different engine or layout");
+		}
+		const globals = this.globalKvBuffers();
+		const sources = this.stateSources();
+		if (!Array.isArray(header.partLengths) || header.partLengths.length !== globals.length + 1) {
+			throw new Error(
+				`InklingSpecEngine: exported state has ${Array.isArray(header.partLengths) ? header.partLengths.length : "invalid"} parts`,
+			);
+		}
+		let expectedSnap = 0;
+		for (const b of sources) {
+			if (!Number.isSafeInteger(b.size) || b.size < 0 || b.size % 4 !== 0) {
+				throw new RangeError(`InklingSpecEngine: state buffer size ${b.size} is not a multiple of 4`);
+			}
+			expectedSnap += b.size;
+		}
+		if (header.partLengths[globals.length] !== expectedSnap) {
+			throw new Error("InklingSpecEngine: exported state bytes do not match the engine");
+		}
+		const blocked = this.kvFormat === "kv35_hadamard";
+		const slotDivisor = blocked
+			? kvPaddedPositionsKv35(this.allocatedGlobalPositions)
+			: this.allocatedGlobalPositions;
+		const roundedSlots = Math.ceil(header.position / 8) * 8;
+		for (let i = 0; i < globals.length; i++) {
+			const buffer = globals[i]!;
+			const partLen = header.partLengths[i]!;
+			if (slotDivisor <= 0 || buffer.size % slotDivisor !== 0) {
+				throw new RangeError(`KV buffer of ${buffer.size} bytes is not ${slotDivisor} equal slots`);
+			}
+			const slotBytes = buffer.size / slotDivisor;
+			const maximum = roundedSlots * slotBytes;
+			const minimum = blocked ? maximum : header.position * slotBytes;
+			if (
+				!Number.isSafeInteger(partLen) ||
+				partLen % 4 !== 0 ||
+				partLen < minimum ||
+				partLen > maximum ||
+				(!blocked && partLen % slotBytes !== 0)
+			) {
+				throw new Error("InklingSpecEngine: exported KV prefix length does not match the saved position");
+			}
+		}
 	}
 
 	/** Load a state from `exportState` (same layout, enough positions); snapshots above `preserveSnapshotsThrough` become invalid. */
@@ -7759,17 +8128,20 @@ export class InklingSpecEngine {
 		preserveSnapshotsThrough?: number,
 	): Promise<void> {
 		this.assertAlive();
-		if (!Number.isSafeInteger(state.position) || state.position < 0 || state.position > this.maxGlobalPositions) {
-			throw new RangeError(`InklingSpecEngine: exported position ${state.position} exceeds maxGlobalPositions`);
+		if (!Array.isArray(state.parts)) {
+			throw new Error("InklingSpecEngine: exported state parts must be an array");
 		}
+		this.validateImportPreflight({
+			engine: state.engine,
+			layout: state.layout,
+			position: state.position,
+			partLengths: state.parts.map((p) => p.byteLength),
+		});
 		if (state.position > this.allocatedGlobalPositions) await this.ensureGlobalPositions(state.position);
 		// A smaller import still needs to wait for queued copies into the replacement cache.
-		while (this.globalGrowth) {
-			const growth = this.globalGrowth;
-			await growth;
-			if (this.globalGrowth === growth) break;
-		}
+		while (this.globalGrowth) await this.globalGrowth.catch(() => {});
 		this.assertAlive();
+		if (state.position > this.allocatedGlobalPositions) await this.ensureGlobalPositions(state.position);
 		await this.stateSnapshots.importStateChecked(state, this.stateLayout(), this.globalKvBuffers(), this.stateSources(), {
 			slots: this.allocatedGlobalPositions,
 			blockedBy8: this.kvFormat === "kv35_hadamard",
@@ -7787,16 +8159,11 @@ export class InklingSpecEngine {
 		preserveSnapshotsThrough?: number,
 	): Promise<void> {
 		this.assertAlive();
-		if (!Number.isSafeInteger(header.position) || header.position < 0 || header.position > this.maxGlobalPositions) {
-			throw new RangeError(`InklingSpecEngine: exported position ${header.position} exceeds maxGlobalPositions`);
-		}
+		this.validateImportPreflight(header);
 		if (header.position > this.allocatedGlobalPositions) await this.ensureGlobalPositions(header.position);
-		while (this.globalGrowth) {
-			const growth = this.globalGrowth;
-			await growth;
-			if (this.globalGrowth === growth) break;
-		}
+		while (this.globalGrowth) await this.globalGrowth.catch(() => {});
 		this.assertAlive();
+		if (header.position > this.allocatedGlobalPositions) await this.ensureGlobalPositions(header.position);
 		await this.stateSnapshots.importStateStream(
 			header,
 			this.stateLayout(),
@@ -7851,7 +8218,7 @@ export class InklingSpecEngine {
 			}
 			return buffers;
 		} catch (error) {
-			for (const buffer of buffers) buffer.destroy();
+			for (const buffer of buffers) destroyResourceSafely(buffer);
 			throw error;
 		}
 	}
@@ -7889,13 +8256,30 @@ export class InklingSpecEngine {
 		) as [GPUBuffer, GPUBuffer, GPUBuffer];
 	}
 
-	async ensureGlobalPositions(required: number): Promise<void> {
-		this.assertAlive();
-		if (required <= this.allocatedGlobalPositions) return;
-		if (!Number.isSafeInteger(required) || required > this.maxGlobalPositions) {
+	private nextAllocatedGlobalPositions(required: number): number {
+		if (!Number.isSafeInteger(required) || required < 0 || required > this.maxGlobalPositions) {
 			throw new RangeError(`seqLen (${required}) exceeds maxGlobalPositions (${this.maxGlobalPositions})`);
 		}
+		let next = this.allocatedGlobalPositions;
+		if (!Number.isSafeInteger(next) || next < 1) {
+			throw new RangeError(`allocatedGlobalPositions (${next}) must be a positive safe integer`);
+		}
+		while (next < required) {
+			const step = Math.min(next, this.maxGlobalPositions - next);
+			if (step <= 0) break;
+			next += step;
+		}
+		return next;
+	}
+
+	async ensureGlobalPositions(required: number): Promise<void> {
+		this.assertAlive();
+		if (!Number.isSafeInteger(required) || required < 0 || required > this.maxGlobalPositions) {
+			throw new RangeError(`seqLen (${required}) exceeds maxGlobalPositions (${this.maxGlobalPositions})`);
+		}
+		if (required <= this.allocatedGlobalPositions) return;
 		while (required > this.allocatedGlobalPositions) {
+			this.assertAlive();
 			if (!this.globalGrowth) this.globalGrowth = this.growGlobalPositions(required);
 			const growth = this.globalGrowth;
 			try {
@@ -7904,23 +8288,25 @@ export class InklingSpecEngine {
 				if (this.globalGrowth === growth) this.globalGrowth = null;
 			}
 		}
+		this.assertAlive();
 	}
 
 	private async growGlobalPositions(required: number): Promise<void> {
-		let next = this.allocatedGlobalPositions;
-		while (next < required) next += Math.min(next, this.maxGlobalPositions - next);
+		const next = this.nextAllocatedGlobalPositions(required);
 		const maxChunks = this.attentionScratchChunks(next);
 		let scratch: [GPUBuffer, GPUBuffer, GPUBuffer] | undefined;
 		const fresh: GPUBuffer[] = [];
 		const replacements: { vc: SpecVisitCache; slotA: GPUBuffer; slotB: GPUBuffer; oldA: GPUBuffer; oldB: GPUBuffer }[] = [];
-		this.device.pushErrorScope("validation");
-		this.device.pushErrorScope("out-of-memory");
-		let scopesOpen = 2;
+		let scopesOpen = 0;
 		const popErrorScope = () => {
 			scopesOpen--;
 			return this.device.popErrorScope();
 		};
 		try {
+			this.device.pushErrorScope("validation");
+			scopesOpen++;
+			this.device.pushErrorScope("out-of-memory");
+			scopesOpen++;
 			scratch = this.makeAttentionScratch(maxChunks);
 			fresh.push(...scratch);
 			for (const vc of this.visitCaches) {
@@ -7929,7 +8315,7 @@ export class InklingSpecEngine {
 				fresh.push(slotA, slotB);
 				replacements.push({ vc, slotA, slotB, oldA: vc.slotA, oldB: vc.slotB });
 			}
-			const enc = this.device.createCommandEncoder();
+			const enc = this.device.createCommandEncoder({ label: "spec_kv_grow" });
 			for (const r of replacements) {
 				enc.copyBufferToBuffer(r.oldA, 0, r.slotA, 0, r.oldA.size);
 				enc.copyBufferToBuffer(r.oldB, 0, r.slotB, 0, r.oldB.size);
@@ -7946,8 +8332,14 @@ export class InklingSpecEngine {
 			if (validationError) throw validationError;
 			this.assertAlive();
 		} catch (error) {
-			while (scopesOpen > 0) await popErrorScope().catch(() => null);
-			for (const buffer of fresh) buffer.destroy();
+			while (scopesOpen > 0) {
+				try {
+					await popErrorScope().catch(() => null);
+				} catch {
+					// Ignore secondary popErrorScope failures during rollback.
+				}
+			}
+			for (const buffer of fresh) destroyResourceSafely(buffer);
 			throw error;
 		}
 
@@ -7968,15 +8360,16 @@ export class InklingSpecEngine {
 		}
 		[this.pmBuf, this.plBuf, this.poBuf] = scratch!;
 		this.allocatedGlobalPositions = next;
+		this.globalGrowthEpoch++;
 		this.ownedBuffers.push(...fresh);
 		this.recordPeak();
 		for (let i = this.ownedBuffers.length - 1; i >= 0; i--) {
 			if (retired.has(this.ownedBuffers[i]!)) this.ownedBuffers.splice(i, 1);
 		}
-		for (const buffer of retired) buffer.destroy();
 		this.bakedPlans.clear();
 		this.treeBakedPlans.clear();
 		this.bgCache.clear();
+		for (const buffer of retired) destroyResourceSafely(buffer);
 	}
 
 	/** GPU bytes held by live state snapshots. */
@@ -7992,9 +8385,10 @@ export class InklingSpecEngine {
 	 */
 	async setSampling(s: InklingSampling | null): Promise<void> {
 		this.assertAlive();
-		if (s && !(s.temperature > 0 && Number.isFinite(s.temperature))) throw new RangeError(`temperature (${s.temperature}) must be finite and > 0`);
+		const next = snapshotSampling(s);
+		const seq = ++this.samplingSeq;
 		this.sampling = null;
-		if (s && !this.sampledPass1) {
+		if (next && !this.sampledPass1) {
 			const pipe = await createSpecSampledArgmaxPass1(this.device);
 			this.assertAlive();
 			if (!this.sampledPass1) {
@@ -8003,7 +8397,10 @@ export class InklingSpecEngine {
 				this.sampledPass1 = { pipe, params };
 			}
 		}
-		this.sampling = s ? { temperature: s.temperature, seed: s.seed >>> 0 } : null;
+		if (seq === this.samplingSeq) {
+			this.assertAlive();
+			this.sampling = next;
+		}
 	}
 
 	/** Argmax pass 1 for this call: the sampled kernel while sampling (params written for `row0Pos` first), else greedy. */
@@ -8029,9 +8426,11 @@ export class InklingSpecEngine {
 		tokenIds: number[],
 		opts: {
 			mode?: "speculative" | "prefill";
+			/** Cancel before encoding, including while growing the cache. Submitted batches still finish. */
+			signal?: Pick<AbortSignal, "throwIfAborted">;
 			readLogits?: boolean;
 			readTaps?: boolean;
-			/** Commit accepted taps on the GPU instead of mapping them to the host. */
+			/** Commit taps on the GPU instead of mapping them to the host. Prefill forces all K rows before the commit. */
 			gpuTapCommit?: GpuTapCommit;
 			profileStages?: boolean;
 			readGpuMs?: boolean;
@@ -8053,23 +8452,29 @@ export class InklingSpecEngine {
 			anchorFromPrevious?: boolean;
 			/**
 			 * Optional pre-encoded command buffers (e.g. from `InklingDFlash2Drafter.encodeDraftBlock`) to submit
-			 * strictly before verification in the same `device.queue.submit()` call. Never submitted if validation
-			 * or encoding throws prior to submission.
+			 * strictly before verification. By default they share its first `device.queue.submit()` call and are not
+			 * submitted if validation or encoding throws earlier; `submitPreCommandsEarly` overrides this.
 			 */
 			preCommandBuffers?: readonly GPUCommandBuffer[];
+			/**
+			 * Submit `preCommandBuffers` after initial validation, before verify preparation. Queue order is unchanged,
+			 * but a later encoding error can leave the draft submitted, so the caller must reset both engines. Default false.
+			 */
+			submitPreCommandsEarly?: boolean;
 			/** Include the tap commit in the verify submission when the encoded draft supports it. */
 			combineGpuTapCommit?: boolean;
 		} = {},
 	): Promise<InklingVerifyBatchResult> {
 		this.assertAlive();
+		opts.signal?.throwIfAborted();
 		const preCommands = opts.preCommandBuffers ? [...opts.preCommandBuffers] : [];
 		const K = tokenIds.length;
 		if (K < 1 || K > MAX_VERIFY_TOKENS) {
 			throw new RangeError(`Batch size K (${K}) must be in 1..${MAX_VERIFY_TOKENS}`);
 		}
 		const gpuTapCommit = opts.gpuTapCommit;
-		if (gpuTapCommit && (gpuTapCommit.device !== this.device || opts.readTaps || opts.mode === "prefill")) {
-			throw new Error("GPU tap commit requires a same-device speculative verify without host tap readback");
+		if (gpuTapCommit && (gpuTapCommit.device !== this.device || opts.readTaps)) {
+			throw new Error("GPU tap commit requires the same device without host tap readback");
 		}
 		const idSrc = opts.tokenIdsSource;
 		if (idSrc && K > 1 && (!Number.isSafeInteger(idSrc.offset) || idSrc.offset < 0 || idSrc.size < (K - 1) * 4 || idSrc.offset % 4 !== 0 || idSrc.offset + (K - 1) * 4 > idSrc.buffer.size)) {
@@ -8084,7 +8489,9 @@ export class InklingSpecEngine {
 		}
 		if (this.position + K > this.allocatedGlobalPositions) {
 			await this.ensureGlobalPositions(this.position + K);
+			opts.signal?.throwIfAborted();
 		}
+		this.assertAlive();
 		const basePos = this.position;
 		const seqLen = basePos + K;
 		if (seqLen > this.maxGlobalPositions) {
@@ -8099,6 +8506,9 @@ export class InklingSpecEngine {
 		const acceptReadBuf = slotAlt ? this.acceptReadBufAlt : this.acceptReadBuf;
 		if (acceptReadBuf.mapState !== "unmapped") throw new Error("At most two verifies may be in flight");
 		this.verifyReadSlot = slotAlt ? 0 : 1;
+		if (opts.submitPreCommandsEarly && preCommands.length > 0) {
+			this.device.queue.submit(preCommands.splice(0));
+		}
 
 		const mode = opts.mode ?? "speculative";
 		const wallStart = performance.now();
@@ -8298,7 +8708,7 @@ export class InklingSpecEngine {
 			}
 		}
 
-		let enc = this.device.createCommandEncoder();
+		let enc = this.device.createCommandEncoder({ label: "spec_verify" });
 		// Queue order: the previous verify has written its next token (acceptStateBuf u32 2) before this copy runs.
 		if (opts.anchorFromPrevious) enc.copyBufferToBuffer(this.acceptStateBuf, 8, this.tokensBuf, 0, 4);
 		if (opts.tokenIdsSource && K > 1) {
@@ -8342,15 +8752,16 @@ export class InklingSpecEngine {
 			const staticKvSconv = this.useFusedStaticKvSconv && this.staticKvSconvPipe !== null
 				&& (2 * K * nKV * 4) % this.device.limits.minStorageBufferOffsetAlignment === 0
 				&& (2 * 3 * nKV * 4) % this.device.limits.minStorageBufferOffsetAlignment === 0;
-			const fuseMsgMix = mode === "speculative" && K > 1;
+			// Use the same explicit FMA for multi-token prefill and speculative verification.
+			const fuseMsgMix = K > 1;
 			const planKey = `${K}_${fuseMsgMix ? 1 : 0}_${useFusedRouter ? 1 : 0}_${useParRouter ? 1 : 0}_${useKMsgDown ? 1 : 0}_${useSplitMsgDown ? 1 : 0}_${useSplitSmallRow ? 1 : 0}_${useKMsgUpMix ? 1 : 0}_${useTileM2 ? 1 : 0}_${useQ3ExactM2 ? 1 : 0}_${useQ3G16 ? 1 : 0}_${useDirectQ3 ? q3DirectRows : 0}_${useFusedVerify ? 1 : 0}_${msgPrepFused ? 1 : 0}_${useKv35Fast ? 1 : 0}_${staticKvSconv ? 1 : 0}${sampled ? "_s" : ""}`;
 			const cachedPlan = useBaked && this.singlePass && !profileStages ? this.bakedPlans.get(planKey) : undefined;
 			if (cachedPlan) {
 				// Fast zero-alloc replay of pre-baked per-K single-pass verify + sconvCommit plan!
 				const p1Desc: GPUComputePassDescriptor = {};
 				const submitChunks = this.verifySubmitChunks;
-				if (!Number.isInteger(submitChunks) || submitChunks < 1 || submitChunks > 16) {
-					throw new RangeError(`verifySubmitChunks (${submitChunks}) must be an integer in [1, 16]`);
+				if (!Number.isInteger(submitChunks) || submitChunks < 1 || submitChunks > InklingSpecEngine.MAX_VERIFY_SUBMIT_CHUNKS) {
+					throw new RangeError(`verifySubmitChunks (${submitChunks}) must be an integer in [1, ${InklingSpecEngine.MAX_VERIFY_SUBMIT_CHUNKS}]`);
 				}
 				const opsPerChunk = Math.ceil(cachedPlan.mainOps.length / submitChunks);
 				// Every piece but the last closes its own pair; the last piece is closed by the commit pass in the same submit.
@@ -8364,7 +8775,7 @@ export class InklingSpecEngine {
 						// Hand the GPU what is encoded so far; the draft commands, if any, go with the first piece.
 						p1.end();
 						this.device.queue.submit([...preCommands.splice(0), enc.finish()]);
-						enc = this.device.createCommandEncoder();
+						enc = this.device.createCommandEncoder({ label: "spec_verify" });
 						p1 = enc.beginComputePass(
 							tsQuerySet
 								? { timestampWrites: { querySet: tsQuerySet, beginningOfPassWriteIndex: 2 * mainPasses, ...(i + opsPerChunk < cachedPlan.mainOps.length ? { endOfPassWriteIndex: 2 * mainPasses + 1 } : {}) } }
@@ -8788,7 +9199,7 @@ export class InklingSpecEngine {
 					gp = this.device.createComputePipeline({
 						label: `spec_bf16_gemm_k${K}`,
 						layout: "auto",
-						compute: { module: this.device.createShaderModule({ code: specBf16GemmWGSL(K) }), entryPoint: "main" },
+						compute: { module: this.rowModule(specBf16GemmWGSL(K)), entryPoint: "main" },
 					});
 					this.bf16GemmPipes.set(K, gp);
 				}
@@ -8803,7 +9214,7 @@ export class InklingSpecEngine {
 							gp = this.device.createComputePipeline({
 								label: `spec_bf16_smallrow${useSplitSmallRow ? "_s4" : ""}_gemm_k${K}`,
 								layout: "auto",
-								compute: { module: this.device.createShaderModule({ code: specBf16SmallRowGemmWGSL(K, useSplitSmallRow ? 4 : 1) }), entryPoint: "main" },
+								compute: { module: this.rowModule(specBf16SmallRowGemmWGSL(K, useSplitSmallRow ? 4 : 1)), entryPoint: "main" },
 							});
 							pipes.set(K, gp);
 						}
@@ -8826,7 +9237,7 @@ export class InklingSpecEngine {
 								qp = this.device.createComputePipeline({
 									label: `spec_${this.denseFormat}_gemm_k${K}`,
 									layout: "auto",
-									compute: { module: this.device.createShaderModule({ code }), entryPoint: "main" },
+									compute: { module: this.rowModule(code), entryPoint: "main" },
 								});
 								this.quantGemmPipes.set(pk, qp);
 							}
@@ -8843,7 +9254,7 @@ export class InklingSpecEngine {
 							qp = this.device.createComputePipeline({
 								label: `spec_q4_sg2_gemm_k${K}`,
 								layout: "auto",
-								compute: { module: this.device.createShaderModule({ code: specQ4GemmWGSL(K, 2) }), entryPoint: "main" },
+								compute: { module: this.rowModule(specQ4GemmWGSL(K, 2)), entryPoint: "main" },
 							});
 							this.quantGemmPipes.set(pk, qp);
 						}
@@ -8863,7 +9274,7 @@ export class InklingSpecEngine {
 									label: `spec_${this.denseFormat}_fused_attn_gemm_sg${wgSg}_k${K}`,
 									layout: "auto",
 									compute: {
-										module: this.device.createShaderModule({ code: specFusedAttnGemmWGSL(this.denseFormat, K, wgSg) }),
+										module: this.rowModule(specFusedAttnGemmWGSL(this.denseFormat, K, wgSg)),
 										entryPoint: "main",
 									},
 								});
@@ -10014,7 +10425,7 @@ export class InklingSpecEngine {
 			// Stage profiling resolves the commit timestamp with the verifier queries.
 			// Otherwise preserve readback overlap unless the caller requests a combined submission.
 			const commitEncoder = gpuTapCommit && !profileStages && !opts.combineGpuTapCommit
-				? this.device.createCommandEncoder()
+				? this.device.createCommandEncoder({ label: "spec_verify_drafter_commit" })
 				: null;
 			gpuTapCommit?.encodeCommitFromGpu(commitEncoder ?? enc, {
 				tapBufs: this.tapBufs,
@@ -10047,16 +10458,17 @@ export class InklingSpecEngine {
 				enc.copyBufferToBuffer(tsResolveBuf, 0, tsReadBuf, 0, qCnt * 8);
 			}
 
-			this.device.queue.submit([...preCommands, enc.finish()]);
+			// Both encoders are open here, so each carries its own label.
+			this.device.queue.submit([...preCommands, enc.finish({ label: enc.label })]);
 
 			const hasTs = Boolean(tsReadBuf && tsResolveBuf && tsQuerySet);
-			const mapOps: Promise<void>[] = [acceptReadBuf.mapAsync(GPUMapMode.READ)];
+			const mapOps: Promise<void>[] = [startMapRead(acceptReadBuf)];
 			if (useBaked) {
-				if (tsReadBuf && tsResolveBuf && tsQuerySet) mapOps.push(tsReadBuf.mapAsync(GPUMapMode.READ));
-				if (logitsReadBuf) mapOps.push(logitsReadBuf.mapAsync(GPUMapMode.READ));
-				for (const rb of tapReadBufs.values()) mapOps.push(rb.mapAsync(GPUMapMode.READ));
+				if (tsReadBuf && tsResolveBuf && tsQuerySet) mapOps.push(startMapRead(tsReadBuf));
+				if (logitsReadBuf) mapOps.push(startMapRead(logitsReadBuf));
+				for (const rb of tapReadBufs.values()) mapOps.push(startMapRead(rb));
 			}
-			if (commitEncoder) this.device.queue.submit([commitEncoder.finish()]);
+			if (commitEncoder) this.device.queue.submit([commitEncoder.finish({ label: commitEncoder.label })]);
 			if (advanceAtSubmit) {
 				gpuTapCommit?.advanceContext(1);
 				this.position = basePos + 1;
@@ -10065,7 +10477,13 @@ export class InklingSpecEngine {
 				// Until this verify is read back, the accept state does not describe the current position.
 				this.gpuAnchorPos = -1;
 			}
-			await Promise.all(mapOps);
+			const maps = await Promise.allSettled(mapOps);
+			this.assertAlive();
+			const acceptMap = maps[0]!;
+			if (acceptMap.status === "rejected") {
+				if (advanceAtSubmit) this.gpuAnchorPos = -1;
+				throw acceptMap.reason;
+			}
 			const st = new Uint32Array(acceptReadBuf.getMappedRange()).slice();
 			acceptReadBuf.unmap();
 
@@ -10075,11 +10493,17 @@ export class InklingSpecEngine {
 			const nextAnchor = mode === "prefill" ? targetTokens[K - 1]! : st[2]!;
 			const newPosition = basePos + committed;
 			if (advanceAtSubmit) {
-				if (committed !== 1) throw new Error(`K=1 speculative verify committed ${committed} tokens`);
+				if (committed !== 1) {
+					this.gpuAnchorPos = -1;
+					throw new Error(`K=1 speculative verify committed ${committed} tokens`);
+				}
 			} else {
 				gpuTapCommit?.advanceContext(committed);
 				this.position = newPosition;
 				if (mode === "speculative") this.gpuAnchorPos = newPosition;
+			}
+			for (const map of maps.slice(1)) {
+				if (map.status === "rejected") throw map.reason;
 			}
 
 			const emittedTokens: number[] = [];
@@ -10090,7 +10514,10 @@ export class InklingSpecEngine {
 			let gpuMs: number | null = null;
 			let stageGpuMs: Partial<Record<InklingSpecStage, number>> | undefined;
 			if (hasTs) {
-				if (!useBaked) await tsReadBuf!.mapAsync(GPUMapMode.READ);
+				if (!useBaked) {
+					await tsReadBuf!.mapAsync(GPUMapMode.READ);
+					this.assertAlive();
+				}
 				const ns = new BigUint64Array(tsReadBuf!.getMappedRange());
 				if (profileStages) {
 					stageGpuMs = {};
@@ -10115,7 +10542,10 @@ export class InklingSpecEngine {
 
 			let logits: Float32Array | undefined;
 			if (logitsReadBuf) {
-				if (!useBaked) await logitsReadBuf.mapAsync(GPUMapMode.READ);
+				if (!useBaked) {
+					await logitsReadBuf.mapAsync(GPUMapMode.READ);
+					this.assertAlive();
+				}
 				logits = new Float32Array(logitsReadBuf.getMappedRange()).slice();
 				logitsReadBuf.unmap();
 			}
@@ -10124,7 +10554,10 @@ export class InklingSpecEngine {
 			if (opts.readTaps) {
 				taps = new Map();
 				for (const [v, rb] of tapReadBufs.entries()) {
-					if (!useBaked) await rb.mapAsync(GPUMapMode.READ);
+					if (!useBaked) {
+						await rb.mapAsync(GPUMapMode.READ);
+						this.assertAlive();
+					}
 					taps.set(v, new Float32Array(rb.getMappedRange()).slice());
 					rb.unmap();
 				}
@@ -10146,14 +10579,14 @@ export class InklingSpecEngine {
 				taps,
 			};
 		} finally {
-			if (acceptReadBuf.mapState !== "unmapped") acceptReadBuf.unmap();
-			if (!profileStages && tsReadBuf && tsReadBuf.mapState !== "unmapped") tsReadBuf.unmap();
-			logitsReadBuf?.destroy();
-			for (const rb of tapReadBufs.values()) rb.destroy();
+			unmapBufferSafely(acceptReadBuf);
+			if (!profileStages) unmapBufferSafely(tsReadBuf);
+			destroyResourceSafely(logitsReadBuf);
+			for (const rb of tapReadBufs.values()) destroyResourceSafely(rb);
 			if (profileStages) {
-				tsReadBuf?.destroy();
-				tsResolveBuf?.destroy();
-				tsQuerySet?.destroy();
+				destroyResourceSafely(tsReadBuf);
+				destroyResourceSafely(tsResolveBuf);
+				destroyResourceSafely(tsQuerySet);
 			}
 		}
 	}
@@ -10249,7 +10682,7 @@ export class InklingSpecEngine {
 			};
 			return this.treeVerifyRes;
 		} catch (error) {
-			for (const b of created) b.destroy();
+			for (const b of created) destroyResourceSafely(b);
 			throw error;
 		}
 	}
@@ -10280,11 +10713,11 @@ export class InklingSpecEngine {
 			for (let i = this.ownedBuffers.length - 1; i >= 0; i--) {
 				if (retired.has(this.ownedBuffers[i]!)) this.ownedBuffers.splice(i, 1);
 			}
-			prev.pm.destroy();
-			prev.pl.destroy();
-			prev.po.destroy();
 			this.treeBakedPlans.clear();
 			this.bgCache.clear();
+			destroyResourceSafely(prev.pm);
+			destroyResourceSafely(prev.pl);
+			destroyResourceSafely(prev.po);
 		}
 		return [pm, pl, po];
 	}
@@ -10304,6 +10737,7 @@ export class InklingSpecEngine {
 		opts: InklingVerifyTreeOptions = {},
 	): Promise<InklingVerifyTreeResult> {
 		this.assertAlive();
+		opts.signal?.throwIfAborted();
 		// Its rows predict positions that depend on tree depth, which the sampled pass 1 does not read yet.
 		if (this.sampling) throw new Error("Tree verify does not support sampling; use linear speculative decoding");
 		const cfg = this.config;
@@ -10334,7 +10768,9 @@ export class InklingSpecEngine {
 
 		if (this.position + W > this.allocatedGlobalPositions) {
 			await this.ensureGlobalPositions(this.position + W);
+			opts.signal?.throwIfAborted();
 		}
+		this.assertAlive();
 		const basePos = this.position;
 		if (basePos !== basePosCheck) {
 			throw new Error("Concurrent position mutation during forwardVerifyTree");
@@ -10642,8 +11078,8 @@ export class InklingSpecEngine {
 				this.treeBakedPlans.set(treePlanKey, cachedTreePlan);
 				const p1Desc: GPUComputePassDescriptor = {};
 				const submitChunks = this.verifySubmitChunks;
-				if (!Number.isInteger(submitChunks) || submitChunks < 1 || submitChunks > 16) {
-					throw new RangeError(`verifySubmitChunks (${submitChunks}) must be an integer in [1, 16]`);
+				if (!Number.isInteger(submitChunks) || submitChunks < 1 || submitChunks > InklingSpecEngine.MAX_VERIFY_SUBMIT_CHUNKS) {
+					throw new RangeError(`verifySubmitChunks (${submitChunks}) must be an integer in [1, ${InklingSpecEngine.MAX_VERIFY_SUBMIT_CHUNKS}]`);
 				}
 				const opsPerChunk = Math.ceil(cachedTreePlan.mainOps.length / submitChunks);
 				if (tsQuerySet) p1Desc.timestampWrites = { querySet: tsQuerySet, beginningOfPassWriteIndex: 0, ...(opsPerChunk < cachedTreePlan.mainOps.length ? { endOfPassWriteIndex: 1 } : {}) };
@@ -10939,7 +11375,7 @@ export class InklingSpecEngine {
 					gp = this.device.createComputePipeline({
 						label: `spec_bf16_gemm_k${W}`,
 						layout: "auto",
-						compute: { module: this.device.createShaderModule({ code: specBf16GemmWGSL(W) }), entryPoint: "main" },
+						compute: { module: this.rowModule(specBf16GemmWGSL(W)), entryPoint: "main" },
 					});
 					this.bf16GemmPipes.set(W, gp);
 				}
@@ -10953,7 +11389,7 @@ export class InklingSpecEngine {
 							gp = this.device.createComputePipeline({
 								label: `spec_bf16_smallrow${useSplitSmallRow ? "_s4" : ""}_gemm_k${W}`,
 								layout: "auto",
-								compute: { module: this.device.createShaderModule({ code: specBf16SmallRowGemmWGSL(W, useSplitSmallRow ? 4 : 1) }), entryPoint: "main" },
+								compute: { module: this.rowModule(specBf16SmallRowGemmWGSL(W, useSplitSmallRow ? 4 : 1)), entryPoint: "main" },
 							});
 							pipes.set(W, gp);
 						}
@@ -10975,7 +11411,7 @@ export class InklingSpecEngine {
 								qp = this.device.createComputePipeline({
 									label: `spec_${this.denseFormat}_gemm_k${W}`,
 									layout: "auto",
-									compute: { module: this.device.createShaderModule({ code }), entryPoint: "main" },
+									compute: { module: this.rowModule(code), entryPoint: "main" },
 								});
 								this.quantGemmPipes.set(pk, qp);
 							}
@@ -10991,7 +11427,7 @@ export class InklingSpecEngine {
 							qp = this.device.createComputePipeline({
 								label: `spec_q4_sg2_gemm_k${W}`,
 								layout: "auto",
-								compute: { module: this.device.createShaderModule({ code: specQ4GemmWGSL(W, 2) }), entryPoint: "main" },
+								compute: { module: this.rowModule(specQ4GemmWGSL(W, 2)), entryPoint: "main" },
 							});
 							this.quantGemmPipes.set(pk, qp);
 						}
@@ -11013,7 +11449,7 @@ export class InklingSpecEngine {
 									label: `spec_${this.denseFormat}_fused_attn_gemm_sg${wgSg}_k${W}`,
 									layout: "auto",
 									compute: {
-										module: this.device.createShaderModule({ code: specFusedAttnGemmWGSL(this.denseFormat, W, wgSg) }),
+										module: this.rowModule(specFusedAttnGemmWGSL(this.denseFormat, W, wgSg)),
 										entryPoint: "main",
 									},
 								});
@@ -12088,10 +12524,19 @@ export class InklingSpecEngine {
 			}
 
 			const resetTreeState = () => {
+				if (drafterCommitted) {
+					try {
+						gpuTreeTapCommit!.reset();
+					} catch {
+						// Isolate drafter reset errors so target reset still runs and primary GPU errors are preserved.
+					}
+				}
 				try {
-					if (drafterCommitted) gpuTreeTapCommit!.reset();
-				} finally {
 					this.reset();
+				} catch {
+					// Preserve primary failure if GPU encoder/reset fails on a lost or destroyed device.
+					this.position = 0;
+					this.gpuAnchorPos = -1;
 				}
 			};
 			const commands = [...preCommands, enc.finish()];
@@ -12124,13 +12569,14 @@ export class InklingSpecEngine {
 				resetTreeState();
 				throw error;
 			}
-			const mapOps: Promise<void>[] = [tr.acceptReadBuf.mapAsync(GPUMapMode.READ)];
-			if (tsReadBuf) mapOps.push(tsReadBuf.mapAsync(GPUMapMode.READ));
-			if (logitsReadBuf) mapOps.push(logitsReadBuf.mapAsync(GPUMapMode.READ));
-			for (const rb of tapReadBufs.values()) mapOps.push(rb.mapAsync(GPUMapMode.READ));
+			const mapOps: Promise<void>[] = [startMapRead(tr.acceptReadBuf)];
+			if (tsReadBuf) mapOps.push(startMapRead(tsReadBuf));
+			if (logitsReadBuf) mapOps.push(startMapRead(logitsReadBuf));
+			for (const rb of tapReadBufs.values()) mapOps.push(startMapRead(rb));
 
 			this.gpuAnchorPos = -1;
 			const maps = await Promise.allSettled(mapOps);
+			this.assertAlive();
 			let st: Uint32Array;
 			let completed: boolean;
 			let committed: number;
@@ -12148,7 +12594,7 @@ export class InklingSpecEngine {
 				resetTreeState();
 				throw error;
 			} finally {
-				if (tr.acceptReadBuf.mapState !== "unmapped") tr.acceptReadBuf.unmap();
+				unmapBufferSafely(tr.acceptReadBuf);
 			}
 			const newPosition = basePos + committed;
 			// GPU commits have already been submitted. Settle both cursors before optional diagnostics can fail.
@@ -12196,10 +12642,10 @@ export class InklingSpecEngine {
 				taps,
 			};
 		} finally {
-			if (tr.acceptReadBuf.mapState !== "unmapped") tr.acceptReadBuf.unmap();
-			if (tsReadBuf && tsReadBuf.mapState !== "unmapped") tsReadBuf.unmap();
-			logitsReadBuf?.destroy();
-			for (const rb of tapReadBufs.values()) rb.destroy();
+			unmapBufferSafely(tr.acceptReadBuf);
+			unmapBufferSafely(tsReadBuf);
+			destroyResourceSafely(logitsReadBuf);
+			for (const rb of tapReadBufs.values()) destroyResourceSafely(rb);
 		}
 	}
 
@@ -12445,7 +12891,7 @@ export class InklingSpecEngine {
 				try {
 					this.wideArena.fast = this.allocateWideFastScratch(this.wideArena.lanes * MAX_VERIFY_TOKENS, buffers);
 				} catch (error) {
-					for (const buffer of buffers) buffer.destroy();
+					for (const buffer of buffers) destroyResourceSafely(buffer);
 					throw error;
 				}
 				this.wideArena.buffers.push(...buffers);
@@ -12455,12 +12901,14 @@ export class InklingSpecEngine {
 			return this.wideArena;
 		}
 		if (this.wideArena) {
-			for (const b of this.wideArena.buffers) {
-				b.destroy();
-				const i = this.ownedBuffers.indexOf(b);
-				if (i >= 0) this.ownedBuffers.splice(i, 1);
-			}
+			const oldBuffers = this.wideArena.buffers;
 			this.wideArena = null;
+			const retired = new Set(oldBuffers);
+			for (let i = this.ownedBuffers.length - 1; i >= 0; i--) {
+				if (retired.has(this.ownedBuffers[i]!)) this.ownedBuffers.splice(i, 1);
+			}
+			this.bgCache.clear();
+			for (const b of oldBuffers) destroyResourceSafely(b);
 		}
 		const cfg = this.config;
 		const H = cfg.hiddenSize;
@@ -12513,7 +12961,7 @@ export class InklingSpecEngine {
 				buffers,
 			};
 		} catch (error) {
-			for (const buffer of buffers) buffer.destroy();
+			for (const buffer of buffers) destroyResourceSafely(buffer);
 			throw error;
 		}
 		this.ownedBuffers.push(...buffers);
@@ -12536,12 +12984,15 @@ export class InklingSpecEngine {
 	async prefillWide(
 		tokenIds: number[],
 		opts: {
+			/** Cancel before encoding, including while growing the cache. Submitted batches still finish. */
+			signal?: AbortSignal;
 			readTaps?: boolean;
 			skipLogits?: boolean;
 			onTapsSubmitted?: (taps: ReadonlyMap<number, GPUBuffer>, numTokens: number) => void;
 		} = {},
 	): Promise<{ basePos: number; numTokens: number; nextAnchor: number; newPosition: number; gpuMs: number | null; wallMs: number; taps?: Map<number, Float32Array> }> {
 		this.assertAlive();
+		opts.signal?.throwIfAborted();
 		if (!this.supportsWidePrefill) throw new Error("prefillWide requires Q3 routed experts");
 		const cfg = this.config;
 		const K8 = MAX_VERIFY_TOKENS;
@@ -12555,7 +13006,9 @@ export class InklingSpecEngine {
 		}
 		if (this.position + T > this.allocatedGlobalPositions) {
 			await this.ensureGlobalPositions(this.position + T);
+			opts.signal?.throwIfAborted();
 		}
+		this.assertAlive();
 		const basePos = this.position;
 		if (basePos + T > this.maxGlobalPositions) {
 			throw new RangeError(`seqLen (${basePos + T}) exceeds maxGlobalPositions (${this.maxGlobalPositions})`);
@@ -12829,9 +13282,7 @@ export class InklingSpecEngine {
 						label: useFastMsgPrepWide ? "spec_msg_prep_wide_sg32" : "spec_msg_prep_wide",
 						layout: "auto",
 						compute: {
-							module: this.device.createShaderModule({
-								code: useFastMsgPrepWide ? specMsgPrepFastWGSL(true) : SPEC_MSG_PREP_WIDE_WGSL,
-							}),
+							module: this.rowModule(useFastMsgPrepWide ? specMsgPrepFastWGSL(true) : SPEC_MSG_PREP_WIDE_WGSL),
 							entryPoint: "main",
 						},
 					}),
@@ -13120,7 +13571,7 @@ export class InklingSpecEngine {
 				gp = this.device.createComputePipeline({
 					label: `spec_bf16_gemm_k${K}`,
 					layout: "auto",
-					compute: { module: this.device.createShaderModule({ code: specBf16GemmWGSL(K) }), entryPoint: "main" },
+					compute: { module: this.rowModule(specBf16GemmWGSL(K)), entryPoint: "main" },
 				});
 				this.bf16GemmPipes.set(K, gp);
 			}
@@ -13137,7 +13588,7 @@ export class InklingSpecEngine {
 							qp = this.device.createComputePipeline({
 								label: `spec_${this.denseFormat}_gemm_k${K}`,
 								layout: "auto",
-								compute: { module: this.device.createShaderModule({ code }), entryPoint: "main" },
+								compute: { module: this.rowModule(code), entryPoint: "main" },
 							});
 							this.quantGemmPipes.set(pk, qp);
 						}
@@ -13153,7 +13604,7 @@ export class InklingSpecEngine {
 							fp = this.device.createComputePipeline({
 								label: `spec_${this.denseFormat}_fused_attn_gemm_k${K}`,
 								layout: "auto",
-								compute: { module: this.device.createShaderModule({ code: specFusedAttnGemmWGSL(this.denseFormat, K) }), entryPoint: "main" },
+								compute: { module: this.rowModule(specFusedAttnGemmWGSL(this.denseFormat, K)), entryPoint: "main" },
 							});
 							this.fusedAttnGemmPipes.set(pk, fp);
 						}
@@ -13166,7 +13617,7 @@ export class InklingSpecEngine {
 			throw new RangeError(`wideSubmitChunks (${submitChunks}) must be an integer in [1, 16]`);
 		}
 		const stepsPerPiece = Math.ceil(this.schedule.length / submitChunks);
-		let enc = this.device.createCommandEncoder();
+		let enc = this.device.createCommandEncoder({ label: "spec_prefill" });
 		const wantTs = this.hasTimestampQuery && this.tsQuerySet !== null && this.tsResolveBuf !== null && this.tsReadBuf !== null;
 		// Split: the first pass writes the start time and the last pass the end time.
 		const split = stepsPerPiece < this.schedule.length;
@@ -13252,7 +13703,7 @@ export class InklingSpecEngine {
 				// A failure after this point leaves earlier visits applied; the handler resets the KV on errors.
 				pass.end();
 				this.device.queue.submit([enc.finish()]);
-				enc = this.device.createCommandEncoder();
+				enc = this.device.createCommandEncoder({ label: "spec_prefill" });
 				const lastPiece = si + stepsPerPiece >= this.schedule.length;
 				pass = enc.beginComputePass(
 					wantTs && lastPiece ? { timestampWrites: { querySet: this.tsQuerySet!, endOfPassWriteIndex: 1 } } : {},
@@ -14050,19 +14501,33 @@ export class InklingSpecEngine {
 			this.device.queue.submit([enc.finish()]);
 			opts.onTapsSubmitted?.(A.taps, T);
 			const maps: Promise<void>[] = [];
-			if (!skipLogits) maps.push(this.acceptReadBuf.mapAsync(GPUMapMode.READ));
-			if (wantTs) maps.push(this.tsReadBuf!.mapAsync(GPUMapMode.READ));
-			for (const rb of tapReadBufs.values()) maps.push(rb.mapAsync(GPUMapMode.READ));
+			if (!skipLogits) maps.push(startMapRead(this.acceptReadBuf));
+			if (wantTs) maps.push(startMapRead(this.tsReadBuf!));
+			for (const rb of tapReadBufs.values()) maps.push(startMapRead(rb));
+			let mapResults: PromiseSettledResult<void>[] = [];
 			if (maps.length > 0) {
-				await Promise.all(maps);
+				mapResults = await Promise.allSettled(maps);
 			} else {
 				await this.device.queue.onSubmittedWorkDone();
 			}
+			this.assertAlive();
 			let nextAnchor = -1;
+			let diagStart = 0;
 			if (!skipLogits) {
+				const acceptMap = mapResults[0]!;
+				if (acceptMap.status === "rejected") throw acceptMap.reason;
 				const st = new Uint32Array(this.acceptReadBuf.getMappedRange()).slice();
 				this.acceptReadBuf.unmap();
 				nextAnchor = st[4 + K - 1]!;
+				diagStart = 1;
+			}
+			if (maps.length === 0 || !skipLogits || mapResults.some((m) => m.status === "fulfilled")) {
+				this.position = basePos + T;
+				this.gpuAnchorPos = -1;
+			}
+			for (let i = diagStart; i < mapResults.length; i++) {
+				const m = mapResults[i]!;
+				if (m.status === "rejected") throw m.reason;
 			}
 			let gpuMs: number | null = null;
 			if (wantTs) {
@@ -14078,13 +14543,11 @@ export class InklingSpecEngine {
 					rb.unmap();
 				}
 			}
-			this.position = basePos + T;
-			this.gpuAnchorPos = -1;
 			return { basePos, numTokens: T, nextAnchor, newPosition: this.position, gpuMs, wallMs: performance.now() - wallStart, taps };
 		} finally {
-			if (!skipLogits && this.acceptReadBuf.mapState !== "unmapped") this.acceptReadBuf.unmap();
-			if (wantTs && this.tsReadBuf!.mapState !== "unmapped") this.tsReadBuf!.unmap();
-			for (const rb of tapReadBufs.values()) rb.destroy();
+			if (!skipLogits) unmapBufferSafely(this.acceptReadBuf);
+			if (wantTs) unmapBufferSafely(this.tsReadBuf);
+			for (const rb of tapReadBufs.values()) destroyResourceSafely(rb);
 		}
 	}
 
@@ -14094,11 +14557,15 @@ export class InklingSpecEngine {
 		this.bakedPlans.clear();
 		this.treeBakedPlans.clear();
 		this.bgCache.clear();
-		this.stateSnapshots?.destroyAll();
-		this.tsQuerySet?.destroy();
-		for (const b of this.ownedBuffers) b.destroy();
+		try {
+			this.stateSnapshots?.destroyAll();
+		} catch {
+			// Isolate snapshot teardown so remaining engine VRAM is still released.
+		}
+		destroyResourceSafely(this.tsQuerySet);
+		for (const b of this.ownedBuffers) destroyResourceSafely(b);
 		for (const b of this.bankBuffers) {
-			if (!this.releasedBankBuffers.has(b)) b.destroy();
+			if (!this.releasedBankBuffers.has(b)) destroyResourceSafely(b);
 		}
 	}
 }

@@ -1853,7 +1853,7 @@ export function msgGateDownFusedNormParams(opts: {
 	return ab;
 }
 
-export function msgGateDownFusedNormWGSL(useSubgroups: boolean, bf16Output = true): string {
+export function msgGateDownFusedNormWGSL(useSubgroups: boolean, bf16Output = true, grouped = false): string {
 	const subgroups = useSubgroups && fusedVisitSubgroupIdSupported();
 	const header = subgroups ? "enable subgroups;\nrequires subgroup_id;\n" : "";
 	const sgBuiltins = subgroups
@@ -1921,7 +1921,7 @@ export function msgGateDownFusedNormWGSL(useSubgroups: boolean, bf16Output = tru
 	if (full_rows) {
 		let sum = subgroupAdd(acc);
 		if (lane == 0u && g < p.num_gates && r < p.gate_rank) {
-			z_out[g * p.gate_rank + r] = ${bf16Output ? "round_bf16_f32(sum)" : "sum"};
+			z_out[${grouped ? "slot" : "g"} * p.gate_rank + r] = ${bf16Output ? "round_bf16_f32(sum)" : "sum"};
 		}
 	} else {
 		sh_red[lid] = acc;
@@ -1931,7 +1931,7 @@ export function msgGateDownFusedNormWGSL(useSubgroups: boolean, bf16Output = tru
 			workgroupBarrier();
 		}
 		if (lane == 0u && g < p.num_gates && r < p.gate_rank) {
-			z_out[g * p.gate_rank + r] = ${bf16Output ? "round_bf16_f32(sh_red[lid])" : "sh_red[lid]"};
+			z_out[${grouped ? "slot" : "g"} * p.gate_rank + r] = ${bf16Output ? "round_bf16_f32(sh_red[lid])" : "sh_red[lid]"};
 		}
 	}`
 		: /* wgsl */ `
@@ -1942,7 +1942,7 @@ export function msgGateDownFusedNormWGSL(useSubgroups: boolean, bf16Output = tru
 		workgroupBarrier();
 	}
 	if (lane == 0u && g < p.num_gates && r < p.gate_rank) {
-		z_out[g * p.gate_rank + r] = ${bf16Output ? "round_bf16_f32(sh_red[lid])" : "sh_red[lid]"};
+		z_out[${grouped ? "slot" : "g"} * p.gate_rank + r] = ${bf16Output ? "round_bf16_f32(sh_red[lid])" : "sh_red[lid]"};
 	}`;
 	const shSize = 128;
 
@@ -1967,13 +1967,13 @@ var<workgroup> sh_red: array<f32, ${shSize}>;
 
 // Dispatch (ceil(R/4), G, 1): computes invRms(h) and invRms(m) in L1 prelude, then 4 rank rows/WG.
 @compute @workgroup_size(128)
-fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_index) lid: u32${sgBuiltins}) {
-	let g = wgid.y;
+fn main(@builtin(workgroup_id) wgid: vec3<u32>${grouped ? ", @builtin(num_workgroups) extent: vec3<u32>" : ""}, @builtin(local_invocation_index) lid: u32${sgBuiltins}) {
+	let g = wgid.y;${grouped ? " let nrow = extent.z; let row = wgid.z; let slot = g * nrow + row;" : ""}
 	${rowMap}
 	let H = p.hidden;
 	let vec_h = H >> 2u;
-	let h_base = select(g * vec_h, 0u, p.shared_h != 0u);
-	let m_base = (p.m_offset >> 2u) + g * vec_h;
+	let h_base = ${grouped ? "select(slot, row, p.shared_h != 0u) * vec_h" : "select(g * vec_h, 0u, p.shared_h != 0u)"};
+	let m_base = ${grouped ? "(p.m_offset >> 2u) * nrow + slot * vec_h" : "(p.m_offset >> 2u) + g * vec_h"};
 
 	// L1-resident prelude: threads 0..63 reduce h^2, threads 64..127 reduce m^2 (9 iters at H=2304).
 ${preludeIndex}
@@ -2041,7 +2041,8 @@ export function msgGatePostNormVec4Params(
 	return ab;
 }
 
-export const MSG_GATE_POST_NORM_VEC4_WGSL = /* wgsl */ `
+export function msgGatePostNormVec4WGSL(grouped = false): string {
+	return /* wgsl */ `
 struct PostParams {
 	num_gates: u32,
 	hidden: u32,
@@ -2060,20 +2061,23 @@ struct PostParams {
 ${BF16_HELPERS}
 // Dispatch (ceil((H/4)/64), G, 1): 9*G workgroups at H=2304 (27 WGs for G=3 vs 3 WGs).
 @compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-	let g = wgid.y;
+fn main(@builtin(workgroup_id) wgid: vec3<u32>${grouped ? ", @builtin(num_workgroups) extent: vec3<u32>" : ""}, @builtin(local_invocation_index) lid: u32) {
+	let g = wgid.y;${grouped ? " let nrow = extent.z; let row = wgid.z; let slot = g * nrow + row;" : ""}
 	let vec_h = p.hidden >> 2u;
 	let i = wgid.x * 64u + lid;
 	if (g >= p.num_gates || i >= vec_h) { return; }
-	let p_base = g * p.wgs_per_gate;
+	let p_base = ${grouped ? "slot" : "g"} * p.wgs_per_gate;
 	var tot: f32 = 0.0;
 	for (var k = 0u; k < p.wgs_per_gate; k++) { tot += partials_in[p_base + k]; }
 	let inv = inverseSqrt(tot / f32(p.hidden) + p.eps);
 	let n_base = select(g * vec_h, 0u, p.shared_norm != 0u);
 	let pk = norm_w_bf16[n_base + i];
 	let wv = unpack_bf16_vec4(pk.x, pk.y);
-	out[g * vec_h + i] = mixed_in[g * vec_h + i] * inv * wv;
+	out[${grouped ? "slot" : "g"} * vec_h + i] = mixed_in[${grouped ? "slot" : "g"} * vec_h + i] * inv * wv;
 }`;
+}
+
+export const MSG_GATE_POST_NORM_VEC4_WGSL = msgGatePostNormVec4WGSL();
 
 export const msgGatePostNormVec4Workgroups = (hidden: number, numGates: number): [number, number] => {
 	assertU32(hidden, "hidden", 4, MAX_POST_NORM_HIDDEN);

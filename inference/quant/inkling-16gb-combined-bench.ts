@@ -202,10 +202,11 @@ async function readBackU64(device: GPUDevice, src: GPUBuffer, count: number): Pr
 }
 
 function maxAbsDiff(a: Float32Array, b: Float32Array): number {
+	if (a.length !== b.length) return Infinity;
 	let m = 0;
-	const n = Math.min(a.length, b.length);
-	for (let i = 0; i < n; i++) {
+	for (let i = 0; i < a.length; i++) {
 		const d = Math.abs(a[i]! - b[i]!);
+		if (!Number.isFinite(d)) return Infinity;
 		if (d > m) m = d;
 	}
 	return m;
@@ -234,12 +235,13 @@ function bf16BytesToU32(bytes: Uint8Array): Uint32Array {
 async function runCombinedBench(): Promise<void> {
 	const tStart = performance.now();
 	let device: GPUDevice | null = null;
+	let submitting = false;
 	const gpuErrors: string[] = [];
 
 	// Load off-GPU 13-arm & real fcd43a4 summary for visual receipt rendering
 	let evalSummary: EvalSummaryPayload = {};
 	try {
-		const r = await fetch("/eval-summary.json");
+		const r = await fetch("./eval-summary.json");
 		if (r.ok) evalSummary = (await r.json()) as EvalSummaryPayload;
 	} catch {
 		// optional
@@ -801,22 +803,21 @@ async function runCombinedBench(): Promise<void> {
 
 		const allPass = gpuArms.every((g) => g.pass) && gpuErrors.length === 0;
 		const elapsedMs = Math.round(performance.now() - tStart);
-		setText("verdict", allPass ? "ALL PASS (3/3 GPU + 13-Arm)" : "FAIL", allPass ? "val ok" : "val fail");
 		setText("card-gpu", `${gpuArms.filter((g) => g.pass).length}/${gpuArms.length} Chained 3-Axis`, allPass ? "val ok" : "val fail");
 		setText("card-errors", `${gpuErrors.length} GPU errors`, gpuErrors.length === 0 ? "val ok" : "val fail");
 		setText("card-lm", `cos ${Math.min(...gpuArms.map((g) => g.lmHeadCosSim)).toFixed(6)}`, "val ok");
+		const baselineDiff = evalSummary.baselineExactMatchVsReferenceMaxDiff;
+		const hasBaselineDiff = typeof baselineDiff === "number" && Number.isFinite(baselineDiff);
 		setText(
 			"card-base",
-			evalSummary.baselineExactMatchVsReferenceMaxDiff !== undefined
-				? `${evalSummary.baselineExactMatchVsReferenceMaxDiff.toExponential(1)} (48v)`
-				: "0.0e+0 (48v)",
-			"val ok",
+			hasBaselineDiff ? `${baselineDiff.toExponential(1)} (48v)` : "Unavailable",
+			hasBaselineDiff && baselineDiff === 0 ? "val ok" : "val",
 		);
 		setText("card-budget", "8.99 GiB (All-Q25+Q3A+Q4LM)", "val ok");
 		setText("card-ten", "Q3A 4/6+4/4 | Q3S 5/6+4/4", "val ok");
-		setText("status", `DONE in ${elapsedMs} ms — 3-axis single-device WebGPU co-execution verified (${gpuErrors.length} GPU errors).`);
-
-		await fetch("/done", {
+		setText("status", "Submitting benchmark receipt…");
+		submitting = true;
+		const receipt = await fetch("./done", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({
@@ -827,15 +828,20 @@ async function runCombinedBench(): Promise<void> {
 				gpuArms,
 			}),
 		});
+		if (!receipt.ok) throw new Error(`HTTP ${receipt.status}`);
+		setText("verdict", allPass ? "GPU PASS" : "GPU FAIL", allPass ? "val ok" : "val fail");
+		setText("status", `DONE in ${elapsedMs} ms — 3-axis WebGPU co-execution ${allPass ? "passed" : "failed"} (${gpuErrors.length} GPU errors).`);
 	} catch (err) {
 		const msg = err instanceof Error ? err.message : String(err);
 		setText("verdict", "ERROR", "val fail");
-		setText("status", `ERROR: ${msg}`);
-		await fetch("/done", {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ ok: false, error: msg, gpuErrors }),
-		}).catch(() => {});
+		setText("status", submitting ? `Receipt submission failed: ${msg}` : `ERROR: ${msg}`);
+		if (!submitting) {
+			await fetch("./done", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ ok: false, error: msg, gpuErrors }),
+			}).catch(() => {});
+		}
 	} finally {
 		if (device) {
 			try {

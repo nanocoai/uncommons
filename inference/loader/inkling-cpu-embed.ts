@@ -42,6 +42,7 @@ export const DEFAULT_EMBED_COALESCE_MAX_WINDOW_BYTES = 256 * 1024;
 export const DEFAULT_EMBED_UNCACHED_MAX_WINDOW_BYTES = 64 * 1024;
 export const DEFAULT_EMBED_CACHED_READ_CONCURRENCY = 8;
 export const DEFAULT_EMBED_UNCACHED_READ_CONCURRENCY = 6;
+export const DEFAULT_EMBED_BATCH_READ_MIN_RUNS = 24;
 
 export type CpuEmbedDType = "bf16" | "f16";
 export type CpuEmbedUploadMode = "raw_u16_decode" | "direct_f32";
@@ -72,6 +73,12 @@ export type AsyncSignalByteRangeReader = (
 	byteLength: number,
 	signal?: AbortSignal,
 ) => Promise<Uint8Array>;
+
+/** Optional async abort-aware batch scatter-gather byte-range reader (e.g. OpenPack.readTensorSlices). */
+export type AsyncSignalByteRangeBatchReader = (
+	ranges: readonly { byteOffset: number; byteLength: number }[],
+	signal?: AbortSignal,
+) => Promise<Uint8Array[]>;
 
 export interface EmbedRowReadRun {
 	readonly startToken: number;
@@ -126,8 +133,14 @@ export interface PagedCpuEmbedTableOptions {
 	readonly uncachedMaxWindowBytes?: number;
 	readonly cachedConcurrency?: number;
 	readonly uncachedConcurrency?: number;
+	/** Optional batch scatter-gather reader for OPFS-cached missing runs (uses zero gap read amplification). */
+	readonly readRanges?: AsyncSignalByteRangeBatchReader;
+	/** Minimum cached run count before routing through `readRanges` (default 24; tiny decode misses stay on `readRange`). */
+	readonly batchReadMinRuns?: number;
 	readonly onForegroundReadStart?: () => void;
 	readonly onForegroundReadEnd?: () => void;
+	/** Optional cleanup callback invoked once when `destroy()` runs (e.g. to close a session-scoped PackBulkReader). */
+	readonly onDestroy?: () => void;
 }
 
 export interface CpuEmbedUploadStats {
@@ -604,6 +617,8 @@ export class PagedCpuEmbedTable implements CpuEmbedLookupTable {
 	readonly maxBatchTokens: number;
 
 	private readonly readRange: AsyncSignalByteRangeReader;
+	private readonly readRanges?: AsyncSignalByteRangeBatchReader;
+	private readonly batchReadMinRuns: number;
 	private readonly isRowCached?: (tokenId: number) => boolean;
 	private readonly maxGapBytes: number;
 	private readonly maxWindowBytes: number;
@@ -613,6 +628,7 @@ export class PagedCpuEmbedTable implements CpuEmbedLookupTable {
 	private readonly uncachedConcurrency: number;
 	private readonly onForegroundReadStart?: () => void;
 	private readonly onForegroundReadEnd?: () => void;
+	private readonly onDestroy?: () => void;
 
 	private readonly pages: Array<Uint8Array | null>;
 	private readonly tokenToSlot: Int32Array;
@@ -640,8 +656,8 @@ export class PagedCpuEmbedTable implements CpuEmbedLookupTable {
 	private evictions = 0;
 	private readMs = 0;
 
-	private loadChain: Promise<void> = Promise.resolve();
-	private pendingLoads = 0;
+	private loadActive = false;
+	private readonly loadWaiters: Array<() => void> = [];
 	private readonly stopAbort = new AbortController();
 	private destroyed = false;
 
@@ -670,6 +686,9 @@ export class PagedCpuEmbedTable implements CpuEmbedLookupTable {
 		this.pageRows = pageRows;
 		this.maxBatchTokens = maxBatchTokens;
 		this.readRange = readRange;
+		this.readRanges = opts.readRanges;
+		this.batchReadMinRuns = opts.batchReadMinRuns ?? DEFAULT_EMBED_BATCH_READ_MIN_RUNS;
+		assertPositiveSafeInt("batchReadMinRuns", this.batchReadMinRuns, 1 << 20);
 		this.isRowCached = opts.isRowCached;
 		this.maxGapBytes = opts.maxGapBytes ?? DEFAULT_EMBED_COALESCE_MAX_GAP_BYTES;
 		this.maxWindowBytes = opts.maxWindowBytes ?? DEFAULT_EMBED_COALESCE_MAX_WINDOW_BYTES;
@@ -689,6 +708,7 @@ export class PagedCpuEmbedTable implements CpuEmbedLookupTable {
 		assertPositiveSafeInt("uncachedConcurrency", this.uncachedConcurrency, 32);
 		this.onForegroundReadStart = opts.onForegroundReadStart;
 		this.onForegroundReadEnd = opts.onForegroundReadEnd;
+		this.onDestroy = opts.onDestroy;
 
 		const numPages = Math.ceil(capacity / pageRows);
 		this.pages = new Array<Uint8Array | null>(numPages).fill(null);
@@ -793,49 +813,146 @@ export class PagedCpuEmbedTable implements CpuEmbedLookupTable {
 		this.pages[pageIdx]!.set(rowData, rowInPage * this.spec.rowBytes);
 	}
 
-	private fetchRunsParallel(
+	private acquireLoadSlot(signal?: AbortSignal): Promise<void> | void {
+		if (this.destroyed) throw new Error("PagedCpuEmbedTable has been destroyed");
+		signal?.throwIfAborted();
+		if (!this.loadActive) {
+			this.loadActive = true;
+			return;
+		}
+		return new Promise<void>((resolve, reject) => {
+			let settled = false;
+			const cleanup = () => {
+				this.stopAbort.signal.removeEventListener("abort", onDestroy);
+				signal?.removeEventListener("abort", onAbort);
+			};
+			const grant = () => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				resolve();
+			};
+			const detach = () => {
+				const idx = this.loadWaiters.indexOf(grant);
+				if (idx >= 0) this.loadWaiters.splice(idx, 1);
+			};
+			const onDestroy = () => {
+				if (settled) return;
+				settled = true;
+				detach();
+				cleanup();
+				reject(new Error("PagedCpuEmbedTable has been destroyed"));
+			};
+			const onAbort = () => {
+				if (settled) return;
+				settled = true;
+				detach();
+				cleanup();
+				reject(signal!.reason);
+			};
+			this.loadWaiters.push(grant);
+			this.stopAbort.signal.addEventListener("abort", onDestroy, { once: true });
+			signal?.addEventListener("abort", onAbort, { once: true });
+		});
+	}
+
+	private releaseLoadSlot(): void {
+		const next = this.loadWaiters.shift();
+		if (next) {
+			next();
+		} else {
+			this.loadActive = false;
+		}
+	}
+
+	private async fetchRunsParallel(
 		runs: readonly EmbedRowReadRun[],
 		concurrency: number,
 		signal: AbortSignal,
 		fetchedRows: Map<number, Uint8Array>,
 	): Promise<number> {
-		if (runs.length === 0) return Promise.resolve(0);
+		if (runs.length === 0) return 0;
+		signal.throwIfAborted();
 		const rowBytes = this.spec.rowBytes;
 		const failAbort = new AbortController();
 		const runSignal = AbortSignal.any([signal, failAbort.signal]);
+		const firstError: { has: boolean; error: unknown } = { has: false, error: undefined };
 		let cursor = 0;
 		let totalBytes = 0;
 		const worker = async () => {
-			while (!runSignal.aborted) {
-				const idx = cursor++;
-				if (idx >= runs.length) return;
-				const run = runs[idx]!;
-				const buf = await this.readRange(run.byteOffset, run.byteLength, runSignal);
-				runSignal.throwIfAborted();
-				if (buf.byteLength !== run.byteLength) {
-					throw new Error(
-						`Short paged CPU embed read at offset ${run.byteOffset}: got ${buf.byteLength} B, expected ${run.byteLength} B`,
-					);
+			try {
+				while (!runSignal.aborted) {
+					const idx = cursor++;
+					if (idx >= runs.length) return;
+					const run = runs[idx]!;
+					const buf = await this.readRange(run.byteOffset, run.byteLength, runSignal);
+					runSignal.throwIfAborted();
+					if (buf.byteLength !== run.byteLength) {
+						throw new Error(
+							`Short paged CPU embed read at offset ${run.byteOffset}: got ${buf.byteLength} B, expected ${run.byteLength} B`,
+						);
+					}
+					totalBytes += buf.byteLength;
+					for (const tokId of run.tokenIds) {
+						const rel = (tokId - run.startToken) * rowBytes;
+						fetchedRows.set(tokId, buf.subarray(rel, rel + rowBytes));
+					}
 				}
-				totalBytes += buf.byteLength;
-				for (const tokId of run.tokenIds) {
-					const rel = (tokId - run.startToken) * rowBytes;
-					fetchedRows.set(tokId, buf.subarray(rel, rel + rowBytes));
+			} catch (err) {
+				if (!firstError.has) {
+					firstError.has = true;
+					firstError.error = err;
 				}
+				if (!failAbort.signal.aborted) failAbort.abort(firstError.error);
 			}
 		};
 		const workers = Array.from({ length: Math.min(concurrency, runs.length) }, worker);
-		return Promise.all(workers).then(
-			() => {
-				runSignal.throwIfAborted();
-				return totalBytes;
-			},
-			async (err) => {
-				failAbort.abort(err);
-				await Promise.allSettled(workers);
-				throw err;
-			},
+		await Promise.allSettled(workers);
+		if (firstError.has) {
+			fetchedRows.clear();
+			throw firstError.error;
+		}
+		if (runSignal.aborted) {
+			fetchedRows.clear();
+			runSignal.throwIfAborted();
+		}
+		return totalBytes;
+	}
+
+	private async fetchRunsBatch(
+		runs: readonly EmbedRowReadRun[],
+		signal: AbortSignal,
+		fetchedRows: Map<number, Uint8Array>,
+	): Promise<number> {
+		if (runs.length === 0) return 0;
+		const batchReader = this.readRanges;
+		if (!batchReader) return 0;
+		const rowBytes = this.spec.rowBytes;
+		signal.throwIfAborted();
+		const bufs = await batchReader(
+			runs.map((r) => ({ byteOffset: r.byteOffset, byteLength: r.byteLength })),
+			signal,
 		);
+		signal.throwIfAborted();
+		if (bufs.length !== runs.length) {
+			throw new Error(`PagedCpuEmbedTable batch read returned ${bufs.length} chunks, expected ${runs.length}`);
+		}
+		let totalBytes = 0;
+		for (let i = 0; i < runs.length; i++) {
+			const run = runs[i]!;
+			const buf = bufs[i]!;
+			if (buf.byteLength !== run.byteLength) {
+				throw new Error(
+					`Short paged CPU embed batch read at offset ${run.byteOffset}: got ${buf.byteLength} B, expected ${run.byteLength} B`,
+				);
+			}
+			totalBytes += buf.byteLength;
+			for (const tokId of run.tokenIds) {
+				const rel = (tokId - run.startToken) * rowBytes;
+				fetchedRows.set(tokId, buf.subarray(rel, rel + rowBytes));
+			}
+		}
+		return totalBytes;
 	}
 
 	/**
@@ -849,8 +966,8 @@ export class PagedCpuEmbedTable implements CpuEmbedLookupTable {
 		if (tokenIds.length === 0) return;
 		const k = validateTokenIds(tokenIds, this.spec.vocabSize);
 
-		// Fast path: no queued loads and every requested row is already resident.
-		if (this.pendingLoads === 0 && this.hasAllRows(tokenIds)) {
+		// Fast path: no active or queued loads and every requested row is already resident.
+		if (!this.loadActive && this.loadWaiters.length === 0 && this.hasAllRows(tokenIds)) {
 			for (let i = 0; i < k; i++) {
 				this.moveToHead(this.tokenToSlot[tokenIds[i]!]!);
 			}
@@ -863,8 +980,9 @@ export class PagedCpuEmbedTable implements CpuEmbedLookupTable {
 		const reqIds = new Uint32Array(k);
 		for (let i = 0; i < k; i++) reqIds[i] = tokenIds[i]!;
 
-		this.pendingLoads++;
-		const job = this.loadChain.then(async () => {
+		// Let same-turn cancellation take effect before dispatching the first read.
+		await this.acquireLoadSlot(signal);
+		try {
 			if (this.destroyed) throw new Error("PagedCpuEmbedTable has been destroyed");
 			signal?.throwIfAborted();
 
@@ -894,19 +1012,46 @@ export class PagedCpuEmbedTable implements CpuEmbedLookupTable {
 				return;
 			}
 
-			const runs = planEmbedRowRuns(missing, this.spec.rowBytes, {
-				isRowCached: this.isRowCached,
-				maxGapBytes: this.maxGapBytes,
-				maxWindowBytes: this.maxWindowBytes,
-				uncachedMaxGapBytes: this.uncachedMaxGapBytes,
-				uncachedMaxWindowBytes: this.uncachedMaxWindowBytes,
-			});
-			const cachedRuns: EmbedRowReadRun[] = [];
-			const uncachedRuns: EmbedRowReadRun[] = [];
-			for (const run of runs) {
-				if (run.cached) cachedRuns.push(run);
-				else uncachedRuns.push(run);
+			const cachedMissing: number[] = [];
+			const uncachedMissing: number[] = [];
+			for (const id of missing) {
+				if (!this.isRowCached || this.isRowCached(id)) cachedMissing.push(id);
+				else uncachedMissing.push(id);
 			}
+
+			let cachedRuns: EmbedRowReadRun[] = [];
+			let useBatchCached = false;
+			if (cachedMissing.length > 0) {
+				if (this.readRanges) {
+					// Zero-gap contiguous coalescing avoids gap read amplification on Worker SAH scatter-gather batches.
+					const exactRuns = planEmbedRowRuns(cachedMissing, this.spec.rowBytes, {
+						maxGapBytes: 0,
+						maxWindowBytes: this.maxWindowBytes,
+					});
+					if (exactRuns.length >= this.batchReadMinRuns) {
+						cachedRuns = exactRuns;
+						useBatchCached = true;
+					} else {
+						cachedRuns = planEmbedRowRuns(cachedMissing, this.spec.rowBytes, {
+							maxGapBytes: this.maxGapBytes,
+							maxWindowBytes: this.maxWindowBytes,
+						});
+					}
+				} else {
+					cachedRuns = planEmbedRowRuns(cachedMissing, this.spec.rowBytes, {
+						maxGapBytes: this.maxGapBytes,
+						maxWindowBytes: this.maxWindowBytes,
+					});
+				}
+			}
+			const uncachedRuns =
+				uncachedMissing.length > 0
+					? planEmbedRowRuns(uncachedMissing, this.spec.rowBytes, {
+							isRowCached: () => false,
+							uncachedMaxGapBytes: this.uncachedMaxGapBytes,
+							uncachedMaxWindowBytes: this.uncachedMaxWindowBytes,
+						})
+					: [];
 
 			const readStart = performance.now();
 			const readSignal = signal ? AbortSignal.any([this.stopAbort.signal, signal]) : this.stopAbort.signal;
@@ -914,8 +1059,17 @@ export class PagedCpuEmbedTable implements CpuEmbedLookupTable {
 			let runBytes = 0;
 			this.onForegroundReadStart?.();
 			try {
-				runBytes += await this.fetchRunsParallel(cachedRuns, this.cachedConcurrency, readSignal, fetchedRows);
+				if (useBatchCached) {
+					runBytes += await this.fetchRunsBatch(cachedRuns, readSignal, fetchedRows);
+				} else {
+					runBytes += await this.fetchRunsParallel(cachedRuns, this.cachedConcurrency, readSignal, fetchedRows);
+				}
+				if (this.destroyed) throw new Error("PagedCpuEmbedTable has been destroyed");
+				readSignal.throwIfAborted();
 				runBytes += await this.fetchRunsParallel(uncachedRuns, this.uncachedConcurrency, readSignal, fetchedRows);
+			} catch (err) {
+				fetchedRows.clear();
+				throw err;
 			} finally {
 				this.onForegroundReadEnd?.();
 			}
@@ -941,20 +1095,12 @@ export class PagedCpuEmbedTable implements CpuEmbedLookupTable {
 			}
 			this.tokenLookups += reqIds.length;
 			this.tokenHits += hitOccurrences;
-			this.coalescedReads += runs.length;
+			this.coalescedReads += cachedRuns.length + uncachedRuns.length;
 			this.bytesRead += runBytes;
 			this.readMs += performance.now() - readStart;
-		});
-
-		this.loadChain = job.then(
-			() => {
-				this.pendingLoads = Math.max(0, this.pendingLoads - 1);
-			},
-			() => {
-				this.pendingLoads = Math.max(0, this.pendingLoads - 1);
-			},
-		);
-		await job;
+		} finally {
+			this.releaseLoadSlot();
+		}
 	}
 
 	/** Record synchronous cache hit(s) when caller verified `hasRow`/`hasAllRows` and skipped `ensureRows`. */
@@ -1072,6 +1218,11 @@ export class PagedCpuEmbedTable implements CpuEmbedLookupTable {
 		this.allocatedPages = 0;
 		this.allocatedDataBytes = 0;
 		this.residentRows = 0;
+		try {
+			this.onDestroy?.();
+		} catch {
+			// Best-effort cleanup hook.
+		}
 	}
 }
 
@@ -1349,7 +1500,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 			if (this.activeBatch !== null) {
 				throw new Error("Another upload batch is still open on this uploader; call submit() or cancel() first");
 			}
-			const encoder = this.mode === "raw_u16_decode" ? this.device.createCommandEncoder() : null;
+			const encoder = this.mode === "raw_u16_decode" ? this.device.createCommandEncoder({ label: "embed_upload" }) : null;
 			const pass = encoder ? encoder.beginComputePass(passDescriptor) : null;
 			return this.createBatchHandle(encoder, pass, true);
 		}
@@ -1516,7 +1667,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 			// Prepare uniform & gather rows BEFORE opening a GPUCommandEncoder/pass so an unloaded paged row throws with zero GPU leaks.
 			const paramsAb = embedRowUnpackParams(tokenIds.length, this.table.spec.hiddenSize, dstOffsetFloats);
 			const { buffer, byteLength } = this.table.gatherRawRows(tokenIds);
-			const enc = this.device.createCommandEncoder();
+			const enc = this.device.createCommandEncoder({ label: "embed_upload" });
 			const pass = enc.beginComputePass();
 			let stats: CpuEmbedUploadStats;
 			try {

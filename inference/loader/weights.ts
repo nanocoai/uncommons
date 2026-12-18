@@ -56,7 +56,8 @@ async function downloadChunk(shard: WeightShard, offset: number, length: number,
 	const response = await fetch(shard.url, { headers: { Range: `bytes=${offset}-${end}` }, signal });
 	const contentRange = response.headers.get("Content-Range");
 	if (response.status !== 206 || contentRange !== `bytes ${offset}-${end}/${shard.byteLength}` || !response.body) {
-		await response.body?.cancel().catch(() => {});
+		// Cancellation cleanup can stall after the response has already failed.
+		void response.body?.cancel().catch(() => {});
 		throw new Error(`Unexpected weight shard response for bytes ${offset}-${end} (HTTP ${response.status})`);
 	}
 
@@ -72,7 +73,7 @@ async function downloadChunk(shard: WeightShard, offset: number, length: number,
 			received += chunk.value.byteLength;
 		}
 	} finally {
-		await reader.cancel().catch(() => {});
+		void reader.cancel().catch(() => {});
 		reader.releaseLock();
 	}
 	if (received !== length) throw new Error("Weight response ended before the requested range was complete");

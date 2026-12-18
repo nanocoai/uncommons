@@ -1,65 +1,41 @@
 # Track 2, slice 1: the 80 ms row budget
 
-Before we time anything, this estimates which backbone fits a duplex voice model's 80 ms row on which Mac.
-A row is one backbone step (text plus audio in, one text token out), 8 depth-transformer steps (one per
-Mimi codebook), and Mimi encode plus decode of 80 ms of audio. This is a model, not a measurement: slice 2
-times real WebGPU steps.
+The primary candidates are **Inkling 2 Mini** and **Qwen 4 (`35B-A3B`)**, each with an integrated 8-step Mimi depth transformer. Qwen3.5-4B remains available as the measured control. A row is one backbone step, 8 depth steps, and Mimi encode/decode of 80 ms of audio.
 
 ```sh
-bun budget.ts              # Q4 backbone, f16 KV, last row of a 5-minute call (1,000 prompt + 3,750 rows)
-bun budget.ts --bpw 3.5    # Q3A backbone, the format the 16 GB Inkling pack uses
-bun budget.ts --json       # per-device ms, bytes per row, resident GiB
-bun count-weights.ts       # rebuild weights.json from the safetensors headers (reads headers only, no weights)
+bun budget.ts              # Q4 dense/experts, BF16 Inkling controllers, f16 KV at the last row of a 5-minute call
+bun budget.ts --bpw 3.5 --expert-bpw 2.5  # Inkling's 16 GB Q3A dense + Q2.5 expert pack
+bun budget.ts --json       # exact row bytes, adapter MB, resident GiB, and per-device estimates
+bun count-weights.ts       # rebuild weights.json from safetensors headers (no weight payloads)
 ```
 
-`weights.json` holds exact parameter counts from the published safetensors headers: Qwen3.5-4B/9B, Qwen3-4B/8B
-(all full attention, as a control), Moshi's depth transformer (`kyutai/moshiko-pytorch-bf16`) and Mimi
-(`kyutai/mimi`), including Mimi's MACs per second walked from its conv shapes.
+`weights.json` audits the published Inkling, Qwen 4, Qwen3.5, Moshi depth, and Mimi tensors. MoE accounting reads only the 8 routed experts per visit, plus Qwen 4's shared expert. Inkling's 12 middle layers run three times and their BF16 controllers run on the two repeat passes. Its sliding layers read at most 1,024 KV positions; Qwen 4's sparse attention reads at most 2,048. Qwen 4's 20.5B-parameter Engram table stays in OPFS, with 16 selected rows read per token.
 
-## Result (Q4 backbone)
+## Current estimates
 
-Estimated ms per row. "fits" is ≤ 60 ms, which leaves 15 ms for p95 jitter under the 75 ms target. "tight" is ≤ 75 ms.
+Estimated ms per row at Q4, before real model-path timing. "fits" is ≤60 ms; "tight" is ≤75 ms.
 
-| Mac (effective GB/s) | Qwen3.5-4B | Qwen3.5-9B | Qwen3-4B | Qwen3-8B |
-|---|---:|---:|---:|---:|
-| M1 16 GB (48) | 86.9 over | 131.0 over | 96.3 over | 138.2 over |
-| M2/M3 16 GB (70) | 61.5 tight | 91.6 over | 68.0 tight | 96.6 over |
-| M4 16 GB (84) | 52.4 fits | 77.5 over | 57.8 fits | 81.7 over |
-| M5 16 GB (107) | 42.6 fits | 62.3 tight | 46.9 fits | 65.6 tight |
-| M4 Pro 24 GB (191) | 26.9 fits | 37.9 fits | 29.4 fits | 39.9 fits |
-| M5 Max (lab kernels) (447) | 15.5 fits | 20.2 fits | 16.7 fits | 21.1 fits |
-
-With a Q3A backbone (`--bpw 3.5`), Qwen3.5-4B fits M2/M3 (54.0 ms) and Qwen3.5-9B fits M5 16 GB (53.0 ms).
-Q3A quality on Qwen3.5 is untested.
-
-| ms on M5 Max | Qwen3.5-4B | Qwen3.5-9B | Qwen3-4B |
+| Mac (effective GB/s) | Inkling 2 Mini | Qwen 4 35B-A3B | Qwen3.5-4B control |
 |---|---:|---:|---:|
-| backbone weights incl. LM head | 5.3 (2.4 GB) | 10.0 (4.5 GB) | 5.1 (2.3 GB) |
-| depth transformer, 8 steps | 0.8 (0.4 GB) | 0.8 (0.4 GB) | 0.8 (0.4 GB) |
-| linear-attention state | 0.7 (101 MB read+write) | 0.7 | 0 |
-| KV cache at the last row | 0.6 (156 MB) | 0.6 | 2.5 (700 MB) |
-| Mimi encode + decode | 1.1 (0.9 GFLOP) | 1.1 | 1.1 |
-| dispatch + host, fixed | 6.9 (1,034 dispatches) | 6.9 | 7.1 |
-| **total** | **15.5** | **20.2** | **16.7** |
-| effective GB/s needed for 60 ms | 72 | 112 | 81 |
-| Estimated GPU-resident GiB | 2.9 | 5.4 | 3.2 |
+| M1 16 GB (48) | 96.1 over | 74.8 tight | 86.9 over |
+| M2/M3 16 GB (70) | 68.0 tight | 53.4 fits | 61.5 tight |
+| M4 16 GB (84) | 58.0 fits | 45.7 fits | 52.4 fits |
+| M5 16 GB (107) | 47.1 fits | 37.4 fits | 42.6 fits |
+| M4 Pro 24 GB (191) | 29.8 fits | 24.2 fits | 26.9 fits |
+| M5 Max (lab kernels) (447) | 17.2 fits | 14.5 fits | 15.5 fits |
 
-Residency includes untied input embeddings at the backbone bit width. One embedding row is looked up per step, so the timing model omits its small read.
+With Inkling's 16 GB mixed pack (`--bpw 3.5 --expert-bpw 2.5`), Inkling drops to 54.0 ms on M2/M3 and 37.9 ms on M5. Qwen 4 at the same settings is 45.6 / 32.4 ms and an estimated 11.23 GiB resident with Engram offloaded. These are estimates, not laptop measurements.
 
-## What it says
+| Exact Q4 dense/expert accounting (Inkling controllers BF16) | Inkling 2 Mini | Qwen 4 35B-A3B |
+|---|---:|---:|
+| active backbone bytes/row | 2,829,958,560 | 1,869,427,080 |
+| total bytes/row, including adapters and state | 3,677,824,802 | 2,560,469,770 |
+| depth + Mimi adapter weights | 654.093 MB | 652.913 MB |
+| logical backbone visits/row | 48 | 40 |
 
-1. **16 GB Macs are limited by memory bandwidth.** Qwen3.5-4B needs about 72 GB/s effective, and 9B about 112.
-   On M5 Max everything is at least 3.5× under the 75 ms target. There, almost half of a 4B row is fixed cost: dispatches plus one submit and readback.
-2. **Hybrid attention pays off over a 5-minute call.** Qwen3.5 has 8 full-attention layers, which hold 156 MB of f16 KV
-   at the last row. All-full-attention Qwen3-4B holds 700 MB. Qwen3.5's 24 linear-attention layers add 101 MB of state traffic per row instead.
-3. **The depth transformer is big.** Moshi's has separate weights for each of its 8 steps, so it reads 0.37 GB per row at Q4,
-   about 15% of the 4B backbone's bytes. Sharing weights across steps would cut its layer weights to 1/8. The tied 248K-vocab LM head is
-   another 0.36 GB per row, so a smaller spoken-text vocabulary is a lever too.
-4. **Sample all 8 codebooks on the GPU.** Our Inkling runs pay 2.5–2.8 ms per step for CPU encode, submit and readback,
-   so a CPU round trip in each depth step would take a large share of the row.
+The depth transformer remains a large adapter: its separate weights for 8 steps read about 0.37 GB per row at Q4. Keep codebook sampling on the GPU; a CPU round trip per depth step would consume much of the row.
 
-**Suggested first prototype, pending slice 2 timing:** Qwen3.5-4B backbone at Q4, a Moshi-layout depth transformer, and
-Mimi with 8 codebooks, targeting M4/M5 16 GB and up. Keep 9B for Pro/Max-class Macs.
+Residency includes untied input embeddings and excludes OPFS-resident Engram tables. One embedding row is looked up per step, so the timing model omits that small read.
 
 ## Measured vs assumed
 
@@ -83,10 +59,12 @@ and the other 12.5 Hz codecs (DualCodec, SpeechTokenizer, XY-Tokenizer).
 
 `row-bench.ts` runs one whole 80 ms row in browser WebGPU at the real shapes, using random weights, so nothing is downloaded:
 1. Mimi encodes 80 ms of mic audio into 8 codes.
-2. One Qwen3.5-4B step: 24 Gated-DeltaNet layers and 8 full-attention layers at Q4G64, a tied 248K LM head, argmax.
+2. One selected backbone step: Inkling's 48-visit looped MoE schedule by default, Qwen 4's hybrid sparse-MoE schedule with `model=qwen4`, or the old Qwen3.5 control with `model=qwen35`.
 3. 8 Moshi-layout depth steps: 6 layers each with separate weights per step, and an argmax per codebook that feeds the next step.
 4. Mimi decodes the 8 codes into 1,920 samples.
 5. One readback of the codes plus the audio.
+
+Inkling controllers use the lab's BF16 matvec kernel; other matvecs use Q4G64. The first MoE bench deliberately runs eight separate experts rather than a grouped production kernel, so its dispatch overhead is explicit. Qwen 4's 16 Engram rows are timed after OPFS fetch, not as a storage benchmark.
 
 Matvecs use the lab's Q4G64 kernels (`inference/webgpu/kernels.ts`). Norms, the conv, the delta rule and attention are simple f32 kernels with the real
 memory traffic. KV holds 4,750 positions, the last row of a 5-minute call.
@@ -101,16 +79,67 @@ Convs use a workgroup per (output channel, 8 output times). Convs with fewer tha
 (`smallconv=1`, the default). The tiled kernel would leave most of its 64 threads idle on those. Weights are f16, activations f32.
 
 ```sh
-bun row-bench-server.ts            # then open http://127.0.0.1:4197/?rows=120&parts=all   (all | backbone | depth | mimi)
-commons-host webgpu-run 4197 "/?rows=120&parts=all" --timeout 240
-commons-host webgpu-run 4197 "/?rows=20&parts=mimi&profile=1"    # + GPU µs per kernel shape
+bun row-bench-server.ts            # then open http://127.0.0.1:4197/?model=inkling&rows=120&parts=all
+commons-host webgpu-run 4197 "/?model=inkling&rows=120&parts=all" --timeout 240
+commons-host webgpu-run 4197 "/?model=qwen4&rows=120&parts=all" --timeout 240
+commons-host webgpu-run 4197 "/?model=qwen4&rows=20&parts=mimi&profile=1"    # + GPU µs per kernel shape
 ```
+
+**Voice row receipts.** Bring the tab to the front, plug in to AC power and hold your own GPU lease. Then run 2 warm-ups,
+3 alternating Inkling / Qwen 4 rounds and the Qwen3.5 control from this folder, and judge the Inkling rounds by the saga's recording
+rule (#18344). The rule needs a base-tier M1–M5 chip, exactly 3 unpaced 120-row parts=all rounds on one tab build, every round
+record-eligible with 0 GPU errors, and a spread of 10% or less. The value is the median p50. `--gate` stops the loop on a hidden tab,
+battery power or a missing adapter. `judge-rows.ts` only reads receipts and never records a metric; re-run it on a saved folder at any time.
+
+Set and export `ROW_BENCH_CHIP` to your actual chip name from About This Mac, including any Pro, Max or Ultra suffix.
+
+```sh
+(
+  : "${ROW_BENCH_CHIP:?Set ROW_BENCH_CHIP to your actual chip name}"
+  out=rows-$(date -u +%Y%m%dT%H%M%S); mkdir "$out" || exit
+  bun row-bench-server.ts & srv=$!
+  trap 'kill "$srv" 2>/dev/null || true' 0
+  sleep 1
+  for run in warm-inkling:inkling warm-qwen4:qwen4 inkling-all-1:inkling qwen4-all-1:qwen4 inkling-all-2:inkling \
+      qwen4-all-2:qwen4 inkling-all-3:inkling qwen4-all-3:qwen4 qwen35-all-control:qwen35; do
+    commons-host webgpu-run 4197 "/?model=${run#*:}&rows=120&warmup=20&parts=all" --timeout 240 > "$out/${run%:*}.json"
+    bun judge-rows.ts --gate "$out/${run%:*}.json" || break
+  done
+  bun judge-rows.ts "$out" --chip "$ROW_BENCH_CHIP"
+)
+```
+
+Part breakdowns (`parts=backbone|depth|mimi`) and the real 80 ms cadence (`rows=150&pace=80&warm=16&warmiters=256`) are single runs like the
+commands above. The judge ignores them. Every result lists each measured row in `row_ms_trace`. `bun ../eval/step-jitter.ts score <receipt>.json`
+replays a `pace=80` trace through the browser call and reports the input rows lost and the gaps a listener would hear.
 
 The result's `check` is an output receipt: `latent_abs_sum` (encoder output before RVQ) and `audio_abs_sum` (decoded audio). Same seed and input
 give the same values, so a kernel change must match them up to float rounding. `profile=1` times each dispatch in its own pass. Chrome
 quantizes timestamps to about 65 µs, so read it as a ranking, not exact costs.
 
-## Record runs (M5 Max, Chrome 158, on AC power, tab in front)
+## Timing all eight experts together
+
+Append `&grouped=1` to an Inkling or Qwen 4 `parts=all` or `parts=backbone` run. The same eight experts
+use one gate/up dispatch, one block-sum dispatch and one down dispatch per visit with the default `fuse=1`.
+Both paths use fixed experts with unit gates, identical per-matrix seeds and the same weight traffic.
+Grouping changes floating-point summation order. Qwen 4's shared expert stays separate.
+The receipt sets `grouped` to true only when grouping ran. The baseline judge excludes those runs.
+
+Four full-row pairs per model, reversing order on each pair, 20 warm-up and 120 timed rows per run.
+Medians of run percentiles in ms, Chrome 151 on Apple Metal 3, foreground tab on AC, chip tier unconfirmed.
+
+| Model | Dispatches per row | p50 | p95 | Rows over 60 ms |
+|---|---:|---:|---:|---:|
+| Inkling | 2,854 → 1,846 | 63.9 → 59.2 | 68.5 → 63.4 | 480 → 112 of 480 |
+| Qwen 4 | 2,562 → 1,722 | 48.85 → 44.30 | 53.10 → 48.35 | 0 → 0 of 480 |
+
+At call cadence (`rows=150&warmup=20&pace=80&warm=16&warmiters=256`), four more Inkling pairs
+gave 64.15 → 59.20 ms p50 and 68.70 → 63.35 ms p95. The 48 kHz worklet replay lost 1 → 0 of 600
+input frames. All pairs matched final IDs and both Mimi checks. These are random-weight timings.
+
+## Historical Qwen3.5 control runs (M5 Max, Chrome 158, on AC power, tab in front)
+
+Use `model=qwen35` to reproduce this older control. Inkling and Qwen 4 still need timing on confirmed 16 GB and M5 Max hardware.
 
 `rows=120&warmup=20`, GPU lease held, `timing_env.record_eligible` true and charging at start and end of every run. Each line is the second
 of two back-to-back runs: the first run after the GPU sits idle comes out up to 3.5× slower (51.8 ms p50, 19 late rows) while clocks ramp up.

@@ -32,6 +32,7 @@
 // Root row 0 descriptor is 0x1a98u = (0 << 20) | (1 << 12) | (10 << 8) | (9 << 4) | 8.
 
 import { HEAD_DIM } from "./inkling-attention.ts";
+import { sampleParamsWGSL } from "./inkling-sampling.ts";
 import { SPEC_ARGMAX_CHUNKS, SPEC_VOCAB_VALID } from "./inkling-spec-verify.ts";
 
 export const DFLASH_TREE_MAX_WIDTH = 8;
@@ -117,6 +118,78 @@ export function dflashTreeBuildParams(opts: DFlashTreeBuildOptions): ArrayBuffer
 	return ab;
 }
 
+export const DFLASH_TREE_ADAPTIVE_PARAMS_BYTES = 112;
+
+export interface DFlashTreeAdaptiveBuildOptions extends DFlashTreeBuildOptions {
+	/**
+	 * Minimum tree width for GPU-side adaptive truncation (`0` disables truncation and produces bit-identical
+	 * output to `DF2_TREE_BUILD_WGSL`; `1..width` truncates `outW` to `argmax_w E[acc(w)] / costMs[w - 1]`).
+	 */
+	minAdaptiveWidth?: number;
+	/** Per-width sunk-draft step cost curve `costMs[0..7]` in ms (required when `minAdaptiveWidth >= 1`). */
+	costMs?: readonly number[];
+	/** Optional log-probability exponent `beta` (`> 0`, default `1.0` = pure unadjusted calibrated probabilities). */
+	probBeta?: number;
+	/** Optional draft-acceptance multiplier `alpha` (`>= 0`, default `1.0`). */
+	probAlpha?: number;
+}
+
+// A negative value can underflow to -0 in f32. Check its sign before packing,
+// then reject overflow and require strict positives to stay positive after conversion.
+function adaptiveValueOk(value: number, allowZero: boolean): boolean {
+	const rounded = Math.fround(value);
+	return Number.isFinite(value) && Number.isFinite(rounded) && (allowZero ? value >= 0 : rounded > 0);
+}
+
+function adaptiveCostError(costs: ArrayLike<number> | undefined, width: number, min: number): string | undefined {
+	const count = costs?.length ?? 0;
+	if (min > 0 && count < width) return `costMs must provide at least width (${width}) entries when minAdaptiveWidth > 0`;
+	for (let i = 0; i < Math.min(count, DFLASH_TREE_MAX_WIDTH); i++) {
+		const required = min > 0 && i >= min - 1 && i < width;
+		const cost = costs?.[i];
+		if (cost === undefined || !adaptiveValueOk(cost, !required)) {
+			return `costMs[${i}] (${cost}) must be finite and ${required ? ">" : ">="} 0`;
+		}
+	}
+}
+
+/**
+ * Uniform params (112 B) for `DF2_TREE_BUILD_ADAPTIVE_WGSL`: bytes `0..63` match `dflashTreeBuildParams`,
+ * followed by `cost0: vec4<f32>` (`costMs[0..3]`), `cost1: vec4<f32>` (`costMs[4..7]`),
+ * `minAdaptiveWidth: u32`, `probBeta: f32`, `probAlpha: f32`, `_pad: u32`.
+ */
+export function dflashTreeAdaptiveBuildParams(opts: DFlashTreeAdaptiveBuildOptions): ArrayBuffer {
+	const baseAb = dflashTreeBuildParams(opts);
+	const minAdaptiveWidth = opts.minAdaptiveWidth ?? 0;
+	assertIntRange(minAdaptiveWidth, 0, DFLASH_TREE_MAX_WIDTH, "minAdaptiveWidth");
+	if (minAdaptiveWidth > opts.width) {
+		throw new RangeError(`minAdaptiveWidth (${minAdaptiveWidth}) must be <= width (${opts.width})`);
+	}
+	const probBeta = opts.probBeta ?? 1.0;
+	const probAlpha = opts.probAlpha ?? 1.0;
+	if (!adaptiveValueOk(probBeta, false)) {
+		throw new RangeError(`probBeta (${opts.probBeta}) must be finite and > 0`);
+	}
+	if (!adaptiveValueOk(probAlpha, true)) {
+		throw new RangeError(`probAlpha (${opts.probAlpha}) must be finite and >= 0`);
+	}
+	const ab = new ArrayBuffer(DFLASH_TREE_ADAPTIVE_PARAMS_BYTES);
+	new Uint8Array(ab, 0, 64).set(new Uint8Array(baseAb));
+	const f32 = new Float32Array(ab);
+	const u32 = new Uint32Array(ab);
+	const costError = adaptiveCostError(opts.costMs, opts.width, minAdaptiveWidth);
+	if (costError) throw new RangeError(costError);
+	if (opts.costMs) {
+		const n = Math.min(DFLASH_TREE_MAX_WIDTH, opts.costMs.length);
+		for (let i = 0; i < n; i++) f32[16 + i] = opts.costMs[i]!;
+	}
+	u32[24] = minAdaptiveWidth;
+	f32[25] = probBeta;
+	f32[26] = probAlpha;
+	u32[27] = 0;
+	return ab;
+}
+
 export function dflashTreeMetaParams(width: number): ArrayBuffer {
 	assertIntRange(width, 1, DFLASH_TREE_MAX_WIDTH, "width");
 	const ab = new ArrayBuffer(16);
@@ -129,13 +202,16 @@ export function dflashTreeChooseParams(
 	prevSeqPos: number,
 	vocab = SPEC_VOCAB_VALID,
 	numChunks = SPEC_ARGMAX_CHUNKS,
+	turnEndTokenId = 0,
 ): ArrayBuffer {
 	assertIntRange(width, 1, DFLASH_TREE_MAX_WIDTH, "width");
 	assertIntRange(prevSeqPos, 0, MAX_U32 - DFLASH_TREE_MAX_WIDTH, "prevSeqPos");
 	assertIntRange(vocab, 1, MAX_U32, "vocab");
 	assertIntRange(numChunks, 1, SPEC_ARGMAX_CHUNKS, "numChunks");
+	// The low nine bits hold 1..256 chunks. Keep the 16-byte binding and the old layout when disabled.
+	assertIntRange(turnEndTokenId, 0, Math.min(vocab - 1, 0x7fffff), "turnEndTokenId");
 	const ab = new ArrayBuffer(16);
-	new Uint32Array(ab).set([width, prevSeqPos, vocab, numChunks]);
+	new Uint32Array(ab).set([width, prevSeqPos, vocab, numChunks | (turnEndTokenId << 9)]);
 	return ab;
 }
 
@@ -164,6 +240,47 @@ export function dflashTreeSconvCommitParams(width: number, channels: number, num
 	return { uniform: ab, wgX, wgY: numConvs };
 }
 
+export function dflashTreeSconvCommitQuadParams(
+	width: number,
+	channels: number,
+	xBases: readonly [number, number, number, number],
+	count = 4,
+	stageRows = width,
+): { uniform: ArrayBuffer; wgX: number; wgY: number } {
+	assertIntRange(width, 1, DFLASH_TREE_MAX_WIDTH, "width");
+	assertIntRange(channels, 1, MAX_I32, "channels");
+	assertIntRange(count, 1, 4, "count");
+	assertIntRange(stageRows, width, DFLASH_TREE_MAX_WIDTH, "stageRows");
+	if (xBases.length !== 4) {
+		throw new RangeError(`xBases length (${xBases.length}) must be 4`);
+	}
+	const wgX = Math.ceil(channels / 64);
+	if (wgX > MAX_WG_DIM) throw new RangeError(`treeSconvCommitQuad wgX (${wgX}) exceeds ${MAX_WG_DIM}`);
+	const slotSpan = stageRows * channels;
+	if (slotSpan > MAX_U32 || 3 * channels > MAX_U32) {
+		throw new RangeError("treeSconvCommitQuad indexing exceeds u32 bounds");
+	}
+	for (let i = 0; i < 4; i++) {
+		const base = xBases[i]!;
+		assertIntRange(base, 0, MAX_U32, `xBases[${i}]`);
+		if (i < count && base + slotSpan > MAX_U32) {
+			throw new RangeError(`xBases[${i}] + stageRows * channels exceeds u32 bounds`);
+		}
+	}
+	const ab = new ArrayBuffer(32);
+	new Uint32Array(ab).set([
+		width,
+		channels,
+		stageRows === width ? 0 : stageRows,
+		count,
+		xBases[0]!,
+		xBases[1]!,
+		xBases[2]!,
+		xBases[3]!,
+	]);
+	return { uniform: ab, wgX, wgY: count };
+}
+
 export function dflashTreeStaticKvSconvParams(
 	width: number,
 	channels: number,
@@ -177,6 +294,24 @@ export function dflashTreeStaticKvSconvParams(
 	assertIntRange(outStride, minOut, MAX_U32 - minOut, "outStride");
 	const ab = new ArrayBuffer(16);
 	new Uint32Array(ab).set([width, channels, outStride, 0]);
+	return { uniform: ab, wgX, wgY: width, wgZ: 2 };
+}
+
+export function dflashTreeStaticKvPairSconvParams(
+	width: number,
+	channels: number,
+	inVOffF32: number,
+	outVOffF32: number,
+): { uniform: ArrayBuffer; wgX: number; wgY: number; wgZ: number } {
+	assertIntRange(width, 1, DFLASH_TREE_MAX_WIDTH, "width");
+	assertIntRange(channels, 1, MAX_WG_DIM * 64, "channels");
+	const wgX = Math.ceil(channels / 64);
+	if (wgX > MAX_WG_DIM) throw new RangeError(`treeStaticKvPairSconv wgX (${wgX}) exceeds ${MAX_WG_DIM}`);
+	const minSpan = width * channels;
+	assertIntRange(inVOffF32, minSpan, MAX_U32 - minSpan, "inVOffF32");
+	assertIntRange(outVOffF32, minSpan, MAX_U32 - minSpan, "outVOffF32");
+	const ab = new ArrayBuffer(16);
+	new Uint32Array(ab).set([width, channels, inVOffF32, outVOffF32]);
 	return { uniform: ab, wgX, wgY: width, wgZ: 2 };
 }
 
@@ -242,7 +377,7 @@ export function dflashTreeKv35CommitParams(
 
 /**
  * 1. GPU Best-First Draft Tree Builder + Prompt-Copy Merge (W <= 8).
- *    Single workgroup (@workgroup_size(1)), 6 storage buffers (3 read, 3 read_write), 0 workgroup SRAM.
+ *    Single workgroup (@workgroup_size(1)), 6 storage buffers (3 read, 3 read_write), ~2.4 KiB workgroup SRAM.
  *    Consumes DFlash2's [numDraft, 16, 16] Scores + [numDraft, 16] CandI + optional CopyIds[8].
  *    Produces OutTokens[8], OutParents[8] (root = 0xffffffffu), and packed OutMeta[9] (OutMeta[8] = outW).
  *    Guarantees: topological parent order (parents[r] < r), unique siblings under every parent,
@@ -268,6 +403,26 @@ struct TreeBuildParams {
 @group(0) @binding(4) var<storage, read_write> OutTokens: array<u32, 8>;
 @group(0) @binding(5) var<storage, read_write> OutParents: array<u32, 8>;
 @group(0) @binding(6) var<storage, read_write> OutMeta: array<u32, 9>;
+
+var<workgroup> tokens: array<u32, 8>;
+var<workgroup> parents: array<u32, 8>;
+var<workgroup> nodeLogP: array<f32, 8>;
+var<workgroup> nodeDepth: array<u32, 8>;
+var<workgroup> nodeSlot: array<u32, 8>;
+var<workgroup> nodeCopyOk: array<u32, 8>;
+var<workgroup> fActive: array<u32, 64>;
+var<workgroup> fParent: array<u32, 64>;
+var<workgroup> fTok: array<u32, 64>;
+var<workgroup> fDepth: array<u32, 64>;
+var<workgroup> fSlot: array<u32, 64>;
+var<workgroup> fCopyOk: array<u32, 64>;
+var<workgroup> fLogP: array<f32, 64>;
+var<workgroup> uTok: array<u32, 16>;
+var<workgroup> uScore: array<f32, 16>;
+var<workgroup> uSlot: array<u32, 16>;
+var<workgroup> uExp: array<f32, 16>;
+var<workgroup> uLogP: array<f32, 16>;
+var<workgroup> used: array<u32, 16>;
 
 fn isFiniteF32(v: f32) -> bool {
 	return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
@@ -334,13 +489,6 @@ fn main() {
 		return;
 	}
 
-	var tokens: array<u32, 8>;
-	var parents: array<u32, 8>;
-	var nodeLogP: array<f32, 8>;
-	var nodeDepth: array<u32, 8>;
-	var nodeSlot: array<u32, 8>;      // 0..15 DFlash candidate slot, or 0xffffffffu for copy-only node
-	var nodeCopyOk: array<u32, 8>;    // 1u if node lies on the active prompt-copy prefix
-
 	tokens[0] = p.anchor;
 	parents[0] = 0xffffffffu;
 	nodeLogP[0] = 0.0;
@@ -348,15 +496,6 @@ fn main() {
 	nodeSlot[0] = 0u;
 	nodeCopyOk[0] = select(0u, 1u, useCopy);
 	var outW = 1u;
-
-	// Frontier pool: each expanded node pushes at most (width - 1) <= 7 unique children -> max 49 entries.
-	var fActive: array<u32, 64>;
-	var fParent: array<u32, 64>;
-	var fTok: array<u32, 64>;
-	var fDepth: array<u32, 64>;
-	var fSlot: array<u32, 64>;
-	var fCopyOk: array<u32, 64>;
-	var fLogP: array<f32, 64>;
 	var fCount = 0u;
 
 	// Expand a newly committed tree node into the frontier.
@@ -376,9 +515,6 @@ fn main() {
 
 			if (depth < p.numDraft && nodeSlot[u] != 0xffffffffu) {
 				let rowBase = (depth * 16u + nodeSlot[u]) * 16u;
-				var uTok: array<u32, 16>;
-				var uScore: array<f32, 16>;
-				var uSlot: array<u32, 16>;
 				var uCount = 0u;
 				var maxScore = -3.4028234663852886e38;
 				for (var c = 0u; c < 16u; c++) {
@@ -408,56 +544,62 @@ fn main() {
 				}
 				var sumExp = 0.0;
 				for (var j = 0u; j < uCount; j++) {
-					sumExp += exp(uScore[j] - maxScore);
+					let e = exp(uScore[j] - maxScore);
+					uExp[j] = e;
+					sumExp += e;
 				}
 				if (uCount > 0u && sumExp > 0.0 && isFiniteF32(sumExp)) {
+					// Precompute calibrated log-probabilities once per candidate (0-ULP identical to inner-loop evaluation).
+					for (var j = 0u; j < uCount; j++) {
+						used[j] = 0u;
+						let q = uExp[j] / sumExp;
+						var lp = calibratedLogProb(q, depth);
+						if (copyTokOk && uTok[j] == copyTok) {
+							lp = noisyOrLogProb(lp, copyRate);
+						}
+						uLogP[j] = lp;
+					}
 					// Push top min(uCount, remaining slots) candidates into frontier.
-					var used: array<u32, 16>;
-					for (var j = 0u; j < 16u; j++) { used[j] = 0u; }
 					let need = min(uCount, p.width - outW);
+					let baseLP = nodeLogP[u];
 					for (var k = 0u; k < need; k++) {
 						var bestJ = 16u;
 						var bestVal = -3.4028234663852886e38;
 						var bestTok = 0xffffffffu;
 						for (var j = 0u; j < uCount; j++) {
 							if (used[j] != 0u) { continue; }
-							let q = exp(uScore[j] - maxScore) / sumExp;
-							var lp = calibratedLogProb(q, depth);
-							if (copyTokOk && uTok[j] == copyTok) {
-								lp = noisyOrLogProb(lp, copyRate);
-							}
-							if (bestJ == 16u || lp > bestVal || (lp == bestVal && uTok[j] < bestTok)) {
+							let lp = uLogP[j];
+							let tok = uTok[j];
+							if (bestJ == 16u || lp > bestVal || (lp == bestVal && tok < bestTok)) {
 								bestJ = j;
 								bestVal = lp;
-								bestTok = uTok[j];
+								bestTok = tok;
 							}
 						}
 						if (bestJ == 16u || fCount >= 64u) { break; }
 						used[bestJ] = 1u;
-						let isMatch = copyTokOk && uTok[bestJ] == copyTok;
+						let isMatch = copyTokOk && bestTok == copyTok;
 						if (isMatch) { copyMerged = true; }
 						fActive[fCount] = 1u;
 						fParent[fCount] = u;
-						fTok[fCount] = uTok[bestJ];
+						fTok[fCount] = bestTok;
 						fDepth[fCount] = nextDepth;
 						fSlot[fCount] = uSlot[bestJ];
 						fCopyOk[fCount] = select(0u, 1u, isMatch);
-						fLogP[fCount] = nodeLogP[u] + bestVal;
+						fLogP[fCount] = baseLP + bestVal;
 						fCount += 1u;
 					}
 					// If copyTok was in uTok[0..uCount-1] but outside the top-need cut, ensure it is still considered.
 					if (copyTokOk && !copyMerged && fCount < 64u) {
 						for (var j = 0u; j < uCount; j++) {
 							if (uTok[j] == copyTok && used[j] == 0u) {
-								let q = exp(uScore[j] - maxScore) / sumExp;
-								let lp = noisyOrLogProb(calibratedLogProb(q, depth), copyRate);
 								fActive[fCount] = 1u;
 								fParent[fCount] = u;
 								fTok[fCount] = copyTok;
 								fDepth[fCount] = nextDepth;
 								fSlot[fCount] = uSlot[j];
 								fCopyOk[fCount] = 1u;
-								fLogP[fCount] = nodeLogP[u] + lp;
+								fLogP[fCount] = baseLP + uLogP[j];
 								fCount += 1u;
 								copyMerged = true;
 								break;
@@ -483,37 +625,33 @@ fn main() {
 		// Pick highest-score active frontier candidate (deterministic tie-break: parent, then token id).
 		var pick = 64u;
 		var pickLogP = -3.4028234663852886e38;
+		var pickPar = 0xffffffffu;
+		var pickTok = 0xffffffffu;
 		for (var i = 0u; i < fCount; i++) {
 			if (fActive[i] == 0u) { continue; }
 			let lp = fLogP[i];
-			var better = false;
-			if (pick == 64u || lp > pickLogP) {
-				better = true;
-			} else if (lp == pickLogP) {
-				if (fParent[i] < fParent[pick] || (fParent[i] == fParent[pick] && fTok[i] < fTok[pick])) {
-					better = true;
-				}
-			}
-			if (better) {
+			let fp = fParent[i];
+			let ft = fTok[i];
+			if (pick == 64u || lp > pickLogP || (lp == pickLogP && (fp < pickPar || (fp == pickPar && ft < pickTok)))) {
 				pick = i;
 				pickLogP = lp;
+				pickPar = fp;
+				pickTok = ft;
 			}
 		}
 		if (pick == 64u) { break; }
 		fActive[pick] = 0u;
 
 		// Belt-and-suspenders unique-sibling guard.
-		let par = fParent[pick];
-		let tok = fTok[pick];
 		var dupSib = false;
 		for (var r = 1u; r < outW; r++) {
-			if (parents[r] == par && tokens[r] == tok) { dupSib = true; break; }
+			if (parents[r] == pickPar && tokens[r] == pickTok) { dupSib = true; break; }
 		}
 		if (dupSib) { continue; }
 
-		tokens[outW] = tok;
-		parents[outW] = par;
-		nodeLogP[outW] = fLogP[pick];
+		tokens[outW] = pickTok;
+		parents[outW] = pickPar;
+		nodeLogP[outW] = pickLogP;
 		nodeDepth[outW] = fDepth[pick];
 		nodeSlot[outW] = fSlot[pick];
 		nodeCopyOk[outW] = fCopyOk[pick];
@@ -537,6 +675,504 @@ fn main() {
 	}
 	OutMeta[8] = outW;
 }`;
+
+function buildAdaptiveTreeBuildWgsl(base: string): string {
+	const structAnchor = `	intercept1: vec4<f32>, // .xyz = intercept[4..6], .w = copyRate
+}`;
+	const structRepl = `	intercept1: vec4<f32>, // .xyz = intercept[4..6], .w = copyRate
+	cost0: vec4<f32>, // costMs[0..3] (W=1..4)
+	cost1: vec4<f32>, // costMs[4..7] (W=5..8)
+	minAdaptiveWidth: u32,
+	probBeta: f32,
+	probAlpha: f32,
+	_pad: u32,
+}`;
+	const helperAnchor = `fn getIntercept(level: u32) -> f32 {`;
+	const helperRepl = `fn getCost(idx: u32) -> f32 {
+	switch (idx) {
+		case 0u: { return p.cost0.x; }
+		case 1u: { return p.cost0.y; }
+		case 2u: { return p.cost0.z; }
+		case 3u: { return p.cost0.w; }
+		case 4u: { return p.cost1.x; }
+		case 5u: { return p.cost1.y; }
+		case 6u: { return p.cost1.z; }
+		default: { return p.cost1.w; }
+	}
+}
+
+fn getIntercept(level: u32) -> f32 {`;
+	const guardAnchor = `	if (useCopy && (!isFiniteF32(p.copyLogProb) || !isFiniteF32(copyRate) || copyRate <= 0.0 || copyRate >= 1.0)) {
+		return;
+	}`;
+	const guardRepl = `${guardAnchor}
+	if (p.minAdaptiveWidth > p.width || !isFiniteF32(p.probBeta) || p.probBeta <= 0.0 || !isFiniteF32(p.probAlpha) || p.probAlpha < 0.0) {
+		return;
+	}
+	if (p.minAdaptiveWidth > 0u) {
+		for (var w = p.minAdaptiveWidth; w <= p.width; w++) {
+			let c = getCost(w - 1u);
+			if (!isFiniteF32(c) || c <= 0.0) {
+				return;
+			}
+		}
+	}`;
+	const truncAnchor = `	var words: array<u32, 8>;`;
+	const truncRepl = `	if (p.minAdaptiveWidth >= 1u && outW >= p.minAdaptiveWidth) {
+		var expAcc = 1.0;
+		var bestW = p.minAdaptiveWidth;
+		var bestRate = -1.0;
+		for (var w = 1u; w <= outW; w++) {
+			if (w > 1u) {
+				let scaledLogP = clamp(nodeLogP[w - 1u] * p.probBeta, -88.0, 0.0);
+				expAcc += p.probAlpha * exp(scaledLogP);
+				if (!isFiniteF32(expAcc)) {
+					return;
+				}
+			}
+			if (w >= p.minAdaptiveWidth) {
+				let c = getCost(w - 1u);
+				let rate = expAcc / c;
+				if (!isFiniteF32(rate)) {
+					return;
+				}
+				if (rate > bestRate) {
+					bestRate = rate;
+					bestW = w;
+				}
+			}
+		}
+		outW = bestW;
+	}
+
+	var words: array<u32, 8>;`;
+
+	for (const [label, a] of [["struct", structAnchor], ["helper", helperAnchor], ["guard", guardAnchor], ["trunc", truncAnchor]] as const) {
+		if (!base.includes(a)) throw new Error(`DF2_TREE_BUILD_ADAPTIVE_WGSL missing anchor: ${label}`);
+	}
+	return base
+		.replace(structAnchor, structRepl)
+		.replace(helperAnchor, helperRepl)
+		.replace(guardAnchor, guardRepl)
+		.replace(truncAnchor, truncRepl);
+}
+
+/**
+ * 1b. Opt-in Zero-Parameter GPU Adaptive Tree Width Builder (same 6 storage bindings as `DF2_TREE_BUILD_WGSL`,
+ *     112-byte uniform from `dflashTreeAdaptiveBuildParams`). When `minAdaptiveWidth == 0`, output is bit-identical
+ *     to `DF2_TREE_BUILD_WGSL`; when `minAdaptiveWidth in 1..width`, truncates the prefix-topological best-first tree
+ *     to `argmax_{w in [minAdaptiveWidth..outW]} (1 + alpha * sum_{i=1..w-1} exp(clamp(nodeLogP[i]*beta, -88, 0))) / costMs[w-1]`.
+ */
+export const DF2_TREE_BUILD_ADAPTIVE_WGSL = buildAdaptiveTreeBuildWgsl(DF2_TREE_BUILD_WGSL);
+
+/** Returns true iff the device supports fixed 32-lane single-subgroup tree build (no split-subgroup hazard at WG=32). */
+export function df2TreeBuildSg32Supported(device: GPUDevice): boolean {
+	if (!device.features.has("subgroups")) return false;
+	const info = (device as GPUDevice & { adapterInfo?: { subgroupMinSize?: number; subgroupMaxSize?: number } }).adapterInfo;
+	return info !== undefined && info.subgroupMinSize === 32 && info.subgroupMaxSize === 32;
+}
+
+function buildTreeBuildSg32Wgsl(adaptive: boolean): string {
+	return /* wgsl */ `enable subgroups;
+diagnostic(off, subgroup_uniformity);
+struct TreeBuildParams {
+	width: u32,
+	numDraft: u32,
+	anchor: u32,
+	vocab: u32,
+	copyLen: u32,
+	slope: f32,
+	copyLogProb: f32,
+	flags: u32,
+	intercept0: vec4<f32>,
+	intercept1: vec4<f32>,${adaptive ? `
+	cost0: vec4<f32>,
+	cost1: vec4<f32>,
+	minAdaptiveWidth: u32,
+	probBeta: f32,
+	probAlpha: f32,
+	_pad: u32,` : ""}
+}
+@group(0) @binding(0) var<uniform> p: TreeBuildParams;
+@group(0) @binding(1) var<storage, read> Scores: array<f32>;
+@group(0) @binding(2) var<storage, read> CandI: array<u32>;
+@group(0) @binding(3) var<storage, read> CopyIds: array<u32>;
+@group(0) @binding(4) var<storage, read_write> OutTokens: array<u32, 8>;
+@group(0) @binding(5) var<storage, read_write> OutParents: array<u32, 8>;
+@group(0) @binding(6) var<storage, read_write> OutMeta: array<u32, 9>;
+
+fn isFiniteF32(v: f32) -> bool {
+	return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn f32ToOrd(v: f32) -> u32 {
+	// Total IEEE-754 order in [0x007fffffu (-Inf) .. 0xff800000u (+Inf)], strictly > 0u (inactive sentinel), normalizing -0.0 == +0.0.
+	let b = select(bitcast<u32>(v), 0u, v == 0.0);
+	return select(b | 0x80000000u, ~b, (b & 0x80000000u) != 0u);
+}
+${adaptive ? `
+fn getCost(idx: u32) -> f32 {
+	switch (idx) {
+		case 0u: { return p.cost0.x; }
+		case 1u: { return p.cost0.y; }
+		case 2u: { return p.cost0.z; }
+		case 3u: { return p.cost0.w; }
+		case 4u: { return p.cost1.x; }
+		case 5u: { return p.cost1.y; }
+		case 6u: { return p.cost1.z; }
+		default: { return p.cost1.w; }
+	}
+}
+` : ""}
+fn getIntercept(level: u32) -> f32 {
+	switch (level) {
+		case 0u: { return p.intercept0.x; }
+		case 1u: { return p.intercept0.y; }
+		case 2u: { return p.intercept0.z; }
+		case 3u: { return p.intercept0.w; }
+		case 4u: { return p.intercept1.x; }
+		case 5u: { return p.intercept1.y; }
+		default: { return p.intercept1.z; }
+	}
+}
+
+fn calibratedLogProb(q: f32, level: u32) -> f32 {
+	if ((p.flags & 1u) == 0u) {
+		return log(max(q, 1e-7));
+	}
+	let qc = clamp(q, 1e-6, 1.0 - 1e-6);
+	let lq = log(qc / (1.0 - qc));
+	let z = clamp(p.slope * lq + getIntercept(level), -20.0, 20.0);
+	if (z >= 0.0) {
+		let tail = exp(-z);
+		let sum = 1.0 + tail;
+		if (sum == 1.0) { return -tail; }
+		return -log(sum) * (tail / (sum - 1.0));
+	}
+	return z - log(1.0 + exp(z));
+}
+
+fn noisyOrLogProb(logA: f32, rateB: f32) -> f32 {
+	let pA = clamp(exp(logA), 0.0, 1.0);
+	let pB = clamp(rateB, 0.0, 1.0);
+	let merged = 1.0 - (1.0 - pA) * (1.0 - pB);
+	return log(max(merged, 1e-7));
+}
+
+@compute @workgroup_size(32)
+fn main(
+	@builtin(local_invocation_id) lid: vec3<u32>,
+	@builtin(subgroup_invocation_id) lane: u32,
+	@builtin(subgroup_size) sgSize: u32,
+) {
+	// Local IDs need not match subgroup lanes. The same invocation must clear and publish each slot.
+	// A partial subgroup cannot shuffle a full tree. Clear by local ID and leave its width at zero.
+	let fullGroup = sgSize == 32u && subgroupAdd(1u) == 32u;
+	let owner = select(lid.x, lane, fullGroup);
+	if (owner < 8u) {
+		OutTokens[owner] = 0u;
+		OutParents[owner] = 0xffffffffu;
+		OutMeta[owner] = 0u;
+	}
+	if (owner == 0u) { OutMeta[8] = 0u; }
+	if (!fullGroup) { return; }
+
+	if (p.width == 0u || p.width > 8u || p.numDraft > 7u || p.copyLen > 7u || p.vocab == 0u || p.anchor >= p.vocab) {
+		return;
+	}
+	if (p.numDraft > 0u && (arrayLength(&Scores) < p.numDraft * 256u || arrayLength(&CandI) < p.numDraft * 16u)) {
+		return;
+	}
+	let useCopy = (p.flags & 2u) != 0u && p.copyLen > 0u;
+	if (useCopy && arrayLength(&CopyIds) < p.copyLen) {
+		return;
+	}
+	let copyRate = p.intercept1.w;
+	if (useCopy && (!isFiniteF32(p.copyLogProb) || !isFiniteF32(copyRate) || copyRate <= 0.0 || copyRate >= 1.0)) {
+		return;
+	}${adaptive ? `
+	if (p.minAdaptiveWidth > p.width || !isFiniteF32(p.probBeta) || p.probBeta <= 0.0 || !isFiniteF32(p.probAlpha) || p.probAlpha < 0.0) {
+		return;
+	}
+	if (p.minAdaptiveWidth > 0u) {
+		for (var w = p.minAdaptiveWidth; w <= p.width; w++) {
+			let c = getCost(w - 1u);
+			if (!isFiniteF32(c) || c <= 0.0) {
+				return;
+			}
+		}
+	}` : ""}
+
+	// Lanes 0..7 hold tree node state in registers; lanes 0..31 each hold two frontier slots (lane, lane + 32).
+	var nTok = select(0u, p.anchor, lane == 0u);
+	var nPar = 0xffffffffu;
+	var nLogP = 0.0;
+	var nDepth = 0u;
+	var nSlot = 0u;
+	var nCopyOk = select(0u, select(0u, 1u, useCopy), lane == 0u);
+	var outW = 1u;
+	var expandIdx = 0u;
+
+	var fA0 = 0u; var fP0 = 0u; var fT0 = 0u; var fD0 = 0u; var fS0 = 0u; var fC0 = 0u; var fL0 = 0.0;
+	var fA1 = 0u; var fP1 = 0u; var fT1 = 0u; var fD1 = 0u; var fS1 = 0u; var fC1 = 0u; var fL1 = 0.0;
+	var fCount = 0u;
+
+	for (var step = 0u; step < 64u; step++) {
+		if (outW >= p.width) { break; }
+		if (expandIdx < outW) {
+			let u = expandIdx;
+			expandIdx += 1u;
+			let depth = subgroupShuffle(nDepth, u);
+			let slot = subgroupShuffle(nSlot, u);
+			let copyOk = subgroupShuffle(nCopyOk, u);
+			let baseLP = subgroupShuffle(nLogP, u);
+			let nextDepth = depth + 1u;
+			let copyValid = copyOk != 0u && depth < p.copyLen;
+			var copyTok = 0xffffffffu;
+			if (copyValid) { copyTok = CopyIds[depth]; }
+			let copyTokOk = copyValid && copyTok < p.vocab;
+			var copyMerged = false;
+
+			if (depth < p.numDraft && slot != 0xffffffffu) {
+				let rowBase = (depth * 16u + slot) * 16u;
+				let isC = lane < 16u;
+				let rawT = select(0xffffffffu, CandI[depth * 16u + min(lane, 15u)], isC);
+				let rawS = select(-3.4028234663852886e38, Scores[rowBase + min(lane, 15u)], isC);
+				let rawOk = isC && rawT < p.vocab && isFiniteF32(rawS);
+
+				var uT = 0xffffffffu;
+				var uS = -3.4028234663852886e38;
+				var uSl = 0u;
+				var uCount = 0u;
+				for (var c = 0u; c < 16u; c++) {
+					let tid = subgroupShuffle(rawT, c);
+					let sc = subgroupShuffle(rawS, c);
+					let ok = subgroupShuffle(select(0u, 1u, rawOk), c) != 0u;
+					if (!ok) { continue; }
+					let hit = lane < uCount && uT == tid;
+					if (subgroupAny(hit)) {
+						if (hit && sc > uS) { uS = sc; uSl = c; }
+					} else {
+						if (lane == uCount) { uT = tid; uS = sc; uSl = c; }
+						uCount += 1u;
+					}
+				}
+
+				let activeU = lane < uCount;
+				let maxScore = subgroupMax(select(-3.4028234663852886e38, uS, activeU));
+				let e = select(0.0, exp(uS - maxScore), activeU);
+				// Exact-order sequential sumExp matching DF2_TREE_BUILD_WGSL bit-for-bit.
+				var sumExp = 0.0;
+				for (var j = 0u; j < uCount; j++) { sumExp += subgroupShuffle(e, j); }
+
+				if (uCount > 0u && sumExp > 0.0 && isFiniteF32(sumExp)) {
+					var lp = 0.0;
+					if (activeU) {
+						let q = e / sumExp;
+						lp = calibratedLogProb(q, depth);
+						if (copyTokOk && uT == copyTok) { lp = noisyOrLogProb(lp, copyRate); }
+					}
+					var usedFlag = !activeU;
+					let need = min(uCount, p.width - outW);
+					for (var k = 0u; k < need; k++) {
+						let ord = select(0u, f32ToOrd(lp), !usedFlag);
+						let bestOrd = subgroupMax(ord);
+						let isBest = !usedFlag && ord == bestOrd;
+						let bestTok = subgroupMin(select(0xffffffffu, uT, isBest));
+						let winJ = subgroupMin(select(32u, lane, isBest && uT == bestTok));
+						if (winJ >= 16u || fCount >= 64u) { break; }
+						if (lane == winJ) { usedFlag = true; }
+						let bestLp = subgroupShuffle(lp, winJ);
+						let winSlot = subgroupShuffle(uSl, winJ);
+						let isMatch = copyTokOk && bestTok == copyTok;
+						if (isMatch) { copyMerged = true; }
+						if (fCount < 32u) {
+							if (lane == fCount) { fA0 = 1u; fP0 = u; fT0 = bestTok; fD0 = nextDepth; fS0 = winSlot; fC0 = select(0u, 1u, isMatch); fL0 = baseLP + bestLp; }
+						} else {
+							if (lane == fCount - 32u) { fA1 = 1u; fP1 = u; fT1 = bestTok; fD1 = nextDepth; fS1 = winSlot; fC1 = select(0u, 1u, isMatch); fL1 = baseLP + bestLp; }
+						}
+						fCount += 1u;
+					}
+					if (copyTokOk && !copyMerged && fCount < 64u) {
+						let matchJ = subgroupMin(select(32u, lane, !usedFlag && uT == copyTok));
+						if (matchJ < 16u) {
+							let mSlot = subgroupShuffle(uSl, matchJ);
+							let mLp = subgroupShuffle(lp, matchJ);
+							if (fCount < 32u) {
+								if (lane == fCount) { fA0 = 1u; fP0 = u; fT0 = copyTok; fD0 = nextDepth; fS0 = mSlot; fC0 = 1u; fL0 = baseLP + mLp; }
+							} else {
+								if (lane == fCount - 32u) { fA1 = 1u; fP1 = u; fT1 = copyTok; fD1 = nextDepth; fS1 = mSlot; fC1 = 1u; fL1 = baseLP + mLp; }
+							}
+							fCount += 1u;
+							copyMerged = true;
+						}
+					}
+				}
+			}
+
+			if (copyTokOk && !copyMerged && fCount < 64u) {
+				if (fCount < 32u) {
+					if (lane == fCount) { fA0 = 1u; fP0 = u; fT0 = copyTok; fD0 = nextDepth; fS0 = 0xffffffffu; fC0 = 1u; fL0 = baseLP + p.copyLogProb; }
+				} else {
+					if (lane == fCount - 32u) { fA1 = 1u; fP1 = u; fT1 = copyTok; fD1 = nextDepth; fS1 = 0xffffffffu; fC1 = 1u; fL1 = baseLP + p.copyLogProb; }
+				}
+				fCount += 1u;
+			}
+		}
+
+		if (!subgroupAny(fA0 != 0u || fA1 != 0u)) { break; }
+		let o0 = select(0u, f32ToOrd(fL0), fA0 != 0u);
+		let o1 = select(0u, f32ToOrd(fL1), fA1 != 0u);
+		let bestOrd = subgroupMax(max(o0, o1));
+		let m0 = fA0 != 0u && o0 == bestOrd;
+		let m1 = fA1 != 0u && o1 == bestOrd;
+		let p0 = select(0xffffffffu, fP0, m0);
+		let p1 = select(0xffffffffu, fP1, m1);
+		let bestPar = subgroupMin(min(p0, p1));
+		let t0 = select(0xffffffffu, fT0, m0 && fP0 == bestPar);
+		let t1 = select(0xffffffffu, fT1, m1 && fP1 == bestPar);
+		let bestTok = subgroupMin(min(t0, t1));
+		let idx0 = select(64u, lane, m0 && fP0 == bestPar && fT0 == bestTok);
+		let idx1 = select(64u, lane + 32u, m1 && fP1 == bestPar && fT1 == bestTok);
+		let pick = subgroupMin(min(idx0, idx1));
+		if (pick >= 64u) { break; }
+
+		var pLogP = 0.0;
+		var pDepth = 0u;
+		var pSlot = 0u;
+		var pCopyOk = 0u;
+		if (pick < 32u) {
+			if (lane == pick) { fA0 = 0u; }
+			pLogP = subgroupShuffle(fL0, pick);
+			pDepth = subgroupShuffle(fD0, pick);
+			pSlot = subgroupShuffle(fS0, pick);
+			pCopyOk = subgroupShuffle(fC0, pick);
+		} else {
+			let pl = pick - 32u;
+			if (lane == pl) { fA1 = 0u; }
+			pLogP = subgroupShuffle(fL1, pl);
+			pDepth = subgroupShuffle(fD1, pl);
+			pSlot = subgroupShuffle(fS1, pl);
+			pCopyOk = subgroupShuffle(fC1, pl);
+		}
+
+		if (subgroupAny(lane >= 1u && lane < outW && nPar == bestPar && nTok == bestTok)) { continue; }
+		if (lane == outW) {
+			nTok = bestTok;
+			nPar = bestPar;
+			nLogP = pLogP;
+			nDepth = pDepth;
+			nSlot = pSlot;
+			nCopyOk = pCopyOk;
+		}
+		outW += 1u;
+	}${adaptive ? `
+
+	if (p.minAdaptiveWidth >= 1u && outW >= p.minAdaptiveWidth) {
+		var expAcc = 1.0;
+		var bestW = p.minAdaptiveWidth;
+		var bestRate = -1.0;
+		for (var w = 1u; w <= outW; w++) {
+			if (w > 1u) {
+				let lp = subgroupShuffle(nLogP, w - 1u);
+				let scaledLogP = clamp(lp * p.probBeta, -88.0, 0.0);
+				expAcc += p.probAlpha * exp(scaledLogP);
+				if (!isFiniteF32(expAcc)) { return; }
+			}
+			if (w >= p.minAdaptiveWidth) {
+				let c = getCost(w - 1u);
+				let rate = expAcc / c;
+				if (!isFiniteF32(rate)) { return; }
+				if (rate > bestRate) {
+					bestRate = rate;
+					bestW = w;
+				}
+			}
+		}
+		outW = bestW;
+	}` : ""}
+
+	var word = select(0u, ${DFLASH_TREE_ROOT_META}u, lane == 0u);
+	for (var row = 1u; row < outW; row++) {
+		let par = subgroupShuffle(nPar, row);
+		let pw = subgroupShuffle(word, par);
+		let taps = ((pw & 0xfffu) >> 4u) | (par << 8u);
+		let mask = ((pw >> 12u) & 255u) | (1u << row);
+		let depth = ((pw >> 20u) & 7u) + 1u;
+		if (lane == row) { word = taps | (mask << 12u) | (depth << 20u); }
+	}
+	if (lane < outW) {
+		OutTokens[lane] = nTok;
+		OutParents[lane] = nPar;
+		OutMeta[lane] = word;
+	}
+	if (lane == 0u) { OutMeta[8] = outW; }
+}`;
+}
+
+/** 1c. Fixed 32-lane single-subgroup 0-ULP GPU tree builder (auto-gated via `df2TreeBuildSg32Supported`). */
+export const DF2_TREE_BUILD_SG32_WGSL = buildTreeBuildSg32Wgsl(false);
+
+/** 1d. Fixed 32-lane single-subgroup 0-ULP GPU adaptive tree builder (auto-gated via `df2TreeBuildSg32Supported`). */
+export const DF2_TREE_BUILD_ADAPTIVE_SG32_WGSL = buildTreeBuildSg32Wgsl(true);
+
+/**
+ * Sampled Gumbel-max transform for any DFlash2 tree builder (`DF2_TREE_BUILD_WGSL`,
+ * `DF2_TREE_BUILD_ADAPTIVE_WGSL`, `DF2_TREE_BUILD_SG32_WGSL`, or `DF2_TREE_BUILD_ADAPTIVE_SG32_WGSL`).
+ * Adds target-matched Gumbel noise `sp.temperature * smpl_gumbel(smpl_row_key(sp.seed, sp.basePos + depth), tid)`
+ * (binding 7) to each candidate score before softmax & best-first expansion so both branching and adaptive width
+ * follow the exact coupled Gumbel-max target distribution. Scalar and SG32 forms produce 0-ULP identical trees.
+ */
+export function sampledDFlashTreeBuildWGSL(greedy: string): string {
+	const once = (text: string, from: string, to: string, label: string): string => {
+		const n = text.split(from).length - 1;
+		if (n !== 1) throw new Error(`sampledDFlashTreeBuildWGSL: expected 1 x ${label}, found ${n}`);
+		return text.split(from).join(to);
+	};
+	const metaBinding = "@group(0) @binding(6) var<storage, read_write> OutMeta: array<u32, 9>;";
+	let t = once(greedy, metaBinding, `${metaBinding}\n${sampleParamsWGSL(7)}`, "OutMeta binding");
+	if (t.includes("let rowBase = (depth * 16u + slot) * 16u;")) {
+		// SG32 form
+		t = once(
+			t,
+			"\t\t\t\tlet rowBase = (depth * 16u + slot) * 16u;\n" +
+				"\t\t\t\tlet isC = lane < 16u;\n" +
+				"\t\t\t\tlet rawT = select(0xffffffffu, CandI[depth * 16u + min(lane, 15u)], isC);\n" +
+				"\t\t\t\tlet rawS = select(-3.4028234663852886e38, Scores[rowBase + min(lane, 15u)], isC);\n" +
+				"\t\t\t\tlet rawOk = isC && rawT < p.vocab && isFiniteF32(rawS);\n",
+			"\t\t\t\tlet rowBase = (depth * 16u + slot) * 16u;\n" +
+				"\t\t\t\tlet rowKey = smpl_row_key(sp.seed, sp.basePos + depth);\n" +
+				"\t\t\t\tlet isC = lane < 16u;\n" +
+				"\t\t\t\tlet rawT = select(0xffffffffu, CandI[depth * 16u + min(lane, 15u)], isC);\n" +
+				"\t\t\t\tlet rawS0 = select(-3.4028234663852886e38, Scores[rowBase + min(lane, 15u)], isC);\n" +
+				"\t\t\t\tlet rawOk0 = isC && rawT < p.vocab && isFiniteF32(rawS0);\n" +
+				"\t\t\t\tlet rawS = select(-3.4028234663852886e38, rawS0 + sp.temperature * smpl_gumbel(rowKey, select(0u, rawT, rawOk0)), rawOk0);\n" +
+				"\t\t\t\tlet rawOk = rawOk0 && isFiniteF32(rawS);\n",
+			"sg32 candidate score load",
+		);
+		return t;
+	}
+	// Scalar form
+	t = once(
+		t,
+		"\t\t\t\tlet rowBase = (depth * 16u + nodeSlot[u]) * 16u;\n",
+		"\t\t\t\tlet rowBase = (depth * 16u + nodeSlot[u]) * 16u;\n\t\t\t\tlet rowKey = smpl_row_key(sp.seed, sp.basePos + depth);\n",
+		"scalar rowBase",
+	);
+	t = once(
+		t,
+		"\t\t\t\t\tlet tid = CandI[depth * 16u + c];\n" +
+			"\t\t\t\t\tlet sc = Scores[rowBase + c];\n" +
+			"\t\t\t\t\tif (tid >= p.vocab || !isFiniteF32(sc)) { continue; }\n",
+		"\t\t\t\t\tlet tid = CandI[depth * 16u + c];\n" +
+			"\t\t\t\t\tlet rawSc = Scores[rowBase + c];\n" +
+			"\t\t\t\t\tif (tid >= p.vocab || !isFiniteF32(rawSc)) { continue; }\n" +
+			"\t\t\t\t\tlet sc = rawSc + sp.temperature * smpl_gumbel(rowKey, tid);\n" +
+			"\t\t\t\t\tif (!isFiniteF32(sc)) { continue; }\n",
+		"scalar candidate score load",
+	);
+	return t;
+}
 
 /**
  * 2. Standalone GPU Tree Row Descriptor Producer (crediting siskin art_f3e7295e53).
@@ -702,6 +1338,73 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }`;
 
 /**
+ * 3b-kv-pair. Fused Sliding K+V Tree Static Short-Conv with separate K/V conv state buffers (`wg.z = 0` -> K, `wg.z = 1` -> V).
+ *             0-ULP identical to dispatching `SPEC_TREE_SCONV_STATIC_FWD_WGSL` twice, cutting sliding K+V dispatches in half (80 -> 40/step).
+ *             Pure WebGPU 1.0, 7 storage buffers (<= 8 min), strict overflow-safe bounds checks. Dispatch: (ceil(C / 64), width, 2).
+ */
+export const SPEC_TREE_SCONV_STATIC_KV_PAIR_FWD_WGSL = /* wgsl */ `
+const INV_SCALE: f32 = 0.4472135954999579; // 1 / sqrt(5)
+struct TreeStaticKvPairSconvParams { numTokens: u32, channels: u32, inVOffF32: u32, outVOffF32: u32 }
+@group(0) @binding(0) var<uniform> p: TreeStaticKvPairSconvParams;
+@group(0) @binding(1) var<storage, read> X: array<f32>;
+@group(0) @binding(2) var<storage, read> WK: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read> StateK: array<f32>;
+@group(0) @binding(4) var<storage, read> WV: array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read> StateV: array<f32>;
+@group(0) @binding(6) var<storage, read> Meta: array<u32, 9>;
+@group(0) @binding(7) var<storage, read_write> Out: array<f32>;
+
+fn readTapK(id: u32, c: u32, C: u32, maxTok: u32) -> f32 {
+	if (id >= 8u) { return StateK[min(id - 8u, 2u) * C + c]; }
+	return X[min(id, maxTok - 1u) * C + c];
+}
+
+fn readTapV(id: u32, c: u32, C: u32, maxTok: u32, inVOff: u32) -> f32 {
+	if (id >= 8u) { return StateV[min(id - 8u, 2u) * C + c]; }
+	return X[inVOff + min(id, maxTok - 1u) * C + c];
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let c = gid.x;
+	let k = gid.y;
+	let side = gid.z;
+	if (p.channels == 0u || p.channels > ${MAX_WG_DIM * 64}u || p.numTokens == 0u || p.numTokens > 8u) { return; }
+	if (c >= p.channels || k >= p.numTokens || side > 1u || Meta[8] != p.numTokens) { return; }
+	let C = p.channels;
+	let need = p.numTokens * C;
+	let xLen = arrayLength(&X);
+	let outLen = arrayLength(&Out);
+	if (p.inVOffF32 < need || p.inVOffF32 > xLen || xLen - p.inVOffF32 < need) { return; }
+	if (p.outVOffF32 < need || p.outVOffF32 > outLen || outLen - p.outVOffF32 < need) { return; }
+	if (arrayLength(&WK) < C || arrayLength(&WV) < C || arrayLength(&StateK) < 3u * C || arrayLength(&StateV) < 3u * C) { return; }
+	let word = Meta[k];
+	var s0: f32; var s1: f32; var s2: f32; var x: f32; var wp: vec2<u32>;
+	var outOff: u32;
+	if (side == 0u) {
+		s0 = readTapK(word & 15u, c, C, p.numTokens);
+		s1 = readTapK((word >> 4u) & 15u, c, C, p.numTokens);
+		s2 = readTapK((word >> 8u) & 15u, c, C, p.numTokens);
+		x = X[k * C + c];
+		wp = WK[c];
+		outOff = k * C + c;
+	} else {
+		s0 = readTapV(word & 15u, c, C, p.numTokens, p.inVOffF32);
+		s1 = readTapV((word >> 4u) & 15u, c, C, p.numTokens, p.inVOffF32);
+		s2 = readTapV((word >> 8u) & 15u, c, C, p.numTokens, p.inVOffF32);
+		x = X[p.inVOffF32 + k * C + c];
+		wp = WV[c];
+		outOff = p.outVOffF32 + k * C + c;
+	}
+	let w0 = bitcast<f32>(wp.x << 16u);
+	let w1 = bitcast<f32>(wp.x & 0xffff0000u);
+	let w2 = bitcast<f32>(wp.y << 16u);
+	let w3 = bitcast<f32>(wp.y & 0xffff0000u);
+	let conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
+	Out[outOff] = (conv + x) * INV_SCALE;
+}`;
+
+/**
  * 3c. Non-destructive W <= 8 Tree Global Dynamic Short-Conv (layers 5/11/17/23).
  *     Matches SPEC_SCONV_DYNAMIC_FWD_WGSL arithmetic using packed Meta[9] ancestor taps.
  *     Storage buffers: 6. Dispatch: (ceil(C / 64), width, 1).
@@ -795,6 +1498,7 @@ fn main() {
 	var count = 0u;
 	loop {
 		let next = TargetNext[row];
+		let turnEnd = p.numChunks >> 9u;
 		AcceptState[6u + count] = next;
 		count += 1u;
 		var child = p.width;
@@ -804,7 +1508,7 @@ fn main() {
 				break;
 			}
 		}
-		if (child == p.width) {
+		if (child == p.width || (turnEnd != 0u && next == turnEnd)) {
 			AcceptState[1] = row;
 			AcceptState[2] = count;
 			AcceptState[3] = next;
@@ -844,13 +1548,14 @@ ${TREE_CANONICAL_CHILD_META_WGSL}
 fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
 	let tid = lid.x;
 	var negativeInfinityBits = 0xff800000u;
-	let chunksOk = p.numChunks > 0u && p.numChunks <= 256u;
+	let numChunks = p.numChunks & 511u;
+	let chunksOk = numChunks > 0u && numChunks <= 256u;
 	let widthOk = p.width > 0u && p.width <= 8u;
-	let lenOk = chunksOk && widthOk && p.width <= min(arrayLength(&ChunkVal), arrayLength(&ChunkIdx)) / p.numChunks;
+	let lenOk = chunksOk && widthOk && p.width <= min(arrayLength(&ChunkVal), arrayLength(&ChunkIdx)) / numChunks;
 	let safeW = select(0u, p.width, lenOk);
 	for (var k = 0u; k < safeW; k++) {
-		if (tid < p.numChunks) {
-			let at = k * p.numChunks + tid;
+		if (tid < numChunks) {
+			let at = k * numChunks + tid;
 			shVal[tid] = ChunkVal[at];
 			shIdx[tid] = ChunkIdx[at];
 		} else {
@@ -890,6 +1595,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
 		var count = 0u;
 		loop {
 			let next = shTok[row];
+			let turnEnd = p.numChunks >> 9u;
 			AcceptState[6u + count] = next;
 			count += 1u;
 			var child = p.width;
@@ -899,7 +1605,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
 					break;
 				}
 			}
-			if (child == p.width) {
+			if (child == p.width || (turnEnd != 0u && next == turnEnd)) {
 				AcceptState[1] = row;
 				AcceptState[2] = count;
 				AcceptState[3] = next;
@@ -974,6 +1680,121 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 	State[stBase + c] = n0;
 	State[stBase + C + c] = n1;
 	State[stBase + 2u * C + c] = n2;
+}`;
+
+/**
+ * 5a-quad. Pure-WebGPU-1.0 4-Way Batched Tree Short-Conv State Commit (0-ULP identical to 4x SPEC_TREE_SCONV_COMMIT_WGSL).
+ *          Commits up to 4 independent short-conv state buffers (State0..State3) from one shared stage buffer X
+ *          at per-slot f32 offsets xBase0..xBase3 in a single dispatch, cutting 192 per-visit commits to 48.
+ *          Atomic strict no-op if AcceptState[0] != width, Meta[8] != width, winner >= width, any active slot's
+ *          xBase/X/State is out of bounds, or a non-state tap exceeds width. Callers must ensure active State0..3
+ *          buffers are pairwise distinct.
+ *          Storage buffers: 7 (<= 8 WebGPU 1.0 minimum). Dispatch: (ceil(C / 64), count, 1), @workgroup_size(64).
+ */
+export const SPEC_TREE_SCONV_COMMIT_QUAD_WGSL = /* wgsl */ `
+struct TreeSconvCommitQuadParams {
+	width: u32,
+	channels: u32,
+	stageRows: u32,
+	count: u32,
+	xBase0: u32,
+	xBase1: u32,
+	xBase2: u32,
+	xBase3: u32,
+}
+@group(0) @binding(0) var<uniform> p: TreeSconvCommitQuadParams;
+@group(0) @binding(1) var<storage, read> AcceptState: array<u32, 16>;
+@group(0) @binding(2) var<storage, read> Meta: array<u32, 9>;
+@group(0) @binding(3) var<storage, read> X: array<f32>;
+@group(0) @binding(4) var<storage, read_write> State0: array<f32>;
+@group(0) @binding(5) var<storage, read_write> State1: array<f32>;
+@group(0) @binding(6) var<storage, read_write> State2: array<f32>;
+@group(0) @binding(7) var<storage, read_write> State3: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let c = gid.x;
+	let slot = gid.y;
+	if (c >= p.channels || slot >= p.count || p.channels == 0u || p.count == 0u || p.count > 4u || p.width == 0u || p.width > 8u) { return; }
+	if (AcceptState[0] != p.width || Meta[8] != p.width) { return; }
+	let winner = AcceptState[1];
+	if (winner >= p.width) { return; }
+	let stageRows = select(p.width, p.stageRows, p.stageRows != 0u);
+	if (stageRows < p.width || stageRows > 8u) { return; }
+
+	let C = p.channels;
+	let xLen = arrayLength(&X);
+	if (p.xBase0 > xLen || stageRows > (xLen - p.xBase0) / C || 3u > arrayLength(&State0) / C) { return; }
+	if (p.count > 1u && (p.xBase1 > xLen || stageRows > (xLen - p.xBase1) / C || 3u > arrayLength(&State1) / C)) { return; }
+	if (p.count > 2u && (p.xBase2 > xLen || stageRows > (xLen - p.xBase2) / C || 3u > arrayLength(&State2) / C)) { return; }
+	if (p.count > 3u && (p.xBase3 > xLen || stageRows > (xLen - p.xBase3) / C || 3u > arrayLength(&State3) / C)) { return; }
+
+	let taps = Meta[winner];
+	let t1 = (taps >> 4u) & 15u;
+	let t2 = (taps >> 8u) & 15u;
+	if ((t1 < 8u && t1 >= p.width) || (t2 < 8u && t2 >= p.width)) { return; }
+
+	var xBase = p.xBase0;
+	var old0: f32 = 0.0;
+	var old1: f32 = 0.0;
+	var old2: f32 = 0.0;
+	if (slot == 0u) {
+		old0 = State0[c];
+		old1 = State0[C + c];
+		old2 = State0[2u * C + c];
+	} else if (slot == 1u) {
+		xBase = p.xBase1;
+		old0 = State1[c];
+		old1 = State1[C + c];
+		old2 = State1[2u * C + c];
+	} else if (slot == 2u) {
+		xBase = p.xBase2;
+		old0 = State2[c];
+		old1 = State2[C + c];
+		old2 = State2[2u * C + c];
+	} else {
+		xBase = p.xBase3;
+		old0 = State3[c];
+		old1 = State3[C + c];
+		old2 = State3[2u * C + c];
+	}
+
+	var n0 = old0;
+	if (t1 < 8u) {
+		n0 = X[xBase + t1 * C + c];
+	} else if (t1 == 9u) {
+		n0 = old1;
+	} else if (t1 == 10u) {
+		n0 = old2;
+	}
+
+	var n1 = old0;
+	if (t2 < 8u) {
+		n1 = X[xBase + t2 * C + c];
+	} else if (t2 == 9u) {
+		n1 = old1;
+	} else if (t2 == 10u) {
+		n1 = old2;
+	}
+
+	let n2 = X[xBase + winner * C + c];
+	if (slot == 0u) {
+		State0[c] = n0;
+		State0[C + c] = n1;
+		State0[2u * C + c] = n2;
+	} else if (slot == 1u) {
+		State1[c] = n0;
+		State1[C + c] = n1;
+		State1[2u * C + c] = n2;
+	} else if (slot == 2u) {
+		State2[c] = n0;
+		State2[C + c] = n1;
+		State2[2u * C + c] = n2;
+	} else {
+		State3[c] = n0;
+		State3[C + c] = n1;
+		State3[2u * C + c] = n2;
+	}
 }`;
 
 /**
@@ -1102,12 +1923,16 @@ export interface DFlashTreePipelines {
 	sconvStaticFwd: GPUComputePipeline;
 	sconvStaticFwdAdd: GPUComputePipeline;
 	sconvStaticKvFwd: GPUComputePipeline;
+	sconvStaticKvPairFwd: GPUComputePipeline;
 	sconvDynamicFwd: GPUComputePipeline;
 	chooseBranch: GPUComputePipeline;
 	argmaxChooseBranch: GPUComputePipeline;
 	sconvCommit: GPUComputePipeline;
+	sconvCommitQuad: GPUComputePipeline;
 	kvCommitF16: GPUComputePipeline;
 	kv35Commit: GPUComputePipeline;
+	/** Lazily compiled opt-in adaptive tree builder (`DF2_TREE_BUILD_ADAPTIVE_SG32_WGSL` or `DF2_TREE_BUILD_ADAPTIVE_WGSL`). */
+	buildTreeAdaptive(): GPUComputePipeline;
 }
 
 export function createDFlashTreePipelines(device: GPUDevice): DFlashTreePipelines {
@@ -1117,16 +1942,25 @@ export function createDFlashTreePipelines(device: GPUDevice): DFlashTreePipeline
 			layout: "auto",
 			compute: { module: device.createShaderModule({ label, code }), entryPoint: "main" },
 		});
+	const useSg32Build = df2TreeBuildSg32Supported(device);
+	let adaptivePipe: GPUComputePipeline | null = null;
 	return {
-		buildTree: mk("df2_tree_build", DF2_TREE_BUILD_WGSL),
+		buildTree: mk(useSg32Build ? "df2_tree_build_sg32" : "df2_tree_build", useSg32Build ? DF2_TREE_BUILD_SG32_WGSL : DF2_TREE_BUILD_WGSL),
+		buildTreeAdaptive: () =>
+			(adaptivePipe ??= mk(
+				useSg32Build ? "df2_tree_build_adaptive_sg32" : "df2_tree_build_adaptive",
+				useSg32Build ? DF2_TREE_BUILD_ADAPTIVE_SG32_WGSL : DF2_TREE_BUILD_ADAPTIVE_WGSL,
+			)),
 		buildMeta: mk("df2_tree_meta", DF2_TREE_META_WGSL),
 		sconvStaticFwd: mk("spec_tree_sconv_static_fwd", SPEC_TREE_SCONV_STATIC_FWD_WGSL),
 		sconvStaticFwdAdd: mk("spec_tree_sconv_static_fwd_add", SPEC_TREE_SCONV_STATIC_FWD_ADD_WGSL),
 		sconvStaticKvFwd: mk("spec_tree_sconv_static_kv_fwd", SPEC_TREE_SCONV_STATIC_KV_FWD_WGSL),
+		sconvStaticKvPairFwd: mk("spec_tree_sconv_static_kv_pair_fwd", SPEC_TREE_SCONV_STATIC_KV_PAIR_FWD_WGSL),
 		sconvDynamicFwd: mk("spec_tree_sconv_dynamic_fwd", SPEC_TREE_SCONV_DYNAMIC_FWD_WGSL),
 		chooseBranch: mk("spec_tree_choose", SPEC_TREE_CHOOSE_WGSL),
 		argmaxChooseBranch: mk("spec_tree_argmax_choose", SPEC_TREE_ARGMAX_CHOOSE_WGSL),
 		sconvCommit: mk("spec_tree_sconv_commit", SPEC_TREE_SCONV_COMMIT_WGSL),
+		sconvCommitQuad: mk("spec_tree_sconv_commit_quad", SPEC_TREE_SCONV_COMMIT_QUAD_WGSL),
 		kvCommitF16: mk("spec_tree_kv_commit_f16", SPEC_TREE_KV_COMMIT_F16_WGSL),
 		kv35Commit: mk("spec_tree_kv35_commit", SPEC_TREE_KV35_COMMIT_WGSL),
 	};
@@ -1176,12 +2010,11 @@ export interface DFlashTreeBuildResult {
 	meta: Uint32Array;
 }
 
-/** CPU reference matching DF2_TREE_BUILD_WGSL (best-first max-heap + optional logistic calibration + noisy-OR prompt-copy merge). */
-export function buildDFlashTreeCpu(
+function buildDFlashTreeCoreCpu(
 	scores: ArrayLike<number>,
 	candIds: ArrayLike<number>,
 	opts: DFlashTreeBuildOptions & { copyIds?: ArrayLike<number> },
-): DFlashTreeBuildResult {
+): DFlashTreeBuildResult & { nodeLogP: Float32Array } {
 	const tokens = new Uint32Array(DFLASH_TREE_MAX_WIDTH);
 	const parents = new Uint32Array(DFLASH_TREE_MAX_WIDTH).fill(DFLASH_TREE_ROOT_PARENT);
 	const meta = new Uint32Array(DFLASH_TREE_META_U32S);
@@ -1199,19 +2032,19 @@ export function buildDFlashTreeCpu(
 		!Number.isInteger(copyLen) || copyLen < 0 || copyLen > DFLASH_TREE_MAX_DRAFT_DEPTH ||
 		!Number.isInteger(vocab) || vocab < 1 || vocab > MAX_U32 || !Number.isInteger(opts.anchor) || opts.anchor < 0 || opts.anchor >= vocab
 	) {
-		return { width: 0, tokens, parents, meta };
+		return { width: 0, tokens, parents, meta, nodeLogP: new Float32Array(DFLASH_TREE_MAX_WIDTH) };
 	}
 	if (scores.length < opts.numDraft * 256 || candIds.length < opts.numDraft * 16 ||
 		(useCopy && (opts.copyIds?.length ?? 0) < copyLen)) {
-		return { width: 0, tokens, parents, meta };
+		return { width: 0, tokens, parents, meta, nodeLogP: new Float32Array(DFLASH_TREE_MAX_WIDTH) };
 	}
 	const copyLogProb = Math.fround(Math.log(copyRate));
 	if (!Number.isFinite(slope) || !Number.isFinite(copyLogProb) || copyRate <= 0 || copyRate >= 1 ||
 		intercepts.length < DFLASH_TREE_MAX_DRAFT_DEPTH) {
-		return { width: 0, tokens, parents, meta };
+		return { width: 0, tokens, parents, meta, nodeLogP: new Float32Array(DFLASH_TREE_MAX_WIDTH) };
 	}
 	for (let i = 0; i < DFLASH_TREE_MAX_DRAFT_DEPTH; i++) {
-		if (!Number.isFinite(Math.fround(intercepts[i]!))) return { width: 0, tokens, parents, meta };
+		if (!Number.isFinite(Math.fround(intercepts[i]!))) return { width: 0, tokens, parents, meta, nodeLogP: new Float32Array(DFLASH_TREE_MAX_WIDTH) };
 	}
 
 	const calLogP = (q: number, level: number): number => {
@@ -1385,7 +2218,100 @@ export function buildDFlashTreeCpu(
 
 	const packed = packDFlashTreeMetaCpu(parents, outW);
 	meta.set(packed);
-	return { width: outW, tokens, parents, meta };
+	return { width: outW, tokens, parents, meta, nodeLogP };
+}
+
+/** CPU reference matching DF2_TREE_BUILD_WGSL (best-first max-heap + optional logistic calibration + noisy-OR prompt-copy merge). */
+export function buildDFlashTreeCpu(
+	scores: ArrayLike<number>,
+	candIds: ArrayLike<number>,
+	opts: DFlashTreeBuildOptions & { copyIds?: ArrayLike<number> },
+): DFlashTreeBuildResult {
+	const { width, tokens, parents, meta } = buildDFlashTreeCoreCpu(scores, candIds, opts);
+	return { width, tokens, parents, meta };
+}
+
+/**
+ * Pure CPU reference for the adaptive prefix truncation rule in `DF2_TREE_BUILD_ADAPTIVE_WGSL`:
+ * chooses `w* = argmax_{w in [minAdaptiveWidth..outW]} E[acc(w)] / costMs[w - 1]` in f32 arithmetic.
+ * Returns `0` (fail closed) on invalid inputs or non-finite rate/accumulator.
+ */
+export function selectAdaptiveTreeWidthCpu(
+	nodeLogP: ArrayLike<number>,
+	outW: number,
+	costMs: ArrayLike<number>,
+	minAdaptiveWidth: number,
+	probBeta = 1.0,
+	probAlpha = 1.0,
+): number {
+	if (!Number.isInteger(outW) || outW < 1 || outW > DFLASH_TREE_MAX_WIDTH) return 0;
+	if (!Number.isInteger(minAdaptiveWidth) || minAdaptiveWidth < 0 || minAdaptiveWidth > DFLASH_TREE_MAX_WIDTH) return 0;
+	if (!adaptiveValueOk(probBeta, false) || !adaptiveValueOk(probAlpha, true)) return 0;
+	if (adaptiveCostError(costMs, outW, minAdaptiveWidth)) return 0;
+	const beta = Math.fround(probBeta);
+	const alpha = Math.fround(probAlpha);
+	if (minAdaptiveWidth === 0 || outW < minAdaptiveWidth) return outW;
+	if (nodeLogP.length < outW) return 0;
+	let expAcc = 1.0;
+	let bestW = minAdaptiveWidth;
+	let bestRate = -1.0;
+	for (let w = 1; w <= outW; w++) {
+		if (w > 1) {
+			const lp = Math.fround(nodeLogP[w - 1]!);
+			if (!Number.isFinite(lp)) return 0;
+			const scaledLogP = Math.min(0.0, Math.max(-88.0, Math.fround(lp * beta)));
+			expAcc = Math.fround(expAcc + Math.fround(alpha * Math.fround(Math.exp(scaledLogP))));
+			if (!Number.isFinite(expAcc)) return 0;
+		}
+		if (w >= minAdaptiveWidth) {
+			const c = Math.fround(costMs[w - 1]!);
+			const rate = Math.fround(expAcc / c);
+			if (!Number.isFinite(rate)) return 0;
+			if (rate > bestRate) {
+				bestRate = rate;
+				bestW = w;
+			}
+		}
+	}
+	return bestW;
+}
+
+/** CPU reference matching `DF2_TREE_BUILD_ADAPTIVE_WGSL` (including fail-closed validation and tail clearing). */
+export function buildDFlashTreeAdaptiveCpu(
+	scores: ArrayLike<number>,
+	candIds: ArrayLike<number>,
+	opts: DFlashTreeAdaptiveBuildOptions & { copyIds?: ArrayLike<number> },
+): DFlashTreeBuildResult {
+	const empty = (): DFlashTreeBuildResult => ({
+		width: 0,
+		tokens: new Uint32Array(DFLASH_TREE_MAX_WIDTH),
+		parents: new Uint32Array(DFLASH_TREE_MAX_WIDTH).fill(DFLASH_TREE_ROOT_PARENT),
+		meta: new Uint32Array(DFLASH_TREE_META_U32S),
+	});
+	const minAdaptiveWidth = opts.minAdaptiveWidth ?? 0;
+	const probBeta = opts.probBeta ?? 1.0;
+	const probAlpha = opts.probAlpha ?? 1.0;
+	if (
+		!Number.isInteger(opts.width) || opts.width < 1 || opts.width > DFLASH_TREE_MAX_WIDTH ||
+		!Number.isInteger(minAdaptiveWidth) || minAdaptiveWidth < 0 || minAdaptiveWidth > opts.width ||
+		!adaptiveValueOk(probBeta, false) || !adaptiveValueOk(probAlpha, true)
+	) {
+		return empty();
+	}
+	if (adaptiveCostError(opts.costMs, opts.width, minAdaptiveWidth)) return empty();
+	const core = buildDFlashTreeCoreCpu(scores, candIds, opts);
+	if (core.width === 0) return empty();
+	if (minAdaptiveWidth === 0 || core.width < minAdaptiveWidth) {
+		return { width: core.width, tokens: core.tokens, parents: core.parents, meta: core.meta };
+	}
+	const bestW = selectAdaptiveTreeWidthCpu(core.nodeLogP, core.width, opts.costMs!, minAdaptiveWidth, probBeta, probAlpha);
+	if (bestW === 0) return empty();
+	if (bestW < core.width) {
+		core.tokens.fill(0, bestW);
+		core.parents.fill(DFLASH_TREE_ROOT_PARENT, bestW);
+		core.meta.set(packDFlashTreeMetaCpu(core.parents, bestW));
+	}
+	return { width: bestW, tokens: core.tokens, parents: core.parents, meta: core.meta };
 }
 
 export interface DFlashTreeChooseResult {
@@ -1408,11 +2334,13 @@ export function chooseDFlashTreeBranchCpu(
 	width: number,
 	prevSeqPos: number,
 	vocab = SPEC_VOCAB_VALID,
+	turnEndTokenId = 0,
 ): DFlashTreeChooseResult | null {
 	if (
 		!Number.isInteger(width) || width < 1 || width > DFLASH_TREE_MAX_WIDTH ||
 		!Number.isInteger(prevSeqPos) || prevSeqPos < 0 || prevSeqPos > MAX_U32 - DFLASH_TREE_MAX_WIDTH ||
 		!Number.isInteger(vocab) || vocab < 1 || vocab > MAX_U32 ||
+		!Number.isInteger(turnEndTokenId) || turnEndTokenId < 0 || turnEndTokenId >= vocab || turnEndTokenId > 0x7fffff ||
 		meta.length < DFLASH_TREE_META_U32S || meta[8] !== width ||
 		(parents[0] !== -1 && parents[0] !== DFLASH_TREE_ROOT_PARENT)
 	) {
@@ -1446,7 +2374,7 @@ export function chooseDFlashTreeBranchCpu(
 				break;
 			}
 		}
-		if (child < 0) {
+		if (child < 0 || (turnEndTokenId !== 0 && next === turnEndTokenId)) {
 			return {
 				completedWidth: width,
 				winnerRow: row,

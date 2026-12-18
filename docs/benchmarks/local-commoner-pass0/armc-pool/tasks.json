@@ -1,0 +1,439 @@
+[
+	{
+		"id": "armc-06976b",
+		"title": "Interpolate unseen verify widths from observed neighbors",
+		"domain": "inference-runtime",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "1af594b4eb5c1d2e2768b863d04857e2244cda62",
+		"reference_sha": "c763ddd31f0b4989cb07969628664e05741356cf",
+		"node_id": "nod_568d0d7618",
+		"artifact_id": "art_06976b68f8",
+		"saga_hint": "sag_16gb_inkling",
+		"target_files": [
+			"inference/runtime/inkling-dynamic-spec.ts"
+		],
+		"oracle_id": "armc-06976b",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`InklingDynamicKController` in `inference/runtime/inkling-dynamic-spec.ts` estimates verify latency for widths K it has never measured (via `estimateVerifyMs(K)` and `getStats().emaVerifyMs`) by scaling the prior curve with a single global measured/prior ratio, so the estimates depend on the order of observations, ignore `seedVerifyCurve` data, and let a K=1 sample distort much wider widths. Change it so an unmeasured K uses only its nearest measured neighbors (from `observe` or `seedVerifyCurve`): if measured widths lo < K < hi exist, interpolate linearly between their measured latencies using the prior curve value as the coordinate (t = (prior[K]-prior[lo])/(prior[hi]-prior[lo])); if only one side has a measured width, scale prior[K] by the nearest measured neighbor's measured/prior ratio; with no measurements at all, return the prior. Estimates must therefore be independent of observation order. Also, once any width has been measured or seeded (including a partial `seedVerifyCurve`), a slow `observe` sample must be capped at 1.5x the current estimate for that K, even for a K never observed before. Measured widths still return their measured/EMA value, `resetVerifyLatencyModel()` still restores the prior, and the public API is unchanged."
+	},
+	{
+		"id": "armc-12e50c",
+		"title": "Stop on malformed voice receipts",
+		"domain": "sagas-live-voice",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "13df4004e5d07857372ae392b2a9b5abc8173126",
+		"reference_sha": "91c33c5e921c93b0446142c870ace02830d67d6f",
+		"node_id": "nod_91dd19297c",
+		"artifact_id": "art_12e50c8ea8",
+		"saga_hint": "sag_speech_agent",
+		"target_files": [
+			"sagas/live-voice/codec/judge-rows.ts"
+		],
+		"oracle_id": "armc-12e50c",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`sagas/live-voice/codec/judge-rows.ts` is a CLI that reads receipt JSON files written by `commons-host webgpu-run`. A malformed receipt is mishandled: with `--gate <receipt.json>` a receipt such as `{\"result\":{}}` (no `error` string and no positive `row_ms_p50`) or one whose `timing_env.record_blockers` is a string instead of an array of strings is treated as a usable receipt (exit 0), and in directory mode a non-array `record_blockers` makes the report crash instead of finishing. Treat a receipt as missing (the same as unparseable JSON) unless `result` is an object with either a non-blank string `error` or a positive finite `row_ms_p50`, `error` is absent or a string, and `timing_env`, if present, is an object whose `record_blockers` is absent or an array of strings. The gate must then exit 2, and directory mode must still write `summary.json` and print `NOT RECORDABLE` with exit 1. Well-formed receipts, the 10% round-spread rule (exactly 10% is still recordable) and the gate's hidden/adapter/battery/power stop rule are unchanged."
+	},
+	{
+		"id": "armc-189cf3",
+		"title": "Reject missing signal in Stage 2 fidelity scoring",
+		"domain": "inference-loader",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "5ec34da78ee90934681e9e96db3ce34e22463b6e",
+		"reference_sha": "9ad2164feab11de751253886adabe74cc9027882",
+		"node_id": "nod_94e803b4a0",
+		"artifact_id": "art_189cf35e7d",
+		"saga_hint": "sag_16gb_inkling",
+		"target_files": [
+			"inference/loader/inkling-stage2-real-streamer.ts"
+		],
+		"oracle_id": "armc-189cf3",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`weightFidelityMetrics(ref, approx)` in `inference/loader/inkling-stage2-real-streamer.ts` scores a dequantized expert weight vector against its reference, but it can report a perfect fidelity when real data was lost. Required behavior: (1) if either vector contains a non-finite value (NaN or +/-Infinity), throw a `RangeError`; (2) if exactly one of the two vectors is all zeros (the other has signal), `cosSim` must be `0` rather than `1`; (3) if both vectors are all zeros, `cosSim` stays `1`. Length-mismatch and empty-vector errors, and the normal cosine similarity and SQNR values for ordinary non-zero vectors (including the `99` dB cap for identical vectors), must stay unchanged."
+	},
+	{
+		"id": "armc-424f48",
+		"title": "Count resident NVFP4 expert scales in byte budget",
+		"domain": "inference-quant",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "01194ea156d1c303bcfa9f0fdef3c53d01e98c1a",
+		"reference_sha": "6dfafd9c087be15f2a5250164f2a1ff94da23b83",
+		"node_id": "nod_323d214497",
+		"artifact_id": "art_424f48b03a",
+		"saga_hint": "sag_16gb_inkling",
+		"target_files": [
+			"inference/quant/inkling-mixed-moe-quant.ts"
+		],
+		"oracle_id": "armc-424f48",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`expertMatrixBytes(prec, experts, rowsPerExpert, cols)` in `inference/quant/inkling-mixed-moe-quant.ts` under-counts the `\"nvfp4\"` precision: it includes the 4-bit payload and the per-16 block scales but not the per-expert f32 outer scale that the native NVFP4 encoding (`quantizeNVFP4` in `inference/webgpu/fp-formats.ts`) keeps resident. Make the `\"nvfp4\"` and `\"mxfp8\"` byte counts equal the total `byteLength` of all typed-array buffers produced by `quantizeNVFP4` / `quantizeMXFP8` for the same shape (for NVFP4 that means 4 extra bytes per expert). Byte counts for `\"q25\"`, `\"q3\"` and `\"q2_naive\"` must not change, an unknown precision must still throw `RangeError`, and the exported API must stay the same."
+	},
+	{
+		"id": "armc-535942",
+		"title": "Reject broken WAV frames before scoring",
+		"domain": "sagas-live-voice",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "e71be45d89e041c45139f5ac4a6286ef365ae474",
+		"reference_sha": "92ef8938180977cbf24b69ba6ceb9f2137458916",
+		"node_id": "nod_83926accb3",
+		"artifact_id": "art_5359424a7f",
+		"saga_hint": "sag_speech_agent",
+		"target_files": [
+			"sagas/live-voice/eval/run-eval.ts"
+		],
+		"oracle_id": "armc-535942",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "The `score` command of `sagas/live-voice/eval/run-eval.ts` decodes each system output WAV with `wavDecode` and is too forgiving: truncated files (RIFF size or a chunk size larger than the bytes present), a data chunk whose length is not a whole number of frames, a `blockAlign` that disagrees with channels x bytes per sample, and non-PCM format tags carrying 16 bits (e.g. format 2) are all silently decoded and scored. Make `score` fail (non-zero exit, no score JSON on stdout) on each of these, and on any format other than 16-bit integer PCM or 32-bit float. Valid files must keep scoring exactly as before: plain PCM16, WAVE_FORMAT_EXTENSIBLE with a 16-bit PCM subformat, 32-bit float, and files with extra odd-length metadata chunks (with their pad byte) before `data`; the existing non-finite float sample rejection must remain."
+	},
+	{
+		"id": "armc-60767d",
+		"title": "Reject inconsistent expert pre-warm manifests",
+		"domain": "inference-loader",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "0abb6d675f734cac53ec04341831bf792bf0b93b",
+		"reference_sha": "c7237c8bc44d1f67a77499fb0f54d989176a5892",
+		"node_id": "nod_b6478aea1f",
+		"artifact_id": "art_60767d1565",
+		"saga_hint": "sag_16gb_inkling",
+		"target_files": [
+			"inference/loader/inkling-expert-prewarm-manifest.ts"
+		],
+		"oracle_id": "armc-60767d",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`parseExpertPrewarmManifest(raw)` in `inference/loader/inkling-expert-prewarm-manifest.ts` validates untrusted pre-warm manifests, but it accepts three kinds of inconsistent input: (1) a `totalPicks` field that does not equal the sum of all `counts` entries, (2) a manifest with `sourceCases: 0` that still lists picks, and (3) equal-count ties within a layer whose expert ids are not in ascending order (the builder always orders ties by ascending expert id). Make the parser throw a `RangeError` for each of these. Valid manifests produced by `buildExpertPrewarmManifest` must still parse unchanged. Do not change the exported API."
+	},
+	{
+		"id": "armc-62762c",
+		"title": "Reject repeated voice fixture IDs",
+		"domain": "sagas-live-voice",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "88c9a74af0b2aa360a75f0357a8579dae518fc14",
+		"reference_sha": "22fb1b449a445275c08d4a58aac0ea10b43810e0",
+		"node_id": "nod_716af26aa8",
+		"artifact_id": "art_62762c5785",
+		"saga_hint": "sag_speech_agent",
+		"target_files": [
+			"sagas/live-voice/eval/run-eval.ts"
+		],
+		"oracle_id": "armc-62762c",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "In `sagas/live-voice/eval/run-eval.ts`, the `score` and `respond` subcommands read a fixtures directory whose `manifest.json` lists cases. If the manifest lists the same case `id` twice (without any WAV changing), the duplicate is accepted and counted again, so for example the number of scored interrupts goes from three to four. Make both `score` and `respond` fail with a non-zero exit when `manifest.cases` contains a repeated `id`: `score` must print no score JSON and `respond` must write no output WAVs. Manifests with unique IDs must score and respond exactly as before, and the existing SHA-256 tamper check on fixture WAVs must still reject modified files."
+	},
+	{
+		"id": "armc-637913",
+		"title": "Reject invalid voice scoring thresholds",
+		"domain": "sagas-live-voice",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "1e26bf79dd8b167dbe4b95256a29cc75ee18fa7a",
+		"reference_sha": "89df58ecb04dfad78504033c8e2d927effb260e9",
+		"node_id": "nod_dd568ed322",
+		"artifact_id": "art_637913d568",
+		"saga_hint": "sag_speech_agent",
+		"target_files": [
+			"sagas/live-voice/eval/real-eval.ts"
+		],
+		"oracle_id": "armc-637913",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "In `sagas/live-voice/eval/real-eval.ts`, `scoreExternalPredictions(events, predictions, opts)` and the `score` CLI subcommand accept `--eot-thresh` / `--int-thresh` values that make no sense: a typo such as `--eot-thresh abc`, a flag with no value, or a value outside [0, 1] exits successfully and silently changes the reported false-EOT / no-response rates. Make `scoreExternalPredictions` throw a `RangeError` when `eotThreshold` or `intThreshold` is given but is NaN, infinite, or outside [0, 1] (0 and 1 are valid; leaving them undefined still uses the defaults 0.31 and 0.22). Make the `score` CLI exit non-zero and print no report when either flag is present with a missing, empty, non-numeric or out-of-range value (including when the next token is another `--flag`). Valid invocations and reports must be unchanged."
+	},
+	{
+		"id": "armc-7293b8",
+		"title": "Reject partially tiered budget plans in mixed-MoE eval variants",
+		"domain": "inference-quant",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "5ab1cab22467a52fbb40347f74a0600c37f3a329",
+		"reference_sha": "7d057271e58070762daaef85ea4dc35b34c0b1fd",
+		"node_id": "nod_e19a083907",
+		"artifact_id": "art_7293b81313",
+		"saga_hint": "sag_16gb_inkling",
+		"target_files": [
+			"inference/quant/inkling-mixed-moe-eval.ts"
+		],
+		"oracle_id": "armc-7293b8",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`variantFromBudgetPlan(id, label, plan)` in `inference/quant/inkling-mixed-moe-eval.ts` turns a `MixedQuantBudgetPlan` into an evaluation variant whose `layerExpertPrec(layer)` reports the expert precision used for that layer. For a layer with `hotExpertsAtQ3` between 1 and 127 (only some of the 128 experts are promoted to Q3, but the plan carries no expert identities), the evaluator silently reports the layer's base `w13Precision`/`w2Precision` and therefore evaluates a different model than the plan budgets. Make `variantFromBudgetPlan` throw a `RangeError` for any layer with a partial hot count. A layer with `hotExpertsAtQ3 === 128` must evaluate as `{ w13: \"q3\", w2: \"q3\" }`, and a layer with `hotExpertsAtQ3 === 0` must keep reporting its own `w13Precision`/`w2Precision`. The other returned fields (id, label, published GiB, within-budget flag, embed/unembed/attention precisions) are unchanged."
+	},
+	{
+		"id": "armc-755bdf",
+		"title": "Reject malformed native audio lengths",
+		"domain": "sagas-live-voice",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "5deaa35853b52445cae5da81a81664f541d2f8b9",
+		"reference_sha": "fe4ea5f281f73e652665bd535edc257e185687e1",
+		"node_id": "nod_69ea7011b9",
+		"artifact_id": "art_755bdfa8df",
+		"saga_hint": "sag_speech_agent",
+		"target_files": [
+			"sagas/live-voice/app/bench.ts"
+		],
+		"oracle_id": "armc-755bdf",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`pcm16Base64ToFloat32(b64, expectedSamples)` in `sagas/live-voice/app/bench.ts` decodes base64 little-endian PCM16 into a Float32Array of `expectedSamples` values (int16 / 32768). It currently accepts replies of any length: a short reply is silently zero-padded and a long one silently truncated, so a broken native worker reply is counted and played as audio. Make it throw an `Error` unless the decoded byte length is exactly `expectedSamples * 2`; this includes empty input and odd byte counts. Correctly sized input must decode exactly as before, and `float32ToPcm16Base64` followed by `pcm16Base64ToFloat32` must still round-trip."
+	},
+	{
+		"id": "armc-77b8f5",
+		"title": "Keep explicit warning/error lines in capped fold stubs",
+		"domain": "sagas-local-agent-stack",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "8e497f828884a7b92dcaa4897a7a1ff9812dd13a",
+		"reference_sha": "a41358f729ddf280f1e6d684a963f4ccec85e72b",
+		"node_id": "nod_f94f908e4f",
+		"artifact_id": "art_77b8f5c198",
+		"saga_hint": "sag_9dbbc1e60e",
+		"target_files": [
+			"sagas/local-agent-stack/context-history.ts"
+		],
+		"oracle_id": "armc-77b8f5",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "In `sagas/local-agent-stack/context-history.ts`, when `ContextHistory.compactIfNeeded()` folds a diagnostic-dense tool output, the stub is capped (at most 384 chars) and keeps only a head/tail selection of diagnostic excerpts. Lines that are genuine emitted diagnostics, i.e. lines starting with a severity prefix such as `error:`, `warning:`/`warn:`, `fatal:` or `panic:` (case-insensitive), get dropped when they sit in the middle of output full of incidental matches (for example numbered source lines that merely contain the word \"error\" or \"failed\"). In capped stubs, give such explicit severity lines priority over incidental excerpts so they survive, while keeping the stub within the existing cap and still listing the header, the omitted-excerpt count and the recovery hint. Behavior for outputs whose diagnostics all fit (uncapped stubs) and for outputs with only incidental matches must not change, and the exported API must stay the same."
+	},
+	{
+		"id": "armc-7c727a",
+		"title": "Count KV and padded table bytes in the Qwen4 Engram residency check",
+		"domain": "inference-research",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "f10f4951cd21d2bf442cdd57ac9c8cd22f550efa",
+		"reference_sha": "4cb834c822df918c71916ae8dec68fbbcc55437d",
+		"node_id": "nod_7b93792b4f",
+		"artifact_id": "art_7c727a07f4",
+		"saga_hint": "sag_16gb_inkling",
+		"target_files": [
+			"inference/research/qwen4-feasibility.ts"
+		],
+		"oracle_id": "armc-7c727a",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "In `inference/research/qwen4-feasibility.ts`, two things are wrong. First, `chooseQwen4EngramResidency(input)` decides whether the Engram table can stay GPU-resident, but its `low_memory` check against `workingSetBytes` ignores `kvBytes`, and it sizes the table by raw `tableBytes` even though the shader binds it as whole four-byte words (a partial last word is padded up). The hard budget must cover model + padded table + KV + headroom together; the `too_large` limits (`maxBufferSize`, `maxStorageBufferBindingSize`) must use the padded size, while the existing `tableBytes > 0xffffffff` limit stays on the raw size; and on success `requiredBytes` and `residentBytes` must report the padded table size. Second, `qwen4EngramParamBuffer(hash, table, plan)` must itself throw a `RangeError` when `hash.numHeads` is not an integer from 1 to 32, since each parameter table has only 32 slots; valid head counts still serialize as before."
+	},
+	{
+		"id": "armc-81a706",
+		"title": "Reject conflicting voice prediction rows",
+		"domain": "sagas-live-voice",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "135a8c2a7f0d68bef62388849dd45d1626975a10",
+		"reference_sha": "72285da1b73342b4b08ee5e4d3d3806dec04259f",
+		"node_id": "nod_eba022350c",
+		"artifact_id": "art_81a7060c21",
+		"saga_hint": "sag_speech_agent",
+		"target_files": [
+			"sagas/live-voice/eval/real-eval.ts"
+		],
+		"oracle_id": "armc-81a706",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`parsePredictionsJsonl(text)` in `sagas/live-voice/eval/real-eval.ts` parses per-row model scores keyed by conversation and side (dense `eot`/`int` arrays, or sparse lines with a `row` index and scalar `eot`/`int`). When two lines give different scores for the same conversation, side, row and head, the later line silently wins (or a later dense line replaces the earlier one), so the result depends on JSONL line order. Make it throw an `Error` whenever two lines assign different values to the same conv/side/row/head, whether sparse-vs-sparse, dense-vs-dense or dense-vs-sparse. Identical repeated values must still be accepted, and lines for the same conv/side that cover different rows or different heads (e.g. a sparse `eot` row plus a dense `int` array) must be merged so nothing is lost. Existing validation and valid single-line inputs must behave as before."
+	},
+	{
+		"id": "armc-87f2b6",
+		"title": "Preserve U+FEFF in decoded text",
+		"domain": "inference-generate",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "81db65e777629cd69ea581a68156ac6f95aec605",
+		"reference_sha": "a8f42a4895a13e4a783adc546dec6aaabdc38e16",
+		"node_id": "nod_3782e61877",
+		"artifact_id": "art_87f2b6b726",
+		"saga_hint": "sag_16gb_inkling",
+		"target_files": [
+			"inference/generate/tokenizer.ts"
+		],
+		"oracle_id": "armc-87f2b6",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`Tokenizer.decode()` and the incremental decoder from `createStreamDecoder()` in `inference/generate/tokenizer.ts` silently drop a U+FEFF character (zero-width no-break space, the UTF-8 BOM bytes EF BB BF) when it appears at the start of the decoded text or right after a special token, because the `TextDecoder` treats it as a byte-order mark. U+FEFF is ordinary model text here and must be preserved in both batch decoding (with or without `strictUtf8`) and streaming decoding. Do not change any other decoding behavior."
+	},
+	{
+		"id": "armc-9a88cb",
+		"title": "Pin one checkpoint length across HTTP range reads",
+		"domain": "inference-loader",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "258055f340e5e8a5dd202a8a0cf03ccca21cdc60",
+		"reference_sha": "dd0bd0da971b5b8258e90882e31509836f847e38",
+		"node_id": "nod_da5aa20152",
+		"artifact_id": "art_9a88cb9016",
+		"saga_hint": "sag_16gb_inkling",
+		"target_files": [
+			"inference/loader/inkling-stage2-real-streamer.ts"
+		],
+		"oracle_id": "armc-9a88cb",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`createHttpRangeFetcher(url, fetchFn)` in `inference/loader/inkling-stage2-real-streamer.ts` returns a reader that fetches expert byte ranges via HTTP 206 responses; each response's `Content-Range` carries the total file length. Today every read is validated independently, so if the server starts reporting a different total length partway through (sequentially, or between two reads that are in flight at the same time) the reader happily returns bytes from two different checkpoint versions. The reader should pin the first valid total length it sees and reject any read whose `Content-Range` total differs, whether that read happens later or was already in flight when another read pinned the length. With concurrent reads that disagree, the one that completes first wins and the other rejects, in either completion order. A read that fails (for example HTTP 500) must not pin anything and must remain retryable, reads that agree on the total keep working, and a read ending exactly on the last byte of the file (`end === total - 1`) must still succeed."
+	},
+	{
+		"id": "armc-a688c1",
+		"title": "Reject empty route replays in the 24-layer LOO cache replay",
+		"domain": "inference-loader",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "887e267574e380bedce0404d950eeaf3de535a21",
+		"reference_sha": "2d15107bea3bcd91c9968f7cca4a855e6073b73b",
+		"node_id": "nod_63893b724d",
+		"artifact_id": "art_a688c168ec",
+		"saga_hint": "sag_16gb_inkling",
+		"target_files": [
+			"inference/loader/inkling-stage2-real-streamer.ts"
+		],
+		"oracle_id": "armc-a688c1",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`replayFull24LayerLooTraceStats(cases, opts)` in `inference/loader/inkling-stage2-real-streamer.ts` replays decoded real route traces against a bounded expert cache and reports per-token miss and cold-MiB statistics. A case whose `positions - firstGeneratedPosition` is zero or negative has no generated tokens, yet it is currently accepted and silently contributes meaningless (empty or NaN) statistics. Make the function throw a `RangeError` before replaying if any case in `cases` has no generated positions. Cases with at least one generated position (including exactly one) must keep replaying exactly as before and return the same summary shape."
+	},
+	{
+		"id": "armc-ab8ae8",
+		"title": "Stop one slow step from ruling out longer drafts",
+		"domain": "inference-runtime",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "411d7d37fcfed77b33d4d51dbe04baaa6ae9eede",
+		"reference_sha": "9c8c45f07a5bd1cf607a65455fb9fc7557e25a57",
+		"node_id": "nod_76b34342fe",
+		"artifact_id": "art_ab8ae8b724",
+		"saga_hint": "sag_16gb_inkling",
+		"target_files": [
+			"inference/runtime/inkling-dynamic-spec.ts"
+		],
+		"oracle_id": "armc-ab8ae8",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "In `inference/runtime/inkling-dynamic-spec.ts`, the dynamic draft-length cost model updates its verify-latency estimate for width K from each observation. A single stalled step (for example one verify that took 50x longer than usual) inflates the estimate for that K so much that it is never picked again, so it is never re-timed and stays ruled out for the whole session. Cap the influence of a slow sample: once the model already has an estimate for that width (or has calibrated its prior curve from any earlier observation), a verify time should count as at most 1.5x the width's current estimate when updating the EMA and the prior-curve ratio. The very first observation of the session must still be used as-is. Keep the exported API unchanged."
+	},
+	{
+		"id": "armc-b2ab41",
+		"title": "Name the function that contains a search hit",
+		"domain": "sagas-local-agent-stack",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "405aef1a0f3423fe67c4ff337e03e2fef6599594",
+		"reference_sha": "6fed00caca4e06f986f6691f92f1268a84af16e8",
+		"node_id": "nod_45ebef5392",
+		"artifact_id": "art_b2ab41121d",
+		"saga_hint": "sag_9dbbc1e60e",
+		"target_files": [
+			"sagas/local-agent-stack/nav-aids.ts"
+		],
+		"oracle_id": "armc-b2ab41",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "In `sagas/local-agent-stack/nav-aids.ts`, `GrepContextCollector.scanLines(rel, lines, query)` followed by `format(query, targetRel)` prints a header per hunk such as `=== file:3-7 (in <declaration> @ L5) ===` naming the declaration that contains the first match. It labels hits wrongly: the upward search for the enclosing declaration starts above the context window instead of at the matching line, so a match that sits on its own declaration line (e.g. `function decode(x) {` or `const matchesShard = async (`) is labeled with the previous declaration, and a multi-line async arrow function (`const name = async (` with parameters on following lines) is not recognized as a declaration at all, so hits in its body are labeled with something earlier. Fix both so that a hit on a declaration line names that declaration, and a hit in the body of a multi-line `const name = async (...) => {` function names `name`. Hits inside ordinary function bodies must keep naming that function, and output without a containing declaration must stay unchanged."
+	},
+	{
+		"id": "armc-bb54eb",
+		"title": "Keep default expert prewarm geometry check independent of top-K",
+		"domain": "inference-loader",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "a658822c574bb1893a429b3b4396d9bff8243321",
+		"reference_sha": "bfbb5c2db16d94b665f863369d2942b3e42f1aeb",
+		"node_id": "nod_1fd51e3af2",
+		"artifact_id": "art_bb54eb478e",
+		"saga_hint": "sag_16gb_inkling",
+		"target_files": [
+			"inference/loader/inkling-expert-prewarm-manifest.ts"
+		],
+		"oracle_id": "armc-bb54eb",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`isInkling2MiniPublishedGeometry(cfg)` in `inference/loader/inkling-expert-prewarm-manifest.ts` decides whether a model config matches the published Inkling 2 Mini MoE geometry so the built-in frequency-ranked prewarm prior can be used. It currently also requires `numExpertsPerTok === 8`, so a top-K experiment (for example `num_experts_per_tok` overridden to 4 or 6) silently loses the default prewarm. The check should describe the physical geometry only: hidden size, layer count, routed expert count, intermediate size and loop range, regardless of `numExpertsPerTok`. A config that differs in any of those physical fields must still return false, and the published top-8 config must still return true. Keep the function signature and exports unchanged."
+	},
+	{
+		"id": "armc-ce252d",
+		"title": "Match Q25 zero-scale packing on CPU",
+		"domain": "inference-quant",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "e4389d02da096898d069dd0503b66770709522bd",
+		"reference_sha": "37f3911ca87acfc77c38b0e1d6ddfbe7a2b92269",
+		"node_id": "nod_d6e9f6f008",
+		"artifact_id": "art_ce252d0ffc",
+		"saga_hint": "sag_16gb_inkling",
+		"target_files": [
+			"inference/quant/inkling-mixed-moe-quant.ts"
+		],
+		"oracle_id": "armc-ce252d",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`quantizeQ25Cpu(src, experts, rowsPerExpert, cols)` in `inference/quant/inkling-mixed-moe-quant.ts` is the CPU reference for the GPU Q25_G64 packer, but it disagrees with the GPU on 64-weight groups whose values are nonzero yet so tiny that every candidate FP16 scale underflows to zero: it still writes nonzero payload words for such a group. Make such a group produce a zero scale and five zero payload words, exactly like an all-zero group. Groups with normal weights must keep quantizing as before (nonzero scale and payload, `dequantizeQ25Cpu` round-trip unchanged), all-zero groups must still pack to zero, and the exported API must not change."
+	},
+	{
+		"id": "armc-f2afd1",
+		"title": "Reject duplicate traces in leave-one-out prewarm training",
+		"domain": "inference-loader",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "7d057271e58070762daaef85ea4dc35b34c0b1fd",
+		"reference_sha": "22484b88073c664a570dfd1b80bbdb71983c4553",
+		"node_id": "nod_676b0d7139",
+		"artifact_id": "art_f2afd1f2be",
+		"saga_hint": "sag_16gb_inkling",
+		"target_files": [
+			"inference/loader/inkling-stage2-real-streamer.ts"
+		],
+		"oracle_id": "armc-f2afd1",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`buildLooPrewarmManifest(cases, heldOutIndex)` in `inference/loader/inkling-stage2-real-streamer.ts` trains a pre-warm manifest on every trace except the held-out one, but it does not check that the cases are distinct, so a repeated trace leaks the held-out route into training. Make it throw a `RangeError` when any two entries in `cases` (held-out one included) share the same `caseId`, and when two entries whose `sha256Verified` is true share the same `sha256Hex`. The hash comparison applies only to verified traces; unverified cases with equal `sha256Hex` values are still accepted. Distinct case lists must keep producing the same manifest as before, and the existing errors for fewer than 2 cases or an out-of-range `heldOutIndex` must stay."
+	},
+	{
+		"id": "armc-f5149e",
+		"title": "Reject invalid Inkling parity captures",
+		"domain": "inference-runtime",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "48a8471af3cc05c85bb64c6a3a5e5da9345df543",
+		"reference_sha": "805f7ee6970e405ed4a6b3f75167dd9714cfa605",
+		"node_id": "nod_16a93209ed",
+		"artifact_id": "art_f5149e3692",
+		"saga_hint": "sag_16gb_inkling",
+		"target_files": [
+			"inference/runtime/inkling-real-types.ts"
+		],
+		"oracle_id": "armc-f5149e",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "`parseInklingNativeCapture(bytes)` in `inference/runtime/inkling-real-types.ts` parses a native `capture.safetensors` reference file for parity checks, but it lets malformed or poisoned captures through. Make it throw a `RangeError` when: `features`, `logits` or `labels` is not rank 2, `input_tokens` or `greedy_tokens` is not rank 1, or any of these tensors has a zero-sized dimension; `labels` does not have exactly 8 columns (horizons); `greedy_tokens` does not have exactly `steps + 7` entries; or any `features` or `logits` value is NaN or infinite. Existing checks (missing tensor, wrong dtype, mismatched step counts) must keep throwing `RangeError`, and a valid capture must still parse to the same `steps`, `featureWidth`, `unpaddedVocab` and typed-array contents as before. Do not change the exported API."
+	},
+	{
+		"id": "armc-f9cc99",
+		"title": "Reject repeated voice conversations",
+		"domain": "sagas-live-voice",
+		"mode": "edit",
+		"difficulty": "medium",
+		"base_sha": "93aaee676e99ce9b7b675f06bb9c0f8bd54a2cee",
+		"reference_sha": "e180094256713e28ffe12002ebf333f9d613b81f",
+		"node_id": "nod_cf5bfc5458",
+		"artifact_id": "art_f9cc99bf31",
+		"saga_hint": "sag_speech_agent",
+		"target_files": [
+			"sagas/live-voice/eval/real-eval.ts"
+		],
+		"oracle_id": "armc-f9cc99",
+		"recommended_max_rounds": 8,
+		"recommended_max_tokens": 2048,
+		"prompt": "The `baseline` and `score` subcommands of `sagas/live-voice/eval/real-eval.ts` take a conversation list through `--only conv_a,conv_b` (or `--convs all`). If the same conversation ID appears twice, as in `--only conv_a,conv_a`, the call is loaded and counted twice, silently giving it extra weight in the report. Make both subcommands fail with a non-zero exit and an error message that contains the word `duplicate` (any case) and the repeated ID, before any conversation is loaded or any report is printed. Selections with distinct IDs must keep their order and produce the same reports as before."
+	}
+]

@@ -42,6 +42,12 @@ export interface Q25StreamingSpec {
 	/** Inkling 2 Mini SiTU softcaps (gateCap = 4.0, upCap = 25.0; 0 = uncapped). */
 	gateCap?: number;
 	upCap?: number;
+	/**
+	 * Strict 0-ULP two-accumulator reduction for `down` with `lanesPerRow = 2` and `rowsPerGroup = 1`.
+	 * Splits each lane's loop into even/odd `gi & 2u` halves and inserts a bilateral FMA-contraction
+	 * barrier so `((s0 + s2) + (s1 + s3))` matches the default `lanesPerRow = 4` rounding bit-for-bit.
+	 */
+	exactL4Order?: boolean;
 }
 
 export interface Q25StreamingDispatch {
@@ -271,7 +277,30 @@ function emitWorkgroupReduce(lanes: number, accExpr: string, outVar: string, dec
 	return steps.join("\n");
 }
 
-function emitReduce(lanes: number, accExpr: string, outVar: string, useSubgroups: boolean): string {
+function emitWorkgroupReduceExactL4(outVar: string, declare: boolean): string {
+	return [
+		`\tshRed[redBase + kLane] = acc0A * effScale;`,
+		`\tworkgroupBarrier();`,
+		`\tlet _sA = shRed[redBase + kLane];`,
+		`\tworkgroupBarrier();`,
+		`\tshRed[redBase + kLane] = acc0B * effScale;`,
+		`\tworkgroupBarrier();`,
+		`\tlet _sB = shRed[redBase + kLane];`,
+		`\tworkgroupBarrier();`,
+		`\tshRed[redBase + kLane] = _sA + _sB;`,
+		`\tworkgroupBarrier();`,
+		declare
+			? `\tlet ${outVar} = shRed[redBase] + shRed[redBase + 1u];`
+			: `\t${outVar} = shRed[redBase] + shRed[redBase + 1u];`,
+		`\tworkgroupBarrier();`,
+	].join("\n");
+}
+
+function emitReduce(lanes: number, accExpr: string, outVar: string, useSubgroups: boolean, exact2Acc = false): string {
+	if (exact2Acc) {
+		if (!useSubgroups) return emitWorkgroupReduceExactL4(outVar, true);
+		return `\tvar ${outVar}: f32;\n\tif (fullSubgroups) {\n\t\t${outVar} = subgroupShuffleXor(acc0A * effScale, 0u) + subgroupShuffleXor(acc0B * effScale, 0u);\n\t\t${outVar} += subgroupShuffleXor(${outVar}, 1u);\n\t} else {\n${emitWorkgroupReduceExactL4(outVar, false)}\n\t}`;
+	}
 	if (!useSubgroups) return emitWorkgroupReduce(lanes, accExpr, outVar, true);
 	const xorSteps: string[] = [];
 	for (let m = lanes >> 1; m >= 1; m >>= 1) {
@@ -286,7 +315,27 @@ function emitReduce(lanes: number, accExpr: string, outVar: string, useSubgroups
  *   gateUp (5 storage): 0 Packed(u32), 1 Sc(u32), 2 X(vec4<f32>), 3 Act(f32), 4 d(uniform), 5 Ids(u32)
  *   down   (6 storage): 0 Packed(u32), 1 Sc(u32), 2 Act(vec4<f32>), 3 PartialOut(f32), 4 d(uniform), 5 Ids(u32), 6 Gates(f32)
  */
-export function q25StreamingWGSL(spec: Q25StreamingSpec, op: "gateUp" | "down"): string {
+export function q25StreamingWGSL(spec: Q25StreamingSpec, op: "gateUp" | "down", pairedTopK = 0): string {
+	return emitQ25Stream(spec, op, pairedTopK, 0);
+}
+
+/**
+ * Two independent decode rows. Bind the existing KStepExpertTile array at 5,
+ * built by buildTilesM2 with numTokens = 2. Use the ordinary streaming X grid
+ * and uniform, with one Y workgroup per active tile. X and Y are token-major.
+ * Unlike a sorted route list, a two-entry tile reads the packed weights once.
+ */
+export function q25StreamingTile2WGSL(spec: Q25StreamingSpec, op: "gateUp" | "down", topK: number): string {
+	boundedInt("topK", topK, 1, 255);
+	if (spec.rowsPerGroup !== 1 || spec.lanesPerRow !== 4 || spec.decodeMode !== "quad_f16") {
+		throw new RangeError("Q25 tile pairs require the one-row, four-lane quad_f16 layout");
+	}
+	return emitQ25Stream(spec, op, 0, topK);
+}
+
+function emitQ25Stream(spec: Q25StreamingSpec, op: "gateUp" | "down", pairedTopK: number, tileTopK: number): string {
+	// Paired slots pack the original route above a low byte containing its resident expert slot.
+	if (pairedTopK !== 0) boundedInt("pairedTopK", pairedTopK, 1, 255);
 	validateSpec(spec);
 	validateOp(op);
 	const isGateUp = op === "gateUp";
@@ -296,6 +345,10 @@ export function q25StreamingWGSL(spec: Q25StreamingSpec, op: "gateUp" | "down"):
 	const R = spec.rowsPerGroup;
 	const gCap = spec.gateCap ?? 4.0;
 	const uCap = spec.upCap ?? 25.0;
+	const exact2Acc = spec.exactL4Order === true;
+	if (exact2Acc && (op !== "down" || L !== 2 || R !== 1)) {
+		throw new RangeError(`exactL4Order requires op="down", lanesPerRow=2, rowsPerGroup=1 (got op=${op}, L=${L}, R=${R})`);
+	}
 
 	const dec = emitDecodeHelpers(spec.decodeMode);
 	const bindings = [
@@ -326,9 +379,11 @@ export function q25StreamingWGSL(spec: Q25StreamingSpec, op: "gateUp" | "down"):
 						`\tlet rClamped${r} = min(outRow + ${r}u, d.rows - 1u); let rowG${r} = baseRow + 2u * rClamped${r}; let rowU${r} = rowG${r} + 1u; var accG${r} = 0.0; var accU${r} = 0.0;`,
 				)
 				.join("\n")
-		: range(R)
-				.map((r) => `\tlet row${r} = baseRow + min(outRow + ${r}u, d.rows - 1u); var acc${r} = 0.0;`)
-				.join("\n");
+		: exact2Acc
+			? `\tlet row0 = baseRow + min(outRow + 0u, d.rows - 1u); var acc0A = 0.0; var acc0B = 0.0;`
+			: range(R)
+					.map((r) => `\tlet row${r} = baseRow + min(outRow + ${r}u, d.rows - 1u); var acc${r} = 0.0;`)
+					.join("\n");
 
 	// When R=1 and down (1 stream only), hoist all 5 packed u32s + scale (MLP=5) and stream X lazily 1 vec4 at a time!
 	const singleRowLazyLoop = /* wgsl */ `
@@ -351,7 +406,7 @@ export function q25StreamingWGSL(spec: Q25StreamingSpec, op: "gateUp" | "down"):
 		q += dot_q25_quad(w3 & 0x3ffu, X[xb + 9u]) + dot_q25_quad((w3 >> 10u) & 0x3ffu, X[xb + 10u]) + dot_q25_quad((w3 >> 20u) & 0x3ffu, X[xb + 11u]);
 		q += dot_q25_quad(w4 & 0x3ffu, X[xb + 12u]) + dot_q25_quad((w4 >> 10u) & 0x3ffu, X[xb + 13u]) + dot_q25_quad((w4 >> 20u) & 0x3ffu, X[xb + 14u]);
 		q += dot_q25_quad(q15, X[xb + 15u]);
-		acc0 += sc * q;
+		${exact2Acc ? "if ((gi & 2u) == 0u) { acc0A += sc * q; } else { acc0B += sc * q; }" : "acc0 += sc * q;"}
 	}`;
 
 	// When gateUp (2 rows/pair) or R=2, stream 1 word-slot (3 vec4 X = 12 regs) across all active rows at once!
@@ -415,7 +470,7 @@ ${rU}
 		Y[route * d.rows + outRow + ${r}u] = ${situ};
 	}`;
 			}
-			const rD = emitReduce(L, `acc${r} * effScale`, `sd_${r}`, useSg);
+			const rD = emitReduce(L, `acc${r} * effScale`, `sd_${r}`, useSg, exact2Acc && r === 0);
 			return /* wgsl */ `${rD}
 	if (kLane == 0u && outRow + ${r}u < d.rows) {
 		Y[route * d.rows + outRow + ${r}u] = sd_${r};
@@ -435,19 +490,62 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 		: `@compute @workgroup_size(${L}, ${G}, 1)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {`;
 
-	return /* wgsl */ `${useSg ? "enable subgroups;\nrequires subgroup_id;\ndiagnostic(off, subgroup_uniformity);\n" : ""}const LANES_PER_ROW: u32 = ${L}u;
+	const header = /* wgsl */ `${useSg ? "enable subgroups;\nrequires subgroup_id;\ndiagnostic(off, subgroup_uniformity);\n" : ""}const LANES_PER_ROW: u32 = ${L}u;
 const WG_THREADS: u32 = ${spec.wgThreads}u;
 ${COMMON_Q25_STREAM_WGSL}
 ${dec.decls}
 ${bindings.join("\n")}
 ${wgVars.join("\n")}
-${dec.dotQuadFn}
+${dec.dotQuadFn}`;
+	if (tileTopK) {
+		const routeOf = (entry: string) => `((${entry} >> 8u) * ${tileTopK}u + (${entry} & 255u))`;
+		const offset = (entry: string) => isGateUp ? `(${entry} >> 8u) * d.xVec4Stride` : `${routeOf(entry)} * d.xVec4Stride`;
+		return /* wgsl */ `${header}
+var<workgroup> pairCount: u32;
 
 ${entry}
 ${laneSetup}
-	let route = wg.y;
-	let expert = Ids[route];
-	let xOff = ${isGateUp ? "0u" : "route * d.xVec4Stride"};
+	let base = wg.y * 12u;
+	if (lid.x == 0u && lid.y == 0u) { pairCount = Ids[base + 1u]; }
+	let two = workgroupUniformLoad(&pairCount) == 2u;
+	let expert = Ids[base];
+	let first = Ids[base + 4u];
+	let second = Ids[base + 5u];
+	let xOff = ${offset("first")};
+	let outRow = wg.x * ${G}u + grp;
+	let baseRow = expert * ${isGateUp ? "2u * " : ""}d.rows;
+${dec.prologue}
+${rowInit}
+${streams.map(([a]) => `	var ${a}1 = 0.0;`).join("\n")}
+	if (two) {
+		for (var gi = kLane; gi < d.groupsPerRow; gi += ${L}u) {
+			let x0 = xOff + gi * 16u;
+			let x1 = ${offset("second")} + gi * 16u;
+${sharedTileDots(streams)}
+		}
+	} else {
+${innerLoop}
+	}
+	{
+		let route = ${routeOf("first")};
+		let effScale = ${postScaleExpr};
+${reduceAndStore}
+	}
+	if (two) {
+		let route = ${routeOf("second")};
+		let effScale = ${postScaleExpr};
+${streams.map(([a]) => `		${a}0 = ${a}1;`).join("\n")}
+${reduceAndStore}
+	}
+}`;
+	}
+	return /* wgsl */ `${header}
+
+${entry}
+${laneSetup}
+	${pairedTopK ? "let pairAndSlot = Ids[wg.y]; let route = pairAndSlot >> 8u;" : "let route = wg.y;"}
+	let expert = ${pairedTopK ? "pairAndSlot & 255u" : "Ids[route]"};
+	let xOff = ${!isGateUp ? "route * d.xVec4Stride" : pairedTopK ? `(route / ${pairedTopK}u) * d.xVec4Stride` : "0u"};
 ${dec.prologue}
 	let outRow = (wg.x * ${G}u + grp) * ${R}u;
 	let baseRow = expert * ${isGateUp ? "2u * " : ""}d.rows;
@@ -458,6 +556,26 @@ ${reduceAndStore}
 }`;
 }
 
+// Preserve streaming's five sums of three quads, then the split 16th quad.
+// Only shared tiles take this path. Both lanes use each packed word and scale.
+function sharedTileDots(streams: [string, string][]) {
+	return streams.map(([acc, row]) => /* wgsl */ `		{
+			let pBase = (${row}0 * d.groupsPerRow + gi) * ${Q25_WORDS_PER_GROUP}u;
+			let scale = unpack2x16float(Sc[${row}0 * d.scWordsPerRow + (gi >> 1u)]);
+			let sc = select(scale.x, scale.y, (gi & 1u) != 0u);
+			var last = 0u;
+			var q0 = 0.0;
+			var q1 = 0.0;
+${range(5).map(j => `			{
+				let w = Packed[pBase + ${j}u];
+				last |= (w >> 30u) << ${2 * j}u;
+${range(2).map(t => `				q${t} += dot_q25_quad(w & 0x3ffu, X[x${t} + ${3*j}u]) + dot_q25_quad((w >> 10u) & 0x3ffu, X[x${t} + ${3*j+1}u]) + dot_q25_quad((w >> 20u) & 0x3ffu, X[x${t} + ${3*j+2}u]);`).join("\n")}
+			}`).join("\n")}
+			${acc}0 += sc * (q0 + dot_q25_quad(last, X[x0 + 15u]));
+			${acc}1 += sc * (q1 + dot_q25_quad(last, X[x1 + 15u]));
+		}`).join("\n");
+}
+
 export function createQ25StreamingPipeline(
 	device: GPUDevice,
 	spec: Q25StreamingSpec,
@@ -466,7 +584,7 @@ export function createQ25StreamingPipeline(
 	validateSpec(spec);
 	validateOp(op);
 	const code = q25StreamingWGSL(spec, op);
-	const tag = `q25_stream_${spec.decodeMode}_${op}_L${spec.lanesPerRow}_R${spec.rowsPerGroup}_T${spec.wgThreads}_${spec.useSubgroups === false ? "wg" : "sg"}`;
+	const tag = `q25_stream_${spec.decodeMode}_${op}_L${spec.lanesPerRow}_R${spec.rowsPerGroup}_T${spec.wgThreads}_${spec.useSubgroups === false ? "wg" : "sg"}${spec.exactL4Order ? "_exactL4" : ""}`;
 	return device.createComputePipeline({
 		label: tag,
 		layout: "auto",
@@ -510,6 +628,7 @@ export function createQ25StreamingPipelines(
 		useSubgroups: resolveSg(guLanes, guThreads),
 		gateCap,
 		upCap,
+		exactL4Order: opts.gateUp?.exactL4Order === true,
 	};
 	const downSpec: Required<Q25StreamingSpec> = {
 		decodeMode: opts.down?.decodeMode ?? "quad_f16",
@@ -519,6 +638,7 @@ export function createQ25StreamingPipelines(
 		useSubgroups: resolveSg(dnLanes, dnThreads),
 		gateCap,
 		upCap,
+		exactL4Order: opts.down?.exactL4Order === true,
 	};
 	return {
 		usesSubgroups: gateUpSpec.useSubgroups && downSpec.useSubgroups,

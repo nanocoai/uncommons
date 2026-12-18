@@ -230,7 +230,7 @@ export function responsesToChatBody(body: Record<string, unknown>): Record<strin
 	orderToolResults(messages);
 	const tools = Array.isArray(body.tools)
 		? body.tools
-				.filter((t): t is Record<string, unknown> => isObj(t) && t.type === "function" && typeof t.name === "string")
+				.filter((t): t is Record<string, unknown> => isObj(t) && t.type === "function" && typeof t.name === "string" && t.name.trim().length > 0)
 				.map((t) => ({
 					type: "function",
 					function: {
@@ -252,26 +252,31 @@ export function responsesToChatBody(body: Record<string, unknown>): Record<strin
 			throw new TypeError('tool_choice must be "none", "auto", "required", or { type: "function", name }');
 		}
 	}
-	if (typeof body.max_output_tokens === "number") chat.max_completion_tokens = body.max_output_tokens;
-	if (typeof body.temperature === "number") chat.temperature = body.temperature;
-	if (typeof body.top_p === "number") chat.top_p = body.top_p;
+	if (typeof body.max_output_tokens === "number" && Number.isFinite(body.max_output_tokens)) chat.max_completion_tokens = body.max_output_tokens;
+	if (typeof body.temperature === "number" && Number.isFinite(body.temperature)) chat.temperature = body.temperature;
+	if (typeof body.top_p === "number" && Number.isFinite(body.top_p)) chat.top_p = body.top_p;
 	if (isObj(body.reasoning) && typeof body.reasoning.effort === "string") chat.reasoning_effort = body.reasoning.effort;
 	if (chat.stream) chat.stream_options = { include_usage: true };
 	return chat;
 }
 
+function finiteNumberOrZero(v: unknown): number {
+	return typeof v === "number" && Number.isFinite(v) ? v : 0;
+}
+
 function usageOf(u: unknown) {
 	const o = isObj(u) ? u : {};
-	const input = typeof o.prompt_tokens === "number" ? o.prompt_tokens : 0;
-	const output = typeof o.completion_tokens === "number" ? o.completion_tokens : 0;
+	const input = finiteNumberOrZero(o.prompt_tokens);
+	const output = finiteNumberOrZero(o.completion_tokens);
 	const promptDetails = isObj(o.prompt_tokens_details) ? o.prompt_tokens_details : {};
 	const completionDetails = isObj(o.completion_tokens_details) ? o.completion_tokens_details : {};
 	return {
 		input_tokens: input,
-		input_tokens_details: { cached_tokens: typeof promptDetails.cached_tokens === "number" ? promptDetails.cached_tokens : 0 },
+		input_tokens_details: { cached_tokens: finiteNumberOrZero(promptDetails.cached_tokens) },
 		output_tokens: output,
-		output_tokens_details: { reasoning_tokens: typeof completionDetails.reasoning_tokens === "number" ? completionDetails.reasoning_tokens : 0 },
+		output_tokens_details: { reasoning_tokens: finiteNumberOrZero(completionDetails.reasoning_tokens) },
 		total_tokens: input + output,
+		...(o.loop_break === "thinking" || o.loop_break === "reply" ? { loop_break: o.loop_break } : {}),
 	};
 }
 
@@ -334,7 +339,7 @@ async function readJsonObjectBody(
 		} catch (err) {
 			return { ok: false, response: bodyReadErrorResponse(err, signal, headers) };
 		}
-		const decoder = new TextDecoder();
+		const decoder = new TextDecoder("utf-8", { fatal: true });
 		let totalBytes = 0;
 		const onAbort = () => {
 			void reader.cancel().catch(() => {});
@@ -348,17 +353,22 @@ async function readJsonObjectBody(
 			for (;;) {
 				const { done, value } = await reader.read();
 				if (signal?.aborted) {
+					if (!done) void reader.cancel().catch(() => {});
 					return { ok: false, response: errorResponse(499, "Request aborted by client", headers, "request_cancelled", "aborted") };
 				}
-				if (done) break;
-				totalBytes += value.byteLength;
+				totalBytes += value?.byteLength ?? 0;
 				if (totalBytes > maxBytes) {
 					void reader.cancel().catch(() => {});
 					return { ok: false, response: tooLarge() };
 				}
-				rawText += decoder.decode(value, { stream: true });
+				try {
+					rawText += done ? decoder.decode() : decoder.decode(value, { stream: true });
+				} catch {
+					if (!done) void reader.cancel().catch(() => {});
+					return { ok: false, response: errorResponse(400, "Request body must be valid UTF-8", headers) };
+				}
+				if (done) break;
 			}
-			rawText += decoder.decode();
 		} catch (err) {
 			return { ok: false, response: bodyReadErrorResponse(err, signal, headers) };
 		} finally {
@@ -414,6 +424,24 @@ async function readJsonObjectBody(
 	return { ok: true, value: parsed };
 }
 
+// Racing every chunk against one pending promise retains a reaction per chunk.
+// Wake only the current read, even if upstream cancellation never settles.
+function interruptibleReader(reader: ReadableStreamDefaultReader<Uint8Array>) {
+	let wake: (() => void) | undefined;
+	return {
+		read() {
+			return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+				wake = () => resolve({ done: true, value: undefined });
+				reader.read().then(resolve, reject);
+			});
+		},
+		cancel() {
+			wake?.();
+			void reader.cancel().catch(() => {});
+		},
+	};
+}
+
 export interface ResponsesApiOptions {
 	/** Maximum raw request body bytes accepted on `POST /v1/responses` (default 4 MiB). */
 	maxBodyBytes?: number;
@@ -437,6 +465,10 @@ export function withResponsesApi(chat: ChatHandler, opts?: ResponsesApiOptions):
 	// The tool list is the start of the prompt, so a summary request without it rereads the whole chat (~125K tokens
 	// at codex's limit). Sending the session's last tool list again keeps the saved prompt.
 	const sessionTools = new Map<string, unknown>();
+	const titleWaiters = new Set<() => void>();
+	const wakeTitleWaiters = () => {
+		for (const wake of [...titleWaiters]) wake();
+	};
 	const hasPendingStep = () => {
 		const now = Date.now();
 		for (const [session, deadline] of nextSteps) {
@@ -444,20 +476,23 @@ export function withResponsesApi(chat: ChatHandler, opts?: ResponsesApiOptions):
 		}
 		return nextSteps.size > 0;
 	};
-	const untilTaskPauses = async (signal: AbortSignal) => {
+	const untilTaskPauses = async (signal: AbortSignal | undefined) => {
 		const giveUpAt = Date.now() + TITLE_WAIT_MS;
-		while (!signal.aborted && Date.now() < giveUpAt && (runningTurns > 0 || hasPendingStep())) {
+		while (!signal?.aborted && Date.now() < giveUpAt && (runningTurns > 0 || hasPendingStep())) {
 			const delay = Math.min(100, Math.max(1, giveUpAt - Date.now()));
 			await new Promise<void>((resolve) => {
-				const onAbort = () => {
+				let settled = false;
+				const finish = () => {
+					if (settled) return;
+					settled = true;
 					clearTimeout(timer);
+					titleWaiters.delete(finish);
+					signal?.removeEventListener("abort", finish);
 					resolve();
 				};
-				const timer = setTimeout(() => {
-					signal.removeEventListener("abort", onAbort);
-					resolve();
-				}, delay);
-				signal.addEventListener("abort", onAbort, { once: true });
+				const timer = setTimeout(finish, delay);
+				titleWaiters.add(finish);
+				signal?.addEventListener("abort", finish, { once: true });
 			});
 		}
 	};
@@ -473,10 +508,13 @@ export function withResponsesApi(chat: ChatHandler, opts?: ResponsesApiOptions):
 	};
 
 	return async (req: Request): Promise<Response> => {
-		const url = new URL(req.url);
+		const url = new URL(req.url, "http://inkling.local");
 		if (req.method !== "POST" || !/^\/(?:v1\/)?responses\/?$/.test(url.pathname)) return chat(req);
 
+		const signal: AbortSignal | undefined = req.signal;
 		const headers = new Headers({ "access-control-allow-origin": "*" });
+		const abortedResponse = () =>
+			errorResponse(499, "Request aborted by client", headers, "request_cancelled", "aborted");
 		const bodyRes = await readJsonObjectBody(req, maxBodyBytes, headers);
 		if (!bodyRes.ok) return bodyRes.response;
 		const body = bodyRes.value;
@@ -506,26 +544,30 @@ export function withResponsesApi(chat: ChatHandler, opts?: ResponsesApiOptions):
 			summaryTools = true;
 		}
 
+		if (!hasTools && isTitleRequest(body)) {
+			await untilTaskPauses(signal);
+		}
+		if (signal?.aborted) {
+			return abortedResponse();
+		}
 		const chatUrl = new URL(`${url.pathname.replace(/responses\/?$/, "chat/completions")}${url.search}`, url);
 		const chatReq = new Request(chatUrl, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify(chatBody),
-			signal: req.signal,
+			...(signal ? { signal } : {}),
 		});
-		if (!hasTools && isTitleRequest(body)) {
-			await untilTaskPauses(req.signal);
-			if (req.signal.aborted) {
-				return errorResponse(499, "Request aborted by client", headers, "request_cancelled", "aborted");
-			}
-		}
 		const tracksTurn = hasTools || awaitsContinuation;
 		let turnEnded = !tracksTurn;
 		const endTurn = (expectsNextStep: boolean) => {
 			if (turnEnded) return;
 			turnEnded = true;
-			runningTurns--;
-			if (expectsNextStep) nextSteps.set(session, Date.now() + NEXT_STEP_MS);
+			runningTurns = Math.max(0, runningTurns - 1);
+			if (expectsNextStep) {
+				nextSteps.set(session, Date.now() + NEXT_STEP_MS);
+			} else if (runningTurns === 0 && !hasPendingStep()) {
+				wakeTitleWaiters();
+			}
 		};
 		if (tracksTurn) {
 			hasPendingStep();
@@ -537,11 +579,17 @@ export function withResponsesApi(chat: ChatHandler, opts?: ResponsesApiOptions):
 			res = await chat(chatReq);
 		} catch (e) {
 			endTurn(false);
+			if (isAbortError(e, signal)) return abortedResponse();
 			throw e;
 		}
 		if (!res.ok || !res.body) {
-			endTurn(!req.signal.aborted && !res.ok && res.status >= 500);
+			endTurn(!signal?.aborted && !res.ok && res.status >= 500);
 			return res; // chat's own error JSON (400 context_length_exceeded, 499, ...)
+		}
+		if (signal?.aborted) {
+			endTurn(false);
+			void res.body.cancel().catch(() => {});
+			return abortedResponse();
 		}
 		const powerProfile = res.headers.get("x-inkling-power-profile");
 		if (powerProfile !== null) headers.set("x-inkling-power-profile", powerProfile);
@@ -550,45 +598,139 @@ export function withResponsesApi(chat: ChatHandler, opts?: ResponsesApiOptions):
 		const created = Math.floor(Date.now() / 1000);
 		if (!chatBody.stream) {
 			let calledTools = false;
+			let jsonReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+			let onJsonAbort: (() => void) | undefined;
 			try {
-				const j = (await res.json()) as Record<string, unknown>;
-				const choice = Array.isArray(j.choices) && isObj(j.choices[0]) ? j.choices[0] : {};
-				const status = choice.finish_reason === "length" ? "incomplete" : "completed";
-				const msg = isObj(choice.message) ? choice.message : {};
+				let raw: unknown;
+				try {
+					jsonReader = res.body.getReader();
+				} catch (err) {
+					if (isAbortError(err, signal)) return abortedResponse();
+					return errorResponse(500, err instanceof Error ? err.message : String(err), headers, "server_error", "internal_error");
+				}
+				const activeReader = interruptibleReader(jsonReader);
+				if (signal) {
+					onJsonAbort = activeReader.cancel;
+					if (signal.aborted) onJsonAbort();
+					else signal.addEventListener("abort", onJsonAbort, { once: true });
+				}
+				const dec = new TextDecoder("utf-8", { fatal: true });
+				let rawText = "";
+				try {
+					for (;;) {
+						if (signal?.aborted) return abortedResponse();
+						const { done, value } = await activeReader.read();
+						if (signal?.aborted) return abortedResponse();
+						if (done) break;
+						rawText += dec.decode(value, { stream: true });
+					}
+					rawText += dec.decode();
+				} catch (err) {
+					if (isAbortError(err, signal)) return abortedResponse();
+					activeReader.cancel();
+					return errorResponse(502, "Upstream chat response stream failed", headers, "server_error", "bad_gateway");
+				}
+				if (signal?.aborted) return abortedResponse();
+				try {
+					raw = JSON.parse(rawText);
+				} catch {
+					return errorResponse(502, "Upstream chat response was not valid JSON", headers, "server_error", "bad_gateway");
+				}
+				if (!isObj(raw)) {
+					return errorResponse(502, "Upstream chat response must be a JSON object", headers, "server_error", "bad_gateway");
+				}
+				const j = raw;
+				const choice = Array.isArray(j.choices) ? j.choices[0] : undefined;
+				if (!isObj(choice) || !isObj(choice.message)) {
+					return errorResponse(502, "Upstream chat response is missing a message", headers, "server_error", "bad_gateway");
+				}
+				const finish = choice.finish_reason;
+				if (finish !== "stop" && finish !== "tool_calls" && finish !== "length") {
+					return errorResponse(502, "Upstream chat response is missing a valid finish reason", headers, "server_error", "bad_gateway");
+				}
+				const status = finish === "length" ? "incomplete" : "completed";
+				const msg = choice.message;
 				const output: OutputItem[] = [];
 				if (typeof msg.reasoning_content === "string" && msg.reasoning_content.length > 0) {
 					output.push({ type: "reasoning", id: newId("rs"), summary: [{ type: "summary_text", text: msg.reasoning_content }] });
 				}
 				if (typeof msg.content === "string" && msg.content.length > 0) output.push(messageItem(newId("msg"), msg.content, status));
-				let callIdx = 0;
-				for (const tc of Array.isArray(msg.tool_calls) && !summaryTools ? msg.tool_calls : []) {
-					if (isObj(tc) && isObj(tc.function)) {
-						const callId = typeof tc.id === "string" && tc.id.length > 0 ? tc.id : `call_${callIdx}`;
-						output.push({ ...callItem(newId("fc"), callId, tc.function), status });
-						calledTools = status === "completed";
-						callIdx++;
+				const calls: { id: string | undefined; fn: Record<string, unknown> }[] = [];
+				const explicitIds = new Set<string>();
+				// Validate the full set before a malformed entry can be dropped or defaulted to an empty call.
+				if (!summaryTools && status === "completed" && (finish === "tool_calls" || msg.tool_calls != null)) {
+					const list = msg.tool_calls;
+					if (!Array.isArray(list) || (finish === "tool_calls" && !list.length) ||
+						list.some((tc) => !isObj(tc) || !isObj(tc.function) ||
+							typeof tc.function.name !== "string" || !tc.function.name.trim() ||
+							typeof tc.function.arguments !== "string")) {
+						return errorResponse(502, "Invalid upstream tool call", headers, "server_error", "bad_gateway");
 					}
 				}
+				for (const tc of Array.isArray(msg.tool_calls) && !summaryTools ? msg.tool_calls : []) {
+					if (!isObj(tc) || !isObj(tc.function)) continue;
+					const callId = typeof tc.id === "string" && tc.id.length > 0 ? tc.id : undefined;
+					if (callId !== undefined) {
+						if (explicitIds.has(callId)) {
+							return errorResponse(502, "Duplicate upstream tool call ID", headers, "server_error", "bad_gateway");
+						}
+						explicitIds.add(callId);
+					}
+					calls.push({ id: callId, fn: tc.function });
+				}
+				// A later explicit ID may already use an earlier call's fallback.
+				for (const [index, call] of calls.entries()) {
+					let callId = call.id ?? `call_${index}`;
+					let suffix = 0;
+					while (call.id === undefined && explicitIds.has(callId)) callId = `call_${index}_${++suffix}`;
+					output.push({ ...callItem(newId("fc"), callId, call.fn), status });
+				}
+				calledTools = status === "completed" && calls.length > 0;
 				headers.set("content-type", "application/json");
-				const resolvedModel = typeof body.model === "string" && body.model.length > 0 ? body.model : j.model ?? body.model;
+				const resolvedModel = j.model ?? body.model;
 				return new Response(JSON.stringify(responseObject(id, created, resolvedModel, status, output, j.usage)), { headers });
 			} finally {
-				endTurn(calledTools && !req.signal.aborted);
+				if (onJsonAbort) signal?.removeEventListener("abort", onJsonAbort);
+				if (jsonReader) {
+					try {
+						jsonReader.releaseLock();
+					} catch {
+						// Already released or pending read rejected on cancel.
+					}
+				}
+				endTurn(calledTools && !signal?.aborted);
 			}
 		}
 
+		let reader: ReadableStreamDefaultReader<Uint8Array>;
+		try {
+			reader = res.body.getReader();
+		} catch (err) {
+			endTurn(false);
+			if (isAbortError(err, signal)) return abortedResponse();
+			return errorResponse(500, err instanceof Error ? err.message : String(err), headers, "server_error", "internal_error");
+		}
 		headers.set("content-type", "text/event-stream");
 		headers.set("cache-control", "no-cache");
-		const reader = res.body.getReader();
 		let model = body.model;
 		let cancelled = false;
+		let stopped = false;
+		const upstream = interruptibleReader(reader);
+		let onAbort: (() => void) | undefined;
+		const stopUpstream = () => {
+			if (stopped) return;
+			stopped = true;
+			endTurn(false);
+			if (onAbort) signal?.removeEventListener("abort", onAbort);
+			upstream.cancel();
+		};
 		const stream = new ReadableStream<Uint8Array>({
 			async start(ctrl) {
-				const onAbort = () => {
-					void reader.cancel().catch(() => {});
+				onAbort = () => {
+					stopUpstream();
 				};
-				if (req.signal.aborted) onAbort();
-				else req.signal.addEventListener("abort", onAbort, { once: true });
+				if (signal?.aborted) onAbort();
+				else signal?.addEventListener("abort", onAbort, { once: true });
 				try {
 				let n = 0;
 				const send = (type: string, data: Record<string, unknown>) => {
@@ -597,6 +739,13 @@ export function withResponsesApi(chat: ChatHandler, opts?: ResponsesApiOptions):
 					} catch {
 						// consumer went away; cancel() has already stopped the chat stream
 					}
+				};
+				let started = false;
+				const startResponse = () => {
+					if (started) return;
+					started = true;
+					send("response.created", { response: responseObject(id, created, model, "in_progress", [], null) });
+					send("response.in_progress", { response: responseObject(id, created, model, "in_progress", [], null) });
 				};
 				const output: OutputItem[] = [];
 				let reasoning: { id: string; index: number; text: string } | null = null;
@@ -616,6 +765,7 @@ export function withResponsesApi(chat: ChatHandler, opts?: ResponsesApiOptions):
 					reasoning = null;
 				};
 				let text: { id: string; index: number; text: string } | null = null;
+				const callKeys = new Map<string, number>();
 				const calls = new Map<number, { item: OutputItem; index: number; added: boolean; hasCallId: boolean; pendingDeltas: string[] }>();
 				const emitCallAdded = (c: { item: OutputItem; index: number; added: boolean; pendingDeltas: string[] }) => {
 					if (c.added) return;
@@ -625,7 +775,7 @@ export function withResponsesApi(chat: ChatHandler, opts?: ResponsesApiOptions):
 						send("response.function_call_arguments.delta", { item_id: c.item.id, output_index: c.index, delta });
 					}
 				};
-				let finish: unknown = null;
+				let finish: "stop" | "length" | "tool_calls" | null = null;
 				let sawDone = false;
 				let usage: unknown = undefined;
 				let failure: { code: string; message: string } | null = null;
@@ -673,12 +823,41 @@ export function withResponsesApi(chat: ChatHandler, opts?: ResponsesApiOptions):
 						text.text += d.content;
 						send("response.output_text.delta", { item_id: text.id, output_index: text.index, content_index: 0, delta: d.content });
 					}
-					for (const tc of Array.isArray(d.tool_calls) && !summaryTools ? d.tool_calls : []) {
-						if (!isObj(tc)) continue;
-						const k = typeof tc.index === "number" ? tc.index : 0;
-						const fn = isObj(tc.function) ? tc.function : {};
+					if (!summaryTools && d.tool_calls != null && !Array.isArray(d.tool_calls)) throw new Error("Invalid tool call list");
+					const rawCalls = Array.isArray(d.tool_calls) && !summaryTools ? d.tool_calls : [];
+					for (let pos = 0; pos < rawCalls.length; pos++) {
+						const tc = rawCalls[pos];
+						if (!isObj(tc)) throw new Error("Invalid tool call entry");
+						if (tc.function != null && !isObj(tc.function)) throw new Error("Invalid tool function fragment");
+						const fn = tc.function ?? {};
+						// Dropping a malformed fragment can join the surrounding strings into a different valid call.
+						if (fn.arguments != null && typeof fn.arguments !== "string") throw new Error("Invalid tool argument fragment");
+						if (fn.name != null && (typeof fn.name !== "string" || (fn.name.length > 0 && !fn.name.trim()))) {
+							throw new Error("Invalid tool call name");
+						}
 						const callId = typeof tc.id === "string" && tc.id.length > 0 ? tc.id : undefined;
+						// Only an omitted index can fall back to position without redirecting arguments.
+						const hasExplicitIndex = tc.index !== undefined;
+						if (hasExplicitIndex && (typeof tc.index !== "number" || !Number.isSafeInteger(tc.index) || tc.index < 0)) {
+							throw new Error("Invalid tool call index");
+						}
+						const knownKey = callId === undefined ? undefined : callKeys.get(callId);
+						let k = hasExplicitIndex ? (tc.index as number) : (knownKey ?? pos);
+						if (callId !== undefined) {
+							const existing = calls.get(k);
+							// Never splice arguments across calls or complete the same ID twice.
+							if (knownKey !== undefined && knownKey !== k) throw new Error("Tool call ID changed index");
+							if (existing?.hasCallId && existing.item.call_id !== callId) {
+								if (hasExplicitIndex) throw new Error("Tool call index changed ID");
+								k = calls.size;
+								while (calls.has(k)) k++;
+							}
+							callKeys.set(callId, k);
+						}
 						let c = calls.get(k);
+						if (c?.item.name && typeof fn.name === "string" && fn.name.length > 0 && c.item.name !== fn.name) {
+							throw new Error("Tool call changed name");
+						}
 						if (!c) {
 							closeReasoning();
 							// Text can resume after a tool call. Finish its item once, before the calls.
@@ -696,7 +875,7 @@ export function withResponsesApi(chat: ChatHandler, opts?: ResponsesApiOptions):
 							}
 						}
 						// Publish the fallback ID only at completion, after all upstream deltas.
-						if (!c.added && c.hasCallId && typeof c.item.name === "string" && c.item.name.length > 0) {
+						if (!c.added && c.hasCallId && typeof c.item.name === "string" && c.item.name.trim().length > 0) {
 							emitCallAdded(c);
 						}
 						if (typeof fn.arguments === "string" && fn.arguments.length > 0) {
@@ -710,28 +889,44 @@ export function withResponsesApi(chat: ChatHandler, opts?: ResponsesApiOptions):
 					}
 				};
 				const onFrame = (data: string) => {
-					if (data === "[DONE]") { sawDone = true; return; }
+					if (sawDone) throw new Error("Unexpected data after [DONE]");
+					if (data === "[DONE]") {
+						if (finish === null) throw new Error("Missing finish reason before [DONE]");
+						sawDone = true;
+						return;
+					}
+					// Skipping a damaged delta can splice two arguments into a different valid call.
 					let j: unknown;
 					try {
 						j = JSON.parse(data);
 					} catch {
-						return;
+						throw new Error("Invalid JSON in upstream chat stream");
 					}
-					if (!isObj(j)) return;
-					if ((typeof model !== "string" || model.length === 0) && typeof j.model === "string" && j.model.length > 0) {
+					if (!isObj(j)) throw new Error("Expected an object in upstream chat stream");
+					// The initial Chat chunk identifies the model after fallback and normalization.
+					if (!started && typeof j.model === "string" && j.model.length > 0) {
 						model = j.model;
 					}
+					startResponse();
 					if (isObj(j.error)) {
 						failure ??= {
 							code: typeof j.error.code === "string" && j.error.code.length > 0 ? j.error.code : "server_error",
 							message: typeof j.error.message === "string" ? j.error.message : "inference failed",
 						};
+						upstream.cancel();
+						return;
 					}
 					if (j.usage !== undefined && j.usage !== null) usage = j.usage;
 					const choice = Array.isArray(j.choices) && isObj(j.choices[0]) ? j.choices[0] : null;
 					if (!choice) return;
+					// Usage-only frames have no choice. A second choice could overwrite a length limit.
+					if (finish !== null) throw new Error("Unexpected choice after finish");
+					const reason = choice.finish_reason;
+					if (reason != null && reason !== "stop" && reason !== "length" && reason !== "tool_calls") {
+						throw new Error("Invalid finish reason in upstream chat stream");
+					}
 					if (isObj(choice.delta)) onDelta(choice.delta);
-					if (choice.finish_reason !== null && choice.finish_reason !== undefined) finish = choice.finish_reason;
+					finish = reason ?? null;
 				};
 
 				const closeStream = () => {
@@ -757,37 +952,60 @@ export function withResponsesApi(chat: ChatHandler, opts?: ResponsesApiOptions):
 					}
 				};
 
-				send("response.created", { response: responseObject(id, created, model, "in_progress", [], null) });
-				send("response.in_progress", { response: responseObject(id, created, model, "in_progress", [], null) });
-				const dec = new TextDecoder();
+				const dec = new TextDecoder("utf-8", { fatal: true });
 				let buf = "";
 				try {
 					for (;;) {
-						const { value, done } = await reader.read();
-						if (done) break;
+						if (failure || cancelled || signal?.aborted) break;
+						const { value, done } = await upstream.read();
+						if (done || cancelled || signal?.aborted) break;
 						buf += dec.decode(value, { stream: true });
 						let separator: RegExpExecArray | null;
-						while ((separator = /\r?\n\r?\n/.exec(buf))) {
+						while (!failure && !cancelled && !signal?.aborted && (separator = /\r?\n\r?\n/.exec(buf))) {
 							const frame = buf.slice(0, separator.index);
 							buf = buf.slice(separator.index + separator[0].length);
 							processFrame(frame);
 						}
 					}
-					buf += dec.decode();
-					if (buf.length > 0) processFrame(buf);
+					if (!failure && !cancelled && !signal?.aborted) {
+						buf += dec.decode();
+						if (buf.length > 0) processFrame(buf);
+					}
 				} catch (e) {
-					failure ??= { code: "server_error", message: (e as Error).message || "stream error" };
+					if (!cancelled && !signal?.aborted) {
+						upstream.cancel();
+						const message = isObj(e) ? e.message : undefined;
+						failure ??= { code: "server_error", message: typeof message === "string" && message ? message : "stream error" };
+					}
+				}
+				const status = finish === "length" ? "incomplete" : "completed";
+				// Match non-streaming validation: never complete a call with an empty name or an empty tool_calls turn.
+				const invalidToolCalls =
+					!summaryTools &&
+					finish !== null &&
+					sawDone &&
+					status === "completed" &&
+					((finish === "tool_calls" && calls.size === 0) ||
+						Array.from(calls.values()).some((c) => typeof c.item.name !== "string" || !c.item.name.trim()));
+				if (failure === null && !cancelled && !signal?.aborted && invalidToolCalls) {
+					failure = { code: "server_error", message: "Invalid upstream tool call" };
 				}
 				const failedStream = failure !== null || finish === null || !sawDone;
-				const status = finish === "length" ? "incomplete" : "completed";
 				// A completed compaction, like a completed tool call, is followed by another Codex request.
 				const continues = status === "completed" && (calls.size > 0 || awaitsContinuation);
-				endTurn(!cancelled && !req.signal.aborted && (failedStream || continues));
+				endTurn(!cancelled && !signal?.aborted && (failedStream || continues));
 
 				if (cancelled) return;
-				if (req.signal.aborted) {
+				if (signal?.aborted) {
 					closeStream();
 					return;
+				}
+				startResponse();
+				// Fallback IDs are unpublished until now. Reserve explicit IDs first.
+				for (const [key, c] of calls) {
+					if (c.hasCallId) continue;
+					let suffix = 0;
+					while (callKeys.has(String(c.item.call_id))) c.item.call_id = `call_${key}_${++suffix}`;
 				}
 				if (failedStream) {
 					closeReasoning(false);
@@ -817,13 +1035,18 @@ export function withResponsesApi(chat: ChatHandler, opts?: ResponsesApiOptions):
 				});
 				closeStream();
 				} finally {
-					req.signal.removeEventListener("abort", onAbort);
+					if (onAbort) signal?.removeEventListener("abort", onAbort);
 					endTurn(false);
+					try {
+						reader.releaseLock();
+					} catch {
+						// Already released or pending read rejected on cancel.
+					}
 				}
 			},
 			cancel() {
 				cancelled = true;
-				return reader.cancel();
+				stopUpstream();
 			},
 		});
 		return new Response(stream, { headers });

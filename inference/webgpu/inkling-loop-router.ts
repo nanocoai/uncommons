@@ -320,14 +320,14 @@ function fixed32RowReduction(useSubgroups: boolean) {
 	return { header, builtins, mapping, sum };
 }
 
-function routerLogitsBf16WGSL(useSubgroups: boolean): string {
+export function routerLogitsBf16WGSL(useSubgroups: boolean, grouped = false): string {
 	const { header, builtins, mapping, sum } = fixed32RowReduction(useSubgroups);
 	return /* wgsl */ `${header}
 struct RouterLogitsParams {
   num_experts: u32,
   hidden: u32,
   w_u32_offset: u32,
-  _pad: u32,
+  ${grouped ? "tokens: u32" : "_pad: u32"},
 }
 @group(0) @binding(0) var<uniform> p: RouterLogitsParams;
 @group(0) @binding(1) var<storage, read> x_in: array<f32>;
@@ -355,7 +355,7 @@ fn main(
       let w1 = w_bf16[p0 + 1u];
       let w2 = w_bf16[p0 + 2u];
       let w3 = w_bf16[p0 + 3u];
-      let x0 = qi << 3u;
+      let x0 = ${grouped ? "wgid.y * p.hidden + (qi << 3u)" : "qi << 3u"};
       acc += unpack_bf16_lo(w0) * x_in[x0] + unpack_bf16_hi(w0) * x_in[x0 + 1u]
            + unpack_bf16_lo(w1) * x_in[x0 + 2u] + unpack_bf16_hi(w1) * x_in[x0 + 3u]
            + unpack_bf16_lo(w2) * x_in[x0 + 4u] + unpack_bf16_hi(w2) * x_in[x0 + 5u]
@@ -365,14 +365,14 @@ fn main(
     var tail_p = (quads << 2u) + lane;
     while (tail_p < pairs) {
       let pk = w_bf16[base + tail_p];
-      let idx = tail_p << 1u;
+      let idx = ${grouped ? "wgid.y * p.hidden + (tail_p << 1u)" : "tail_p << 1u"};
       acc += unpack_bf16_lo(pk) * x_in[idx] + unpack_bf16_hi(pk) * x_in[idx + 1u];
       tail_p += 32u;
     }
   }
   ${sum}
   if (lane == 0u && row < p.num_experts) {
-    logits_out[row] = sum;
+    ${grouped ? "logits_out[wgid.y * p.num_experts + row]" : "logits_out[row]"} = sum;
   }
 }
 `;
@@ -750,7 +750,7 @@ fn main(
  * Variant A (Split Multi-WG): 128 output channels/WG (18 WGs/gate at H=2304), caches z[R] in shared memory,
  * 4x-unrolled BF16 loads with zero shuffle overhead, writing partial sum-of-squares for the G-WG RMSNorm epilogue.
  */
-function msgGateUpMixSplitWGSL(subgroupsEnabled: boolean): string {
+export function msgGateUpMixSplitWGSL(subgroupsEnabled: boolean, grouped = false): string {
 	const useSubgroups = canUseMessageSubgroups(subgroupsEnabled);
 	const header = useSubgroups ? MESSAGE_SUBGROUP_HEADER : "";
 	const reduceSs = useSubgroups
@@ -761,7 +761,7 @@ function msgGateUpMixSplitWGSL(subgroupsEnabled: boolean): string {
   if (lid == 0u && g < p.num_gates && wgid.x < p.wgs_per_gate) {
     var tot: f32 = 0.0;
     for (var s = 0u; s < sg_count; s++) { tot += sh_red[s]; }
-    partials_out[g * p.wgs_per_gate + wgid.x] = tot;
+    partials_out[${grouped ? "slot" : "g"} * p.wgs_per_gate + wgid.x] = tot;
   }`
 		: /* wgsl */ `
   sh_red[lid] = my_ss;
@@ -770,7 +770,7 @@ function msgGateUpMixSplitWGSL(subgroupsEnabled: boolean): string {
     if (lid < stride) { sh_red[lid] += sh_red[lid + stride]; }
     workgroupBarrier();
   }
-  if (lid == 0u && g < p.num_gates && wgid.x < p.wgs_per_gate) { partials_out[g * p.wgs_per_gate + wgid.x] = sh_red[0]; }`;
+  if (lid == 0u && g < p.num_gates && wgid.x < p.wgs_per_gate) { partials_out[${grouped ? "slot" : "g"} * p.wgs_per_gate + wgid.x] = sh_red[0]; }`;
 	const sgBuiltins = useSubgroups ? MESSAGE_SUBGROUP_BUILTINS : "";
 
 	return /* wgsl */ `${header}
@@ -798,14 +798,14 @@ var<workgroup> sh_red: array<f32, 128>;
 // Dispatch (ceil(H / 128), G, 1): 128 threads/WG, 1 output channel per thread, 4x-unrolled BF16 dot.
 @compute @workgroup_size(128)
 fn main(
-  @builtin(workgroup_id) wgid: vec3<u32>,
+  @builtin(workgroup_id) wgid: vec3<u32>${grouped ? ", @builtin(num_workgroups) extent: vec3<u32>" : ""},
   @builtin(local_invocation_index) lid: u32${sgBuiltins}
 ) {
-  let g = wgid.y;
+  let g = wgid.y;${grouped ? " let nrow = extent.z; let row = wgid.z; let slot = g * nrow + row;" : ""}
   let R = p.gate_rank;
   let H = p.hidden;
   if (lid < R && g < p.num_gates) {
-    sh_z[lid] = z_in[g * R + lid];
+    sh_z[lid] = z_in[${grouped ? "slot" : "g"} * R + lid];
   }
   workgroupBarrier();
 
@@ -850,10 +850,10 @@ fn main(
     }
     let f = safe_tanh(f_acc);
     let ga = safe_tanh(g_acc);
-    let h_idx = select(g * H + j, j, p.shared_h != 0u);
-    let m_idx = p.m_offset + g * H + j;
+    let h_idx = ${grouped ? "select(slot, row, p.shared_h != 0u) * H + j" : "select(g * H + j, j, p.shared_h != 0u)"};
+    let m_idx = ${grouped ? "p.m_offset * nrow + slot * H + j" : "p.m_offset + g * H + j"};
     let mv = (1.0 - f) * h_in[h_idx] + ga * m_in[m_idx];
-    mixed_out[g * H + j] = mv;
+    mixed_out[${grouped ? "slot" : "g"} * H + j] = mv;
     my_ss = mv * mv;
   }
   ${reduceSs}

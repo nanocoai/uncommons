@@ -1,6 +1,8 @@
-# Ablation plan: text LLM → full-duplex speech
+# Ablation plan: text LLM -> full-duplex speech
 
-Goal: on an open 0.5B–4B base, measure how much text accuracy each conversion choice keeps, and whether a turn-length step fixes runaway replies. This is a plan; nothing here has been run yet.
+> **2026-12-11 Backbone & Recipe Update:** Target backbones are **Inkling 2 Mini** (primary browser WebGPU target, mounting voice adapters onto shared cached weights) and **Qwen 4 (`35B-A3B`)** (secondary recurrent MoE target), replacing `Qwen3-4B` / `Qwen3.5-4B`. Follow the **Familiar-1** single-model recipe end-to-end (integrated Mimi 12.5 Hz codec tokens + compact Depth Transformer / audio head on the 80 ms clock). Reference [AmphionLive](https://github.com/AmphionTeam/AmphionLive) only for the parts that align (frozen hybrid LLM + modular LoRA on an 80 ms clock, streaming audio ingress/projector, causal barge-in head, and the 55.8k-hour EmiliaDuplex two-channel corpus alongside Track 4's CC-BY Open Yap shards). Do NOT adopt AmphionLive's separate speech engine / decoupled Talker (`dots.tts` / `Qwen3-TTS`) or any cascaded `STT -> text LLM -> TTS` pipeline.
+
+Goal: measure how much written intelligence each native text-to-duplex conversion choice keeps on Inkling 2 Mini and Qwen 4, and whether a turn-length step fixes runaway replies.
 
 ## Fixed setup
 
@@ -8,10 +10,10 @@ Unless a phase varies it, every run uses the same setup, so differences between 
 
 | part | choice | why |
 |---|---|---|
-| base | Qwen3-1.7B for the grid, Qwen3-4B to confirm the winner | Apache-2.0, has 0.6B/1.7B/4B sizes from one family |
-| audio tokens | Mimi, 12.5 Hz (one row per 80 ms), 8 codebooks | matches the 80 ms clock; used by Moshi |
-| row layout | Moshi-style: user audio + model audio + one inner-monologue text token per row, summed into one backbone step; a small depth transformer emits the 8 codebooks | one backbone step per row, as the Familiar-1 serving numbers imply |
-| data | Track 4's CC-BY two-channel set (~331 h) for duplex; text-to-speech spoken QA for stage 2 | only data whose license allows releasing the weights |
+| base | **Inkling 2 Mini** (primary browser target) and **Qwen 4 (`35B-A3B`)** (secondary recurrent target); tiny dev checkpoints only for smoke tests | Matches our real browser WebGPU stack and shared-core weight modularization instead of standalone Qwen3.5-4B |
+| audio tokens | Mimi, 12.5 Hz (one row per 80 ms), 8 codebooks | matches the 80 ms clock; used by Moshi and AmphionLive-compatible duplex pipelines |
+| row layout | Moshi / AmphionLive-style native duplex: user audio + model audio + inner-monologue text per 80 ms row, one backbone step per row plus a small depth/barge-in head | one backbone step per row, as Familiar-1 serving numbers imply; no cascaded STT/TTS delegation |
+| data | EmiliaDuplex (from AmphionLive) + Track 4's CC-BY two-channel set (~331 h) for duplex; spoken QA for stage 2 | open conversational two-channel audio with real overlaps, backchannels, and turn timing |
 | compute | same number of training rows for every arm | equal budgets, or the grid compares budgets instead of methods |
 
 ## Metric

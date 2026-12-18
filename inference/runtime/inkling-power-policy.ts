@@ -188,35 +188,115 @@ onmessage = ({ data: [id, ms] }) => {
 `;
 /** Extra delay before the frame timer takes over and retires a stalled worker. */
 const TIMER_WORKER_BACKSTOP_MS = 1000;
+/** Idle grace window before terminating the timer worker when no sleeps are pending. */
+const TIMER_WORKER_IDLE_MS = 2000;
+
+interface PendingTimerWake {
+	readonly wake: () => void;
+	readonly fallbackToLocalTimer: () => void;
+}
+
 let timerWorker: Worker | null | undefined;
-let retireTimerWorker: (() => void) | undefined;
+let timerWorkerHasWoken = false;
+let retireTimerWorker: ((disablePermanently: boolean) => void) | undefined;
+let idleRetireTimer: ReturnType<typeof setTimeout> | null = null;
 let nextTimerId = 1;
-const timerWakes = new Map<number, () => void>();
+const timerWakes = new Map<number, PendingTimerWake>();
+
+function nowMs(): number {
+	return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+
+function clearIdleRetireTimer(): void {
+	if (idleRetireTimer !== null) {
+		clearTimeout(idleRetireTimer);
+		idleRetireTimer = null;
+	}
+}
+
+function scheduleIdleRetire(): void {
+	if (timerWakes.size > 0 || !timerWorker || !retireTimerWorker || idleRetireTimer !== null) return;
+	idleRetireTimer = setTimeout(() => {
+		idleRetireTimer = null;
+		if (timerWakes.size === 0 && timerWorker) {
+			retireTimerWorker?.(false);
+		}
+	}, TIMER_WORKER_IDLE_MS);
+}
+
+/**
+ * Terminate any live pacing timer worker immediately and clear its idle timer.
+ * Any in-flight sleeps are rescheduled onto plain `setTimeout` without cancelling or stalling them.
+ * A later `sleepAbortable()` call in a document lazily respawns the worker unless it was permanently disabled.
+ */
+export function retirePacingTimerWorker(): void {
+	clearIdleRetireTimer();
+	if (timerWorker) {
+		retireTimerWorker?.(false);
+	}
+}
 
 function getTimerWorker(): Worker | null {
 	if (timerWorker !== undefined) return timerWorker;
 	timerWorker = null;
 	// Only documents throttle frames; workers and Bun keep plain timers.
 	if (!("document" in globalThis) || typeof Worker === "undefined" || typeof Blob === "undefined") return null;
+	let activeUrl: string | null = null;
+	const revokeUrl = () => {
+		if (!activeUrl) return;
+		const url = activeUrl;
+		activeUrl = null;
+		try {
+			URL.revokeObjectURL(url);
+		} catch {
+			// Best-effort Blob URL cleanup.
+		}
+	};
 	try {
-		const url = URL.createObjectURL(new Blob([TIMER_WORKER_SOURCE], { type: "text/javascript" }));
-		const worker = new Worker(url);
-		worker.onmessage = (e: MessageEvent) => {
-			URL.revokeObjectURL(url);
-			timerWakes.get(e.data as number)?.();
-		};
-		retireTimerWorker = () => {
-			URL.revokeObjectURL(url);
-			worker.terminate();
-			timerWorker = null;
+		activeUrl = URL.createObjectURL(new Blob([TIMER_WORKER_SOURCE], { type: "text/javascript" }));
+		const worker = new Worker(activeUrl);
+		const retire = (disablePermanently: boolean) => {
+			if (timerWorker !== worker) return;
+			clearIdleRetireTimer();
+			revokeUrl();
+			worker.onmessage = null;
+			worker.onerror = null;
+			worker.onmessageerror = null;
+			try {
+				worker.terminate();
+			} catch {
+				// Best-effort worker teardown.
+			}
+			timerWorker = disablePermanently ? null : undefined;
 			retireTimerWorker = undefined;
+			const pending = [...timerWakes.values()];
+			timerWakes.clear();
+			for (const entry of pending) {
+				entry.fallbackToLocalTimer();
+			}
 		};
-		worker.onerror = () => {
-			if (timerWorker === worker) retireTimerWorker?.();
+		worker.onmessage = (e: MessageEvent) => {
+			revokeUrl();
+			const entry = timerWakes.get(e.data as number);
+			if (entry) {
+				timerWorkerHasWoken = true;
+				entry.wake();
+			}
 		};
+		worker.onerror = (e: Event) => {
+			e?.preventDefault?.();
+			retire(true);
+		};
+		worker.onmessageerror = () => {
+			retire(true);
+		};
+		retireTimerWorker = retire;
+		timerWorkerHasWoken = false;
 		timerWorker = worker;
 	} catch {
+		revokeUrl();
 		timerWorker = null;
+		retireTimerWorker = undefined;
 	}
 	return timerWorker;
 }
@@ -230,31 +310,81 @@ export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> 
 	if (signal?.aborted) return Promise.reject(makeAbortError(signal));
 	if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
 	return new Promise<void>((resolve, reject) => {
+		const deadline = nowMs() + ms;
 		const worker = getTimerWorker();
 		const id = nextTimerId++;
+		let settled = false;
+		let usingWorker = worker !== null;
+		let timer: ReturnType<typeof setTimeout> | null = null;
+		const clearLocalTimer = () => {
+			if (timer !== null) {
+				clearTimeout(timer);
+				timer = null;
+			}
+		};
 		const settle = () => {
-			clearTimeout(timer);
+			settled = true;
+			clearLocalTimer();
 			timerWakes.delete(id);
 			signal?.removeEventListener("abort", onAbort);
 		};
 		const onAbort = () => {
+			if (settled) return;
+			const shouldCancelWorker = usingWorker && worker !== null && timerWorker === worker;
 			settle();
-			if (worker && timerWorker === worker) worker.postMessage([id]);
+			if (shouldCancelWorker) {
+				try {
+					worker.postMessage([id]);
+				} catch {
+					retireTimerWorker?.(true);
+				}
+			}
+			if (timerWakes.size === 0) scheduleIdleRetire();
 			reject(makeAbortError(signal));
 		};
 		const wake = () => {
+			if (settled) return;
 			settle();
+			if (timerWakes.size === 0) scheduleIdleRetire();
 			resolve();
 		};
-		const timer = setTimeout(() => {
-			if (worker && timerWorker === worker) retireTimerWorker?.();
-			wake();
-		}, worker ? ms + TIMER_WORKER_BACKSTOP_MS : ms);
+		const fallbackToLocalTimer = () => {
+			if (settled) return;
+			usingWorker = false;
+			clearLocalTimer();
+			timerWakes.delete(id);
+			const remaining = deadline - nowMs();
+			if (remaining <= 0) {
+				wake();
+				return;
+			}
+			timer = setTimeout(wake, remaining);
+		};
+		const onBackstop = () => {
+			if (settled) return;
+			const shouldRetire = usingWorker && worker !== null && timerWorker === worker;
+			settle();
+			if (shouldRetire) retireTimerWorker?.(!timerWorkerHasWoken);
+			resolve();
+		};
 		if (worker) {
-			timerWakes.set(id, wake);
-			worker.postMessage([id, ms]);
+			clearIdleRetireTimer();
+			timer = setTimeout(onBackstop, ms + TIMER_WORKER_BACKSTOP_MS);
+			timerWakes.set(id, { wake, fallbackToLocalTimer });
+			signal?.addEventListener("abort", onAbort, { once: true });
+			try {
+				worker.postMessage([id, ms]);
+			} catch {
+				if (timerWorker === worker) {
+					retireTimerWorker?.(true);
+				} else {
+					fallbackToLocalTimer();
+				}
+			}
+		} else {
+			timer = setTimeout(wake, ms);
+			signal?.addEventListener("abort", onAbort, { once: true });
 		}
-		signal?.addEventListener("abort", onAbort, { once: true });
 	});
 }
 
@@ -356,6 +486,9 @@ export class InklingBatteryMonitor {
 				// Best-effort listener cleanup.
 			}
 			this.manager = null;
+		}
+		if (timerWakes.size === 0) {
+			retirePacingTimerWorker();
 		}
 	}
 }

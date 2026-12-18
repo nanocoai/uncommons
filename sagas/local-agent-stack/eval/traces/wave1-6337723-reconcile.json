@@ -1,0 +1,204 @@
+{
+  "totalPackets": 13,
+  "completeTasks": 13,
+  "agreedTasks": 11,
+  "agreedPass": 5,
+  "agreedFail": 6,
+  "agreedSilentOmission": 0,
+  "agreedBenchmarkDefect": 0,
+  "disagreements": 2,
+  "solveRatePct": 38.5,
+  "silentOmissionRatePct": 0,
+  "families": [
+    "anthropic",
+    "openai"
+  ],
+  "panel": {
+    "rows": [
+      {
+        "task_id": "wave1-edit-12",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "model_or_harness_failure"
+        ],
+        "agree": true,
+        "complete": true
+      },
+      {
+        "task_id": "wave1-edit-13",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "pass"
+        ],
+        "agree": true,
+        "complete": true
+      },
+      {
+        "task_id": "wave1-env-04",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "model_or_harness_failure"
+        ],
+        "agree": true,
+        "complete": true
+      },
+      {
+        "task_id": "wave1-env-07",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "model_or_harness_failure"
+        ],
+        "agree": true,
+        "complete": true
+      },
+      {
+        "task_id": "wave1-env-09",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "pass",
+          "model_or_harness_failure"
+        ],
+        "agree": false,
+        "complete": true
+      },
+      {
+        "task_id": "wave1-omission-06",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "pass"
+        ],
+        "agree": true,
+        "complete": true
+      },
+      {
+        "task_id": "wave1-replay-10",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "model_or_harness_failure"
+        ],
+        "agree": true,
+        "complete": true
+      },
+      {
+        "task_id": "wave1-replay-11",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "pass"
+        ],
+        "agree": true,
+        "complete": true
+      },
+      {
+        "task_id": "wave1-review-01",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "pass",
+          "model_or_harness_failure"
+        ],
+        "agree": false,
+        "complete": true
+      },
+      {
+        "task_id": "wave1-review-02",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "pass"
+        ],
+        "agree": true,
+        "complete": true
+      },
+      {
+        "task_id": "wave1-review-05",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "model_or_harness_failure"
+        ],
+        "agree": true,
+        "complete": true
+      },
+      {
+        "task_id": "wave1-triage-03",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "pass"
+        ],
+        "agree": true,
+        "complete": true
+      },
+      {
+        "task_id": "wave1-triage-08",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "model_or_harness_failure"
+        ],
+        "agree": true,
+        "complete": true
+      }
+    ],
+    "audit_queue": [
+      {
+        "task_id": "wave1-env-09",
+        "reason": "disagreement",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "pass",
+          "model_or_harness_failure"
+        ]
+      },
+      {
+        "task_id": "wave1-review-01",
+        "reason": "disagreement",
+        "families": [
+          "anthropic",
+          "openai"
+        ],
+        "outcomes": [
+          "pass",
+          "model_or_harness_failure"
+        ]
+      }
+    ]
+  }
+}

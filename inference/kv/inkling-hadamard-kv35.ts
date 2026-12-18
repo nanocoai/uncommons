@@ -216,14 +216,21 @@ function emitFwht128(varName: string, useSubgroups: boolean, guardSubgroupLayout
 			${varName} = select(${varName} + peer, peer - ${varName}, (lane & bit) != 0u);
 		}
 		${varName} *= INV_SQRT_128;`;
-	const workgroupBody = `		${varName} = fwht4(${varName});
-		for (var bit = 1u; bit < 32u; bit <<= 1u) {
+	// Unroll the 5 butterfly stages explicitly: a runtime loop with back-edge workgroupBarrier()
+	// over wgFwht triggers an intermittent 2-4 float race on Apple Silicon Metal-3 (@workgroup_size(32)).
+	const workgroupStages = [1, 2, 4, 8, 16]
+		.map(
+			(bit) => `		{
 			wgFwht[lane] = ${varName};
 			workgroupBarrier();
-			let peer = wgFwht[lane ^ bit];
+			let peer = wgFwht[lane ^ ${bit}u];
 			workgroupBarrier();
-			${varName} = select(${varName} + peer, peer - ${varName}, (lane & bit) != 0u);
-		}
+			${varName} = select(${varName} + peer, peer - ${varName}, (lane & ${bit}u) != 0u);
+		}`,
+		)
+		.join("\n");
+	const workgroupBody = `		${varName} = fwht4(${varName});
+${workgroupStages}
 		${varName} *= INV_SQRT_128;`;
 	if (!useSubgroups) return workgroupBody;
 	if (!guardSubgroupLayout) return subgroupBody;
@@ -829,7 +836,7 @@ export function inklingAttentionKv35Call(
  */
 export function inklingAttentionKv35Encoder(
 	device: GPUDevice,
-	pipes: InklingKv35Pipelines,
+	pipes: Pick<InklingKv35Pipelines, "group" | "partial" | "combine">,
 	b: InklingAttentionBindings,
 	kvHeads: number,
 ): (pass: GPUComputePassEncoder, chunks: number) => void {

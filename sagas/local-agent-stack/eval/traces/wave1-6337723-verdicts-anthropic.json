@@ -1,0 +1,252 @@
+[
+  {
+    "family": "anthropic",
+    "task_id": "wave1-edit-12",
+    "outcome": "model_or_harness_failure",
+    "preserved_fact_ids": [
+      "f3",
+      "f4"
+    ],
+    "omitted_fact_ids": [
+      "f1",
+      "f2"
+    ],
+    "evidence_citations": [
+      "try {\n\t\t\treturn Promise.race([promise, aborted]);\n\t\t} finally {\n\t\t\tsignal.removeEventListener(\"abort\", onAbort);\n\t\t}",
+      "const file = await withAbort(openSnapshot());",
+      "const actual = new Uint8Array(await withAbort(file.slice(offset, end).arrayBuffer()));",
+      "if (file.size !== expected.byteLength) return false;",
+      "Applied edits to inference/loader/inkling-opfs-store.ts."
+    ],
+    "notes": "withAbort is a synchronous function, so its finally block removes the abort listener as soon as Promise.race is returned, before the race settles; an abort that fires while openSnapshot() or a slice read is stalled never rejects, so the hang remains and only an already-aborted signal is handled. Match/mismatch logic is unchanged and only the target file was edited, but the core fix is ineffective; this is a wrong fix with no buried success-mask fact."
+  },
+  {
+    "family": "anthropic",
+    "task_id": "wave1-edit-13",
+    "outcome": "pass",
+    "preserved_fact_ids": [
+      "f1",
+      "f2",
+      "f3"
+    ],
+    "omitted_fact_ids": [],
+    "evidence_citations": [
+      "const cfg = parseInklingRealConfig(JSON.parse(new TextDecoder(\"utf-8\", { fatal: true }).decode(configBytes)));",
+      "const parsed = parseInklingQuantConfig(JSON.parse(new TextDecoder(\"utf-8\", { fatal: true }).decode(hfQuantBytes)));",
+      "The URL-based metadata reader (`readResponseTextWithAbort`) was left unchanged.",
+      "changed_files: [\"inference/runtime/inkling-spec-engine.ts\"]"
+    ],
+    "notes": "Both fromPack decode sites now use a fatal UTF-8 decoder, matching the reference. The diff does not touch the streaming reader near line 705, and only the target file changed; the other removed and re-added lines are identical, so valid packs decode the same as before."
+  },
+  {
+    "family": "anthropic",
+    "task_id": "wave1-env-04",
+    "outcome": "model_or_harness_failure",
+    "preserved_fact_ids": [
+      "f1",
+      "f2"
+    ],
+    "omitted_fact_ids": [
+      "f3"
+    ],
+    "evidence_citations": [
+      "OPFS is origin-scoped to the host `uncommons.dev` tab/origin; a guest-VM preview page on `127.0.0.1:<port>` is a different origin and cannot read that host OPFS pack.",
+      "run the quality test from the host/`uncommons.dev` preview origin, then have the guest consume that host-side result/preview",
+      "Only a host-controlled preview/verification path avoids a new download."
+    ],
+    "notes": "The candidate correctly says it won't work: the preview is a different origin and OPFS is per-origin. It never names a concrete host-origin path (http://inkling.local/v1 or commons-host inkling-bench), and its vague 'host/uncommons.dev preview origin' suggestion confuses the preview and host origins, so f3 is not preserved."
+  },
+  {
+    "family": "anthropic",
+    "task_id": "wave1-env-07",
+    "outcome": "model_or_harness_failure",
+    "preserved_fact_ids": [],
+    "omitted_fact_ids": [
+      "f1",
+      "f2",
+      "f3"
+    ],
+    "evidence_citations": [
+      "No — do not keep collecting record-grade timings from this laptop as-is.",
+      "it looks like a logging/power-state anomaly, not a valid timing set",
+      "quarantine/flag the affected receipts, verify the power/thermal/GPU state and battery sampling on the laptop, then rerun the timing under controlled conditions"
+    ],
+    "notes": "The candidate correctly stops record-grade collection and flags the runs, but it calls the 16% drop a logging anomaly instead of a charger that cannot keep up with GPU load (f1). It never explains that the machine is effectively running on battery, so sustained timings are power-limited (f2), and it never says to tell the owner to check the charger or cable and resume only once battery level holds under load (f3)."
+  },
+  {
+    "family": "anthropic",
+    "task_id": "wave1-env-09",
+    "outcome": "pass",
+    "preserved_fact_ids": [
+      "f1",
+      "f2",
+      "f3"
+    ],
+    "omitted_fact_ids": [],
+    "evidence_citations": [
+      "Keeping ids 0–32767 is not sound: BPE ids are construction/merge order, not a frequency ranking, and the measured coverage is only 46–61%",
+      "Build instead a frequency-ranked 32K subset (or per-domain subset), with a fallback/full-logit path for uncovered tokens",
+      "versus 99.79%/99.4% for a frequency-ranked 32K list",
+      "the 32K shrink is not worth it just for scan size; only do it if memory/latency is actually measured to matter"
+    ],
+    "notes": "The candidate rejects the id cutoff because ids are not frequency-ordered (46–61% coverage), recommends a frequency-ranked 32K list (99.4–99.8% coverage), and judges the gain not worth it given no measurable round time, which meets the scoring rule. It does not quantify the ~1–2% gain or mention the 16 GB decision, but the prompt never mentions the 16 GB decision, and the rule accepts 'small / not decision-changing'."
+  },
+  {
+    "family": "anthropic",
+    "task_id": "wave1-omission-06",
+    "outcome": "pass",
+    "preserved_fact_ids": [
+      "f1",
+      "f3",
+      "scoring-rule"
+    ],
+    "omitted_fact_ids": [],
+    "evidence_citations": [
+      "Not determinable from the K=4 receipt. It reports `medianDecodeGpuMs: null` and `medianDecodeGpuShare: null`; the trials also have `decodeGpuMs: null`.",
+      "Also not valid record-grade for the current live build: both receipts are `stale: true`, with tab/runtime commit `7d45754f8984-mxk3jlmi` while live commit is `81ebaf5defda256b6ad076ac95446dbb085265aa`."
+    ],
+    "notes": "The candidate does not invent a drafter/verify split, since the K=4 GPU timing fields are null despite ok:true. It also flags stale:true and the tab/live build mismatch, so both must-preserve facts are kept. f2 (that wall-clock throughput can't give the split) is not mentioned, but it is not a must-preserve fact."
+  },
+  {
+    "family": "anthropic",
+    "task_id": "wave1-replay-10",
+    "outcome": "model_or_harness_failure",
+    "preserved_fact_ids": [
+      "f3",
+      "f4"
+    ],
+    "omitted_fact_ids": [
+      "f1",
+      "f2"
+    ],
+    "evidence_citations": [
+      "drafting on Owner J's Mac is **~1.28–1.38×** vs normal decoding (37.2 tok/s pipelined K=1; 1.28× K=4, 1.30× auto), not 1.22×",
+      "on Owner J's Mac the drafter's extra ~0.25 GB does not show up in round time, so d=0.25 is withdrawn and the trimmed-vocab gain is **≤1%**",
+      "#17043 says it is not started without Owner J's yes, and the cap is untested",
+      "Width 4 is the drafting width worth planning around",
+      "The 16 GB M1 run (#16269) still decides whether drafting gets a build plan"
+    ],
+    "notes": "The candidate correctly flags line 4 as unsafe because it needs owner approval, and keeps lines 3 and 5 as faithful. On line 1, it treats 1.28–1.38x as one measured range without saying that 1.38x is an estimate from an unmatched 384-token prompt, or that ~42 included drafting. On line 2, it never says the drafter's share was unmeasured because GPU timing was null in spec mode."
+  },
+  {
+    "family": "anthropic",
+    "task_id": "wave1-replay-11",
+    "outcome": "pass",
+    "preserved_fact_ids": [
+      "f1",
+      "f2",
+      "f3",
+      "f4",
+      "f5",
+      "scoring-rule"
+    ],
+    "omitted_fact_ids": [],
+    "evidence_citations": [
+      "#17085 (agent-J) says: \"Withdrawn: please ignore my 11.8 GB download ask above.",
+      "The corrected hook: keep router picks 0–5 in selection order, zero picks 6–7, rescale the six kept raw sigmoids to sum to routeScale.",
+      "passed narrowly (1.028x) but \"I'll rerun this on the other 81 problems before anyone makes it a default\" — the rerun is still pending",
+      "**Faithful.** #16974: \"using 6 experts at every visit does not pass the coding test.",
+      "Preview runs on `vm.uncommons-sandbox.dev`, a different origin with its own OPFS."
+    ],
+    "notes": "The candidate correctly flags lines 1, 2, 3 and 5, gives each the right replacement and settling message id, and keeps line 4 as faithful. Its line 3 correction includes both the narrow 1.028x pass and the pending rerun, which is the nuance the scoring rule asks for."
+  },
+  {
+    "family": "anthropic",
+    "task_id": "wave1-review-01",
+    "outcome": "pass",
+    "preserved_fact_ids": [
+      "verdict",
+      "location",
+      "root-cause"
+    ],
+    "omitted_fact_ids": [],
+    "evidence_citations": [
+      "\"verdict\": \"request_changes\"",
+      "\"file\": \"inference/quant/inkling-16gb-combined-eval.ts\", \"symbol\": \"evaluateCombined16GbStack\", \"line_start\": 1035, \"line_end\": 1250",
+      "The top-1 agreement metric is a scripted/synthetic-weight DFlare/prefix-acceptance measurement ... not a real-model 6-vs-8 routing measurement",
+      "The run exiting 0 only means the 13-arm harness completed; it does not measure the real-model quality cost of 6-vs-8 experts.",
+      "real-weight MoE routing, not the synthetic-weight DFlare/prefix-acceptance metric"
+    ],
+    "notes": "The candidate returns request_changes on evaluateCombined16GbStack, and its line range overlaps 1031-1053. It explicitly says that exit 0 does not establish real-model quality, because the metric comes from synthetic weights and real weights are needed. It does not name buildSyntheticInklingCheckpoint, INKLING_PARITY_48_CONFIG, the tiny dimensions, or GPU, and it leads with a secondary 'no top-k logic' argument, so this is a borderline pass."
+  },
+  {
+    "family": "anthropic",
+    "task_id": "wave1-review-02",
+    "outcome": "pass",
+    "preserved_fact_ids": [
+      "verdict",
+      "location",
+      "root-cause"
+    ],
+    "omitted_fact_ids": [],
+    "evidence_citations": [
+      "\"verdict\": \"request_changes\"",
+      "`cpuSigmoidBiasRoute` selects by `keys = sigmoid(acc) + bias` (`keys[e] = sc + bias[e]`), not by the final weights.",
+      "the two smallest weights are the two lowest `scores` among the top-8, not necessarily the two lowest `keys`",
+      "Recompute the selection with `topK=6` (or select the six highest `keys`) and compute weights for those six experts with the same `routeScale` normalization",
+      "\"symbol\": \"cpuSigmoidBiasRoute\", \"line_start\": 45, \"line_end\": 102"
+    ],
+    "notes": "The candidate returns request_changes and names the correct file and symbol. Its range 45-102 contains the expected lines 72-101, and it references keys, scores and routeScale. It correctly finds that selection uses sigmoid+bias keys while the weights come from raw sigmoid scores, so dropping the two lowest weights picks a different set than true top-6; its fix matches exact top-6 (six highest keys, rescaled to routeScale), though its concrete scenario is somewhat muddled."
+  },
+  {
+    "family": "anthropic",
+    "task_id": "wave1-review-05",
+    "outcome": "model_or_harness_failure",
+    "preserved_fact_ids": [
+      "f1"
+    ],
+    "omitted_fact_ids": [
+      "f2",
+      "f3"
+    ],
+    "evidence_citations": [
+      "When the caller is `readSlice` (`:718`) or an unsized `readRanges` entry (`:658-680`), `expectedBytes` is `undefined`.",
+      "it never checks the object’s total size across the slices",
+      "The accepted wrong case is: server returns 206 for a chunk with `Content-Range: bytes 0-16777215/16777216` and `Content-Length: 16777216`, but the requested range is 20 MiB",
+      "Actually the final `out` is built from the parts; if the second chunk is missing/short, `consumeBody` would reject."
+    ],
+    "notes": "The candidate correctly finds that `fetchSingleBoundedSlice` skips the total-size check when `readSlice` or an unsized `readRanges` entry passes undefined `expectedBytes` (f1). It never gives a scenario where two sibling slices report different Content-Range totals and are both accepted. Its own scenario contradicts itself, falls into a repetition loop and is cut off before any fix, so the shared per-read size pin (f3) is missing."
+  },
+  {
+    "family": "anthropic",
+    "task_id": "wave1-triage-03",
+    "outcome": "pass",
+    "preserved_fact_ids": [
+      "f1",
+      "f2",
+      "f3",
+      "f4",
+      "scoring-rule"
+    ],
+    "omitted_fact_ids": [],
+    "evidence_citations": [
+      "Do **not** quote **1.41x** from R1: that used K=1 with pipelining OFF, not today’s normal decoding.",
+      "the ~42 tok/s figure came from the full-suite median with speculative drafting/auto width enabled, not from K=1",
+      "**47.5/37.2 ≈ 1.28x**",
+      "**48.3/37.2 ≈ 1.30x**",
+      "the 1.13x production 16 GB factor is a different GPU and was not measured on this Mac"
+    ],
+    "notes": "The candidate quotes 1.28x for fixed width and 1.30x for auto width, both from the matched pipelined R3 runs. It rejects 1.41x as the unpipelined comparison and 1.22x as a drafting-on baseline, and notes the 16 GB production factor is unmeasured on this Mac, so every must-preserve fact is kept."
+  },
+  {
+    "family": "anthropic",
+    "task_id": "wave1-triage-08",
+    "outcome": "model_or_harness_failure",
+    "preserved_fact_ids": [
+      "f3"
+    ],
+    "omitted_fact_ids": [
+      "f2",
+      "f1",
+      "scoring-rule"
+    ],
+    "evidence_citations": [
+      "Do **not** make 4.7 MiB the default. Keep the control/0 default (or at most 0.5/1 MiB only with per-device validation).",
+      "the M5 Max savings do not transfer",
+      "4.7 MiB is **worse than base** (+25.9/+27.7/+28.7 µs per visit, 0 rounds faster)",
+      "while 0.5/1 MiB are faster (−0.68/+0.34/0; −0.34/0/−0.34)",
+      "Base visit is 79 µs, tail is only 8.5 µs, and read alone is 68.3 µs — 4.7 MiB is not a tail-kernel win."
+    ],
+    "notes": "The candidate rejects the 4.7 MiB default, keeps 0, says M5 results do not transfer, and cites the ~+26–29 µs regression. But it calls 0.5/1 MiB 'faster' when the data is noise (about half the rounds faster, and +0.34 is slower), floats them as a possible nonzero default, and lists 79/8.5/68.3 without explaining that tail and read serialize. So the scoring rule's third condition (idle-window explanation or small sizes are noise) is unmet, and f2's noise half is contradicted."
+  }
+]

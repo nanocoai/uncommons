@@ -121,7 +121,7 @@ import {
 	q4ScreenedFoldWGSL,
 	type Q4DrafterPipelines,
 } from "../webgpu/inkling-dspark-q4-drafter.ts";
-import { SAMPLE_PARAMS_BYTES, compileSampledPipeline, sampledScreenedFoldWGSL, writeSampleParams, type InklingSampling } from "../webgpu/inkling-sampling.ts";
+import { SAMPLE_PARAMS_BYTES, compileSampledPipeline, sampledScreenedFoldWGSL, snapshotSampling, writeSampleParams, type InklingSampling } from "../webgpu/inkling-sampling.ts";
 import { encodeSafetensors, type RawTensorInput } from "./inkling-real-reference.ts";
 import { InklingStateSnapshots, kvPrefixBytes, type InklingExportedState, type InklingStateSnapshot } from "./inkling-kv-checkpoints.ts";
 
@@ -282,6 +282,149 @@ function resolveDraftKvFormat(format?: InklingDraftKvFormat): InklingDraftKvForm
 
 function isQ4Binding(source: InklingDrafterUnembedSource): source is InklingDrafterQ4Binding {
 	return typeof source === "object" && source !== null && !(source instanceof Uint8Array) && "format" in source;
+}
+
+function destroyResourceSafely(resource: { destroy(): void } | null | undefined): void {
+	if (!resource) return;
+	try {
+		resource.destroy();
+	} catch {
+		// Best-effort GPU resource teardown so remaining buffers are always released.
+	}
+}
+
+function destroyBuffers(buffers: Iterable<{ destroy(): void }>): void {
+	for (const b of buffers) destroyResourceSafely(b);
+}
+
+function unmapSafely(buffer: GPUBuffer | null | undefined): void {
+	if (!buffer) return;
+	try {
+		buffer.unmap();
+	} catch {
+		// Best-effort unmap cleanup on lost/already-unmapped staging buffers.
+	}
+}
+
+function abortReason(signal: AbortSignal): unknown {
+	return signal.reason !== undefined ? signal.reason : new DOMException("The operation was aborted.", "AbortError");
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	void promise.catch(() => {});
+	if (!signal) return promise;
+	if (signal.aborted) return Promise.reject(abortReason(signal));
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => {
+			signal.removeEventListener("abort", onAbort);
+			reject(abortReason(signal));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(err) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(err);
+			},
+		);
+	});
+}
+
+interface DualErrorScopePair {
+	validation: Promise<GPUError | null>;
+	oom: Promise<GPUError | null>;
+}
+
+function pushDualErrorScopes(device: GPUDevice): void {
+	device.pushErrorScope("out-of-memory");
+	try {
+		device.pushErrorScope("validation");
+	} catch (err) {
+		try {
+			void device.popErrorScope().catch(() => {});
+		} catch {
+			// Best-effort cleanup of the outer out-of-memory scope.
+		}
+		throw err;
+	}
+}
+
+function popDualErrorScopes(device: GPUDevice): DualErrorScopePair {
+	let validation!: Promise<GPUError | null>;
+	let validationErr: unknown;
+	let hasValidationErr = false;
+	try {
+		validation = device.popErrorScope();
+	} catch (err) {
+		hasValidationErr = true;
+		validationErr = err;
+	}
+	let oom!: Promise<GPUError | null>;
+	let oomErr: unknown;
+	let hasOomErr = false;
+	try {
+		oom = device.popErrorScope();
+	} catch (err) {
+		hasOomErr = true;
+		oomErr = err;
+	}
+	if (!hasValidationErr) void validation.catch(() => {});
+	if (!hasOomErr) void oom.catch(() => {});
+	if (hasValidationErr) throw validationErr;
+	if (hasOomErr) throw oomErr;
+	return { validation, oom };
+}
+
+function runScoped<T>(device: GPUDevice, pendingScopes: DualErrorScopePair[], fn: () => T): T {
+	pushDualErrorScopes(device);
+	let thrown: unknown;
+	let failed = false;
+	let result!: T;
+	try {
+		result = fn();
+	} catch (err) {
+		failed = true;
+		thrown = err;
+	}
+	let popped: DualErrorScopePair | null = null;
+	let popErr: unknown;
+	let hasPopErr = false;
+	try {
+		popped = popDualErrorScopes(device);
+	} catch (err) {
+		hasPopErr = true;
+		popErr = err;
+	}
+	if (popped && !failed) pendingScopes.push(popped);
+	if (failed) throw thrown;
+	if (hasPopErr) throw popErr;
+	return result;
+}
+
+async function drainGpu(
+	device: GPUDevice,
+	pendingScopes: DualErrorScopePair[],
+	signal: AbortSignal | undefined,
+	context: string,
+): Promise<void> {
+	const scopes = pendingScopes.splice(0);
+	const scopePromises = scopes.map((s) => Promise.all([s.validation, s.oom]));
+	for (const p of scopePromises) void p.catch(() => {});
+	const workDone = device.queue.onSubmittedWorkDone();
+	void workDone.catch(() => {});
+	const settled = await awaitWithAbort(Promise.all([workDone, ...scopePromises]), signal);
+	for (let i = 1; i < settled.length; i++) {
+		const [validationErr, oomErr] = settled[i] as [GPUError | null, GPUError | null];
+		if (oomErr) {
+			throw new Error(`${context}: WebGPU out of memory: ${oomErr.message}`, { cause: oomErr });
+		}
+		if (validationErr) {
+			throw new Error(`${context}: WebGPU validation error: ${validationErr.message}`, { cause: validationErr });
+		}
+	}
 }
 
 function checkedGpuSlice(
@@ -1699,12 +1842,12 @@ export async function readPackedDraftVocab(pack: { readonly manifest: { readonly
 		typeof sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(sha256)) {
 		throw new RangeError("Pack draftVocab must be a bounded SHA-256 pinned u32le asset");
 	}
-	const raw = await pack.readObject("draftVocab");
+	const raw = await awaitWithAbort(pack.readObject("draftVocab", signal ? { signal } : undefined), signal);
 	signal?.throwIfAborted();
 	if (!(raw instanceof Uint8Array) || raw.byteLength !== expectedBytes) throw new RangeError("Pack draftVocab byte length mismatch");
 	const owned = new Uint8Array(raw.byteLength);
 	owned.set(raw);
-	const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", owned));
+	const hash = new Uint8Array(await awaitWithAbort(crypto.subtle.digest("SHA-256", owned), signal));
 	signal?.throwIfAborted();
 	const actual = Array.from(hash, (b) => b.toString(16).padStart(2, "0")).join("");
 	if (actual !== sha256.toLowerCase()) throw new RangeError("Pack draftVocab SHA-256 mismatch");
@@ -1777,6 +1920,9 @@ export class InklingDFlareDrafter {
 	private readonly useScreenedVocab: boolean;
 	private destroyed = false;
 	private busy = false;
+	private importInFlight = false;
+	private activeExports = 0;
+	private retiredPendingExportBuffers: GPUBuffer[] = [];
 	/** Per-call uniforms of already-submitted legacy `gpuOnly` drafts/commits, destroyed at the next drafter call. */
 	private deferredUniforms: GPUBuffer[] = [];
 	/** Per-call uniforms of an unsubmitted legacy `encodeDraftBlock`, kept alive across `encodeCommitFromGpu` in the same batch. */
@@ -1795,6 +1941,7 @@ export class InklingDFlareDrafter {
 	private readonly draftDynUniformBuf: GPUBuffer;
 	private readonly draftDynStaging: Uint8Array;
 	private readonly commitDynUniformBuf: GPUBuffer;
+	private wideCommitUpload?: { data: ArrayBuffer; buffer: GPUBuffer };
 	private readonly commitDynStaging: Uint8Array;
 	private readonly staticUniformBuf: GPUBuffer;
 	private readonly staticCommitMixSlices: BufferSlice[][];
@@ -1818,6 +1965,7 @@ export class InklingDFlareDrafter {
 	private readonly foldEntries: [number, GPUBuffer | BufferSlice][][] = [];
 	/** See `setSampling`. */
 	private sampling: InklingSampling | null = null;
+	private samplingEpoch = 0;
 	/** Sampled fold with one params slice per draft step, built on the first sampled turn. */
 	private sampledFold: { pipe: GPUComputePipeline; params: GPUBuffer; stage: ArrayBuffer; bgs: GPUBindGroup[] } | null = null;
 	private readonly bakedFinBgs: GPUBindGroup[];
@@ -1863,6 +2011,7 @@ export class InklingDFlareDrafter {
 	/** Positions currently allocated in each global-layer context KV cache (grows up to maxGlobalPositions). */
 	private allocatedGlobalPositions: number;
 	private globalGrowth: Promise<void> | null = null;
+	private resetEpoch = 0;
 	/** Use the grouped draft attention when it is available; can be toggled between drafts (see `groupedBlockAttention`). */
 	useGroupedBlockAttention: boolean;
 	private readonly q4Pipes: Q4DrafterPipelines | null;
@@ -1954,7 +2103,6 @@ export class InklingDFlareDrafter {
 			if (this.drafterFormat !== "q4") {
 				throw new RangeError("Pre-quantized MTP pack weights require drafterFormat: 'q4'");
 			}
-			this.ownedBuffers.push(...preQuantizedQ4.ownedBuffers);
 		}
 		this.maxGlobalPositions = opts.maxGlobalPositions ?? 256;
 		if (!Number.isSafeInteger(this.maxGlobalPositions) || this.maxGlobalPositions < 1) throw new RangeError("maxGlobalPositions must be a positive integer");
@@ -2095,7 +2243,7 @@ export class InklingDFlareDrafter {
 					const quantPipe = mkPipe("dflare_quantize_bf16_to_q4", QUANTIZE_BF16_TO_Q4_G64_WGSL);
 					const bufIds = new Map<GPUBuffer, number>();
 					const dedup = new Map<string, Q4MatrixSlice>();
-					const enc = device.createCommandEncoder();
+					const enc = device.createCommandEncoder({ label: "dspark_load" });
 					const pass = enc.beginComputePass();
 					pass.setPipeline(quantPipe);
 					const quantizeSlice = (src: BufferSlice, rows: number, cols: number): Q4MatrixSlice => {
@@ -2238,7 +2386,7 @@ export class InklingDFlareDrafter {
 				const lo4 = mkBuf(S * lo4Words * 4, GPUBufferUsage.STORAGE);
 				const meta = mkBuf(S * metaWords * 4, GPUBufferUsage.STORAGE);
 				const gatherPipe = mkPipe("dflare_gather_unembed_rows", GATHER_ROWS_WGSL);
-				const enc = device.createCommandEncoder();
+				const enc = device.createCommandEncoder({ label: "dspark_load" });
 				const pass = enc.beginComputePass();
 				pass.setPipeline(gatherPipe);
 				for (const [src, dst, words] of [[this.unembedQ4.lo4, lo4, lo4Words], [this.unembedQ4.meta, meta, metaWords]] as const) {
@@ -2625,10 +2773,14 @@ export class InklingDFlareDrafter {
 				this.tsReadBuf = null;
 			}
 		} catch (err) {
-			// Factories own source banks; a failed constructor must release its partial outputs.
-			this.tsQuerySet?.destroy();
-			for (const b of this.ownedBuffers) b.destroy();
+			// Factories own source banks and pre-quantized buffers until construction succeeds;
+			// a failed constructor releases only its partial outputs.
+			destroyResourceSafely(this.tsQuerySet);
+			destroyBuffers(this.ownedBuffers);
 			throw err;
+		}
+		if (preQuantizedQ4) {
+			this.ownedBuffers.push(...preQuantizedQ4.ownedBuffers);
 		}
 	}
 
@@ -2719,7 +2871,7 @@ export class InklingDFlareDrafter {
 				releasableSourceBufs,
 			);
 		} catch (err) {
-			for (const b of bankBuffers) b.destroy();
+			destroyBuffers(bankBuffers);
 			throw err;
 		}
 	}
@@ -2738,10 +2890,9 @@ export class InklingDFlareDrafter {
 		opts = snapshotDraftVocab(opts, cfg, drafterFormat);
 		const { signal } = opts;
 		signal?.throwIfAborted();
-		const fetchFn: typeof fetch = (input, init) => fetch(input, { ...init, signal });
 		const embedSource = checkedWeightSource(device, embedWeight, cfg, "embed");
 		const unembedSource = checkedUnembedSource(device, unembedWeight, cfg, drafterFormat);
-		const header = await fetchSafetensorsHeader(mtpUrl, { fetchFn });
+		const header = await fetchSafetensorsHeader(mtpUrl, { signal });
 		signal?.throwIfAborted();
 		const expected = expectedMtpShapesForConfig(cfg);
 		for (const [name, shape] of expected) {
@@ -2763,6 +2914,7 @@ export class InklingDFlareDrafter {
 		let quantLoaded: LoadedSafetensorsBanks | null = null;
 		const extraBufs: GPUBuffer[] = [];
 		const releasableSourceBufs: GPUBuffer[] = [];
+		const pendingScopes: DualErrorScopePair[] = [];
 		try {
 			let stats: SafetensorsStreamStats;
 			let resolveSlice: (name: string) => BufferSlice;
@@ -2777,6 +2929,7 @@ export class InklingDFlareDrafter {
 					onProgress: opts.onProgress,
 					signal,
 				});
+				signal?.throwIfAborted();
 				quantLoaded = await streamSafetensorsToGpu(device, mtpUrl, quantHeader, qPlan, {
 					useOpfs: opts.useOpfsCache ?? true,
 					cacheKey: opts.cacheKey ? `${opts.cacheKey}:q4src` : undefined,
@@ -2815,7 +2968,7 @@ export class InklingDFlareDrafter {
 			}
 
 			signal?.throwIfAborted();
-			const { bytes: fuseBytes } = await fetchSafetensorsTensor(mtpUrl, header, "fuse_weight", { fetchFn });
+			const { bytes: fuseBytes } = await fetchSafetensorsTensor(mtpUrl, header, "fuse_weight", { signal });
 			signal?.throwIfAborted();
 			const upShared = (source: InklingDrafterWeightSource, isReleasable: boolean): BufferSlice => {
 				if (!(source instanceof Uint8Array)) return source;
@@ -2826,34 +2979,37 @@ export class InklingDFlareDrafter {
 				device.queue.writeBuffer(buf, 0, ab);
 				return { buffer: buf, offset: 0, size: ab.byteLength };
 			};
-			const embedSlice = upShared(embedSource, false);
-			const unembedSlice: BufferSlice | InklingDrafterQ4Binding = isQ4Binding(unembedSource)
-				? unembedSource
-				: upShared(unembedSource, splitSources);
-			const allBanks = [...retainedLoaded.buffers, ...(quantLoaded?.buffers ?? []), ...extraBufs];
-			drafter = new InklingDFlareDrafter(
-				device,
-				cfg,
-				allBanks,
-				resolveSlice,
-				fuseBytes,
-				embedSlice,
-				unembedSlice,
-				opts,
-				stats,
-				releasableSourceBufs,
-			);
-			if (splitSources) await drafter.releaseQuantizedSourceBanks();
+			drafter = runScoped(device, pendingScopes, () => {
+				const embedSlice = upShared(embedSource, false);
+				const unembedSlice: BufferSlice | InklingDrafterQ4Binding = isQ4Binding(unembedSource)
+					? unembedSource
+					: upShared(unembedSource, splitSources);
+				const allBanks = [...retainedLoaded!.buffers, ...(quantLoaded?.buffers ?? []), ...extraBufs];
+				return new InklingDFlareDrafter(
+					device,
+					cfg,
+					allBanks,
+					resolveSlice,
+					fuseBytes,
+					embedSlice,
+					unembedSlice,
+					opts,
+					stats,
+					releasableSourceBufs,
+				);
+			});
+			await drainGpu(device, pendingScopes, signal, "InklingDFlareDrafter.fromUrl");
+			if (splitSources) await drafter.releaseQuantizedSourceBanks(signal);
 			signal?.throwIfAborted();
 			return drafter;
 		} catch (err) {
 			if (drafter) {
-				drafter.destroy();
+				destroyResourceSafely(drafter);
 				throw err;
 			}
-			for (const b of extraBufs) b.destroy();
-			quantLoaded?.destroy();
-			retainedLoaded?.destroy();
+			destroyBuffers(extraBufs);
+			destroyResourceSafely(quantLoaded);
+			destroyResourceSafely(retainedLoaded);
 			throw err;
 		}
 	}
@@ -2881,6 +3037,7 @@ export class InklingDFlareDrafter {
 		const embedSource = checkedWeightSource(device, embedWeight, cfg, "embed");
 		const unembedSource = checkedUnembedSource(device, unembedWeight, cfg, drafterFormat);
 		if (packedDraftVocab) opts = { ...opts, draftVocab: await readPackedDraftVocab(pack, cfg, opts.signal) };
+		opts.signal?.throwIfAborted();
 
 		const mtpByName = new Map<string, PreQuantizedPackTensor>();
 		for (const raw of pack.manifest.tensors ?? []) {
@@ -2892,6 +3049,13 @@ export class InklingDFlareDrafter {
 		if (mtpByName.size === 0) {
 			throw new Error(`Pack "${pack.manifest.profile}" does not contain pre-quantized MTP drafter tensors`);
 		}
+
+		const maxBufferBytes = Math.min(
+			opts.maxBankBytes ?? device.limits.maxBufferSize,
+			device.limits.maxBufferSize,
+			device.limits.maxStorageBufferBindingSize,
+		);
+		const alignBytes = Math.max(256, device.limits.minStorageBufferOffsetAlignment);
 
 		const expected = expectedMtpShapesForConfig(cfg);
 		const rawGpuTensors: PreQuantizedPackTensor[] = [];
@@ -2912,6 +3076,12 @@ export class InklingDFlareDrafter {
 						`Pack MTP Q4_G64 byte mismatch for ${name}: got (${lo4.bytes}, ${meta.bytes}), expected (${sizes.lo4Bytes}, ${sizes.metaBytes})`,
 					);
 				}
+				if (!Number.isSafeInteger(lo4.globalOffset) || lo4.globalOffset < 0 || !Number.isSafeInteger(meta.globalOffset) || meta.globalOffset < 0) {
+					throw new RangeError(`Pack MTP Q4_G64 invalid globalOffset for ${name}`);
+				}
+				if (Math.max(4, alignUp4(sizes.lo4Bytes)) > maxBufferBytes || Math.max(4, alignUp4(sizes.metaBytes)) > maxBufferBytes) {
+					throw new RangeError(`Pack MTP Q4_G64 tensor ${name} exceeds maxBufferBytes (${maxBufferBytes} B)`);
+				}
 				q4Specs.push({ name, lo4, meta, lo4Bytes: sizes.lo4Bytes, metaBytes: sizes.metaBytes });
 			} else {
 				const t = mtpByName.get(name);
@@ -2919,9 +3089,12 @@ export class InklingDFlareDrafter {
 				if (
 					!t ||
 					t.encoding !== "raw_bf16" ||
+					!Array.isArray(t.shape) ||
 					t.shape.length !== shape.length ||
 					t.shape.some((d, i) => d !== shape[i]) ||
-					t.bytes !== expectedBytes
+					t.bytes !== expectedBytes ||
+					!Number.isSafeInteger(t.globalOffset) ||
+					t.globalOffset < 0
 				) {
 					throw new RangeError(`Pack MTP raw tensor mismatch for ${name}`);
 				}
@@ -2932,42 +3105,72 @@ export class InklingDFlareDrafter {
 		}
 		if (!fuseTensor) throw new RangeError("Pack MTP missing fuse_weight");
 
-		const maxBufferBytes = Math.min(
-			opts.maxBankBytes ?? device.limits.maxBufferSize,
-			device.limits.maxBufferSize,
-			device.limits.maxStorageBufferBindingSize,
-		);
-		const alignBytes = Math.max(256, device.limits.minStorageBufferOffsetAlignment);
 		const bankPlan = planPackRawGpuBanks(rawGpuTensors, maxBufferBytes, alignBytes);
 
 		const bankBuffers: GPUBuffer[] = [];
 		const q4OwnedBuffers: GPUBuffer[] = [];
 		const extraBufs: GPUBuffer[] = [];
 		const releasableSourceBufs: GPUBuffer[] = [];
+		const pendingScopes: DualErrorScopePair[] = [];
+		let drafter: InklingDFlareDrafter | undefined;
 		let queuedUploadBytes = 0;
-		const uploads = new PackUploadQueue();
+		const uploadAbort = new AbortController();
+		const externalSignal = opts.signal;
+		const onExternalAbort = () => {
+			uploadAbort.abort(externalSignal ? abortReason(externalSignal) : undefined);
+		};
+		if (externalSignal) {
+			if (externalSignal.aborted) onExternalAbort();
+			else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+		}
+		const uploadSignal = uploadAbort.signal;
+		const uploads = new PackUploadQueue((err) => uploadAbort.abort(err));
 
-		const reserveUpload = async (alignedBytes: number) => {
-			if (queuedUploadBytes + alignedBytes > PACK_UPLOAD_CHUNK_BYTES) {
-				await device.queue.onSubmittedWorkDone();
-				queuedUploadBytes = 0;
+		let reserveTail: Promise<void> = Promise.resolve();
+		const submitUpload = async (alignedBytes: number, write: () => void) => {
+			uploadSignal.throwIfAborted();
+			let release!: () => void;
+			const turn = new Promise<void>((r) => {
+				release = r;
+			});
+			const prev = reserveTail;
+			reserveTail = prev.then(() => turn, () => turn);
+			try {
+				await awaitWithAbort(prev, uploadSignal);
+				uploadSignal.throwIfAborted();
+				if (queuedUploadBytes > 0 && queuedUploadBytes + alignedBytes > PACK_UPLOAD_CHUNK_BYTES) {
+					await awaitWithAbort(device.queue.onSubmittedWorkDone(), uploadSignal);
+					queuedUploadBytes = 0;
+				}
+				uploadSignal.throwIfAborted();
+				write();
+				queuedUploadBytes += alignedBytes;
+			} finally {
+				release();
 			}
-			queuedUploadBytes += alignedBytes;
 		};
 		const readSlice = (offset: number, length: number): Promise<Uint8Array> => {
-			opts.signal?.throwIfAborted();
-			return pack.readTensorSlice ? pack.readTensorSlice(offset, length, { signal: opts.signal }) : pack.readGlobal(offset, length);
+			uploadSignal.throwIfAborted();
+			const p = pack.readTensorSlice
+				? pack.readTensorSlice(offset, length, { signal: uploadSignal })
+				: pack.readGlobal(offset, length, { signal: uploadSignal });
+			return awaitWithAbort(p, uploadSignal);
 		};
 
 		try {
 			const fuseBytes = await readSlice(fuseTensor.globalOffset, fuseTensor.bytes);
-			opts.signal?.throwIfAborted();
+			uploadSignal.throwIfAborted();
+			if (fuseBytes.byteLength !== fuseTensor.bytes) {
+				throw new RangeError(`Pack MTP fuse_weight short read: got ${fuseBytes.byteLength} B, expected ${fuseTensor.bytes} B`);
+			}
 			for (const bank of bankPlan.banks) {
-				opts.signal?.throwIfAborted();
-				const buf = device.createBuffer({
-					size: Math.max(4, bank.byteLength),
-					usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-				});
+				uploadSignal.throwIfAborted();
+				const buf = runScoped(device, pendingScopes, () =>
+					device.createBuffer({
+						size: Math.max(4, bank.byteLength),
+						usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+					}),
+				);
 				bankBuffers.push(buf);
 				for (const s of bank.slices) {
 					await uploads.stream(
@@ -2979,26 +3182,29 @@ export class InklingDFlareDrafter {
 						s.bankOffset,
 						PACK_UPLOAD_CHUNK_BYTES,
 						undefined,
-						reserveUpload,
+						{ submit: submitUpload },
 						readSlice,
-						opts.signal,
+						uploadSignal,
 					);
 				}
 			}
 
 			const q4ByName = new Map<string, Q4MatrixSlice>();
 			for (const sp of q4Specs) {
-				opts.signal?.throwIfAborted();
-				const lo4Buf = device.createBuffer({
-					size: Math.max(4, alignUp4(sp.lo4Bytes)),
-					usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+				uploadSignal.throwIfAborted();
+				const [lo4Buf, metaBuf] = runScoped(device, pendingScopes, () => {
+					const lo4 = device.createBuffer({
+						size: Math.max(4, alignUp4(sp.lo4Bytes)),
+						usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+					});
+					q4OwnedBuffers.push(lo4);
+					const meta = device.createBuffer({
+						size: Math.max(4, alignUp4(sp.metaBytes)),
+						usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+					});
+					q4OwnedBuffers.push(meta);
+					return [lo4, meta] as const;
 				});
-				q4OwnedBuffers.push(lo4Buf);
-				const metaBuf = device.createBuffer({
-					size: Math.max(4, alignUp4(sp.metaBytes)),
-					usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-				});
-				q4OwnedBuffers.push(metaBuf);
 				await uploads.stream(
 					device,
 					pack,
@@ -3008,9 +3214,9 @@ export class InklingDFlareDrafter {
 					0,
 					PACK_UPLOAD_CHUNK_BYTES,
 					undefined,
-					reserveUpload,
+					{ submit: submitUpload },
 					readSlice,
-					opts.signal,
+					uploadSignal,
 				);
 				await uploads.stream(
 					device,
@@ -3021,9 +3227,9 @@ export class InklingDFlareDrafter {
 					0,
 					PACK_UPLOAD_CHUNK_BYTES,
 					undefined,
-					reserveUpload,
+					{ submit: submitUpload },
 					readSlice,
-					opts.signal,
+					uploadSignal,
 				);
 				q4ByName.set(sp.name, {
 					lo4: { buffer: lo4Buf, offset: 0, size: sp.lo4Bytes },
@@ -3041,13 +3247,16 @@ export class InklingDFlareDrafter {
 				device.queue.writeBuffer(buf, 0, ab);
 				return { buffer: buf, offset: 0, size: ab.byteLength };
 			};
-			const embedSlice = upShared(embedSource, false);
-			const unembedSlice: BufferSlice | InklingDrafterQ4Binding = isQ4Binding(unembedSource)
-				? unembedSource
-				: upShared(unembedSource, splitUnembed);
+			const [embedSlice, unembedSlice] = runScoped(device, pendingScopes, () => {
+				const embed = upShared(embedSource, false);
+				const unembed: BufferSlice | InklingDrafterQ4Binding = isQ4Binding(unembedSource)
+					? unembedSource
+					: upShared(unembedSource, splitUnembed);
+				return [embed, unembed] as const;
+			});
 
-			await uploads.finish();
-			await device.queue.onSubmittedWorkDone();
+			await awaitWithAbort(uploads.finish(), uploadSignal);
+			await drainGpu(device, pendingScopes, uploadSignal, "InklingDFlareDrafter.fromPack");
 			opts.signal?.throwIfAborted();
 
 			const resolveSlice = (name: string): BufferSlice => {
@@ -3056,34 +3265,40 @@ export class InklingDFlareDrafter {
 				return { buffer: bankBuffers[loc.bankIndex]!, offset: loc.bankOffset, size: alignUp4(loc.byteLength) };
 			};
 
-			const drafter = new InklingDFlareDrafter(
-				device,
-				cfg,
-				[...bankBuffers, ...extraBufs],
-				resolveSlice,
-				fuseBytes,
-				embedSlice,
-				unembedSlice,
-				{ ...opts, drafterFormat: "q4" },
-				null,
-				releasableSourceBufs,
-				{ byName: q4ByName, ownedBuffers: q4OwnedBuffers },
+			drafter = runScoped(device, pendingScopes, () =>
+				new InklingDFlareDrafter(
+					device,
+					cfg,
+					[...bankBuffers, ...extraBufs],
+					resolveSlice,
+					fuseBytes,
+					embedSlice,
+					unembedSlice,
+					{ ...opts, drafterFormat: "q4" },
+					null,
+					releasableSourceBufs,
+					{ byName: q4ByName, ownedBuffers: q4OwnedBuffers },
+				),
 			);
+			await drainGpu(device, pendingScopes, opts.signal, "InklingDFlareDrafter.fromPack");
 			if (releasableSourceBufs.length > 0) {
-				try {
-					await drafter.releaseQuantizedSourceBanks();
-				} catch (releaseErr) {
-					drafter.destroy();
-					throw releaseErr;
-				}
+				await drafter.releaseQuantizedSourceBanks(opts.signal);
 			}
+			opts.signal?.throwIfAborted();
 			return drafter;
 		} catch (err) {
+			uploadAbort.abort(err);
 			await uploads.settle();
-			for (const b of q4OwnedBuffers) b.destroy();
-			for (const b of extraBufs) b.destroy();
-			for (const b of bankBuffers) b.destroy();
+			if (drafter) {
+				destroyResourceSafely(drafter);
+			} else {
+				destroyBuffers(q4OwnedBuffers);
+				destroyBuffers(extraBufs);
+				destroyBuffers(bankBuffers);
+			}
 			throw err;
+		} finally {
+			externalSignal?.removeEventListener("abort", onExternalAbort);
 		}
 	}
 
@@ -3128,12 +3343,12 @@ export class InklingDFlareDrafter {
 				device.queue.writeBuffer(sb, 0, sAb);
 				const total = raw.byteLength * repeats;
 				const dst = allocBuf(total);
-				const enc = device.createCommandEncoder();
+				const enc = device.createCommandEncoder({ label: "dspark_timing_rig" });
 				for (let r = 0; r < repeats; r++) enc.copyBufferToBuffer(sb, 0, dst, r * raw.byteLength, raw.byteLength);
 				device.queue.submit([enc.finish()]);
 				return { buffer: dst, offset: 0, size: alignUp4(total) };
 			} finally {
-				sb.destroy();
+				destroyResourceSafely(sb);
 			}
 		};
 
@@ -3187,7 +3402,7 @@ export class InklingDFlareDrafter {
 				[qProj.buffer, kvProj.buffer, oProj.buffer, mlpUp.buffer, mlpDn.buffer],
 			);
 		} catch (err) {
-			for (const b of bankBuffers) b.destroy();
+			destroyBuffers(bankBuffers);
 			throw err;
 		}
 	}
@@ -3229,9 +3444,16 @@ export class InklingDFlareDrafter {
 
 	/** Accounted drafter-owned live GPU buffer bytes (excludes borrowed target buffers and released BF16 banks). */
 	get residentGpuBufferBytes(): number {
+		if (this.destroyed) return 0;
 		const seen = new Set<GPUBuffer>();
 		let total = 0;
 		for (const b of this.ownedBuffers) {
+			if (!seen.has(b)) {
+				seen.add(b);
+				total += b.size;
+			}
+		}
+		for (const b of this.retiredPendingExportBuffers) {
 			if (!seen.has(b)) {
 				seen.add(b);
 				total += b.size;
@@ -3250,12 +3472,15 @@ export class InklingDFlareDrafter {
 	 * Wait for initial GPU Q4 quantization to complete, then destroy drafter-owned BF16 source banks
 	 * that are no longer referenced by any retained tensor. Never destroys borrowed target buffers.
 	 */
-	async releaseQuantizedSourceBanks(): Promise<number> {
+	async releaseQuantizedSourceBanks(signal?: AbortSignal): Promise<number> {
 		this.assertIdle();
+		signal?.throwIfAborted();
 		if (this.drafterFormat !== "q4" || this.releasableSourceBufs.length === 0) return 0;
 		this.busy = true;
 		try {
-			await this.device.queue.onSubmittedWorkDone();
+			await awaitWithAbort(this.device.queue.onSubmittedWorkDone(), signal);
+			signal?.throwIfAborted();
+			if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
 			const retained = new Set<GPUBuffer>([
 				this.embedWeight.buffer,
 				this.maskEmbed.buffer,
@@ -3285,7 +3510,7 @@ export class InklingDFlareDrafter {
 				this.releasedBankBuffers.add(b);
 				freed += b.size;
 				this.releasedSourceBytes += b.size;
-				b.destroy();
+				destroyResourceSafely(b);
 			}
 			return freed;
 		} finally {
@@ -3427,17 +3652,20 @@ export class InklingDFlareDrafter {
 		return bg;
 	}
 
-	private writeCommitDynamicUniforms(count: number, startPos: number, prepWords: Uint32Array | null): void {
+	private fillCommitLayers(dst: Uint8Array, count: number, startPos: number, offset = this.uAlign): void {
 		const cfg = this.config;
-		const uAlign = this.uAlign;
-		if (prepWords) {
-			this.commitDynStaging.set(new Uint8Array(prepWords.buffer, prepWords.byteOffset, prepWords.byteLength), 0);
-		}
 		for (let l = 0; l < cfg.numLayers; l++) {
 			const ring = this.layers[l]!.isSliding ? cfg.slidingWindowSize : 0;
 			const ab = qkRopeCtxParams(count, cfg.numKvHeads, startPos, ring, cfg.rmsEps, cfg.ropeTheta);
-			this.commitDynStaging.set(new Uint8Array(ab), (1 + l) * uAlign);
+			dst.set(new Uint8Array(ab), offset + l * this.uAlign);
 		}
+	}
+
+	private writeCommitDynamicUniforms(count: number, startPos: number, prepWords: Uint32Array | null): void {
+		if (prepWords) {
+			this.commitDynStaging.set(new Uint8Array(prepWords.buffer, prepWords.byteOffset, prepWords.byteLength), 0);
+		}
+		this.fillCommitLayers(this.commitDynStaging, count, startPos);
 		this.device.queue.writeBuffer(this.commitDynUniformBuf, 0, this.commitDynStaging.buffer as ArrayBuffer, 0, this.commitDynStaging.byteLength);
 	}
 
@@ -3479,18 +3707,22 @@ export class InklingDFlareDrafter {
 	private layerAttnBgs(
 		l: number,
 		attnSlice: BufferSlice,
+		kBuf: GPUBuffer = this.kCtxBufs[l]!,
+		vBuf: GPUBuffer = this.vCtxBufs[l]!,
+		partOut: GPUBuffer = this.partOutBuf,
+		partLse: GPUBuffer = this.partLseBuf,
 	): Pick<BakedLayerDraftBgs, "attn1Bg" | "attnPartialBg" | "attnCombineBg" | "attnGroupedBg"> {
-		const kv: [number, GPUBuffer][] = [[4, this.kCtxBufs[l]!], [5, this.vCtxBufs[l]!]];
+		const kv: [number, GPUBuffer][] = [[4, kBuf], [5, vBuf]];
 		const blk: [number, GPUBuffer][] = [[1, this.qBlkBuf], [2, this.kBlkBuf], [3, this.vBlkBuf]];
-		const parts: [number, GPUBuffer][] = [[6, this.partOutBuf], [7, this.partLseBuf]];
+		const parts: [number, GPUBuffer][] = [[6, partOut], [7, partLse]];
 		const groupedPipe = this.usesQ4Kv(l) ? this.blockAttnGroupedQ4Pipe : this.blockAttnGroupedPipe;
 		return {
 			attn1Bg: this.bg(this.blockAttnPipe(l), [[0, attnSlice], ...blk, ...kv, [6, this.attnOutBuf]]),
 			attnPartialBg: this.bg(this.blockAttnPartialPipe(l), [[0, attnSlice], ...blk, ...kv, ...parts]),
 			attnCombineBg: this.bg(this.dflarePipes.blockAttnCombine, [
 				[0, attnSlice],
-				[1, this.partOutBuf],
-				[2, this.partLseBuf],
+				[1, partOut],
+				[2, partLse],
 				[3, this.attnOutBuf],
 			]),
 			attnGroupedBg: groupedPipe
@@ -3511,13 +3743,19 @@ export class InklingDFlareDrafter {
 	 * current capacity.
 	 */
 	async ensureContextCapacity(required: number): Promise<void> {
-		if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
-		if (!Number.isSafeInteger(required) || required > this.maxGlobalPositions) {
-			throw new RangeError(`Context of ${required} positions exceeds maxGlobalPositions (${this.maxGlobalPositions})`);
+		this.assertIdle();
+		await this.ensureContextCapacityInternal(required, false);
+	}
+
+	private async ensureContextCapacityInternal(required: number, allowLockedCaller: boolean): Promise<void> {
+		if (!Number.isSafeInteger(required) || required < 0 || required > this.maxGlobalPositions) {
+			throw new RangeError(`Context of ${required} positions is outside 0..${this.maxGlobalPositions}`);
 		}
 		// Writes that fit must still wait for an in-flight copy before choosing their destination.
 		while (this.globalGrowth || required > this.allocatedGlobalPositions) {
+			if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
 			if (!this.globalGrowth) {
+				if (!allowLockedCaller) this.assertIdle();
 				this.assertNoPendingGpuCommit();
 				this.globalGrowth = this.growGlobalPositions(required);
 			}
@@ -3528,10 +3766,12 @@ export class InklingDFlareDrafter {
 				if (this.globalGrowth === growth) this.globalGrowth = null;
 			}
 		}
+		if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
 	}
 
 	private async growGlobalPositions(required: number): Promise<void> {
 		const cfg = this.config;
+		const startResetEpoch = this.resetEpoch;
 		let next = this.allocatedGlobalPositions;
 		while (next < required) next += Math.min(next, this.maxGlobalPositions - next);
 		const maxChunks = this.partChunkCapacity(next);
@@ -3540,13 +3780,7 @@ export class InklingDFlareDrafter {
 		const stateUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
 		const fresh: GPUBuffer[] = [];
 		const replacements: { l: number; k: GPUBuffer; v: GPUBuffer }[] = [];
-		this.device.pushErrorScope("validation");
-		this.device.pushErrorScope("out-of-memory");
-		let scopesOpen = 2;
-		const popErrorScope = () => {
-			scopesOpen--;
-			return this.device.popErrorScope();
-		};
+		const pendingScopes: DualErrorScopePair[] = [];
 		const make = (size: number, usage: GPUBufferUsageFlags) => {
 			if (size > this.device.limits.maxBufferSize || size > this.device.limits.maxStorageBufferBindingSize) {
 				throw new RangeError(`Drafter context buffer of ${size} bytes exceeds this device's storage-buffer limit`);
@@ -3555,34 +3789,58 @@ export class InklingDFlareDrafter {
 			fresh.push(b);
 			return b;
 		};
-		let partOut: GPUBuffer;
-		let partLse: GPUBuffer;
+		let partOut!: GPUBuffer;
+		let partLse!: GPUBuffer;
+		let nextLayerBgs: BakedLayerDraftBgs[];
 		try {
-			partOut = make(cfg.blockSize * cfg.numHeads * maxChunks * HEAD_DIM * 4, GPUBufferUsage.STORAGE);
-			partLse = make(cfg.blockSize * cfg.numHeads * maxChunks * 2 * 4, GPUBufferUsage.STORAGE);
-			const enc = this.device.createCommandEncoder();
-			this.layers.forEach((ly, l) => {
-				if (ly.isSliding) return;
-				const k = make(next * bytesPerPos, stateUsage);
-				const v = make(next * bytesPerPos, stateUsage);
-				enc.copyBufferToBuffer(this.kCtxBufs[l]!, 0, k, 0, this.kCtxBufs[l]!.size);
-				enc.copyBufferToBuffer(this.vCtxBufs[l]!, 0, v, 0, this.vCtxBufs[l]!.size);
-				replacements.push({ l, k, v });
+			runScoped(this.device, pendingScopes, () => {
+				partOut = make(cfg.blockSize * cfg.numHeads * maxChunks * HEAD_DIM * 4, GPUBufferUsage.STORAGE);
+				partLse = make(cfg.blockSize * cfg.numHeads * maxChunks * 2 * 4, GPUBufferUsage.STORAGE);
+				const enc = this.device.createCommandEncoder({ label: "dspark_kv_grow" });
+				this.layers.forEach((ly, l) => {
+					if (ly.isSliding) return;
+					const k = make(next * bytesPerPos, stateUsage);
+					const v = make(next * bytesPerPos, stateUsage);
+					enc.copyBufferToBuffer(this.kCtxBufs[l]!, 0, k, 0, this.kCtxBufs[l]!.size);
+					enc.copyBufferToBuffer(this.vCtxBufs[l]!, 0, v, 0, this.vCtxBufs[l]!.size);
+					replacements.push({ l, k, v });
+				});
+				this.device.queue.submit([enc.finish()]);
 			});
-			this.device.queue.submit([enc.finish()]);
-			const outOfMemoryScope = popErrorScope();
-			const validationScope = popErrorScope();
-			const [outOfMemoryError, validationError] = await Promise.all([
-				outOfMemoryScope,
-				validationScope,
-				this.device.queue.onSubmittedWorkDone(),
-			]);
-			if (outOfMemoryError) throw outOfMemoryError;
-			if (validationError) throw validationError;
+			await drainGpu(this.device, pendingScopes, undefined, "InklingDFlareDrafter.growGlobalPositions");
 			if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
+
+			// If reset() ran while the copy was in flight, clear the replacement KV buffers before installing them so
+			// pre-reset context data is never resurrected.
+			if (this.resetEpoch !== startResetEpoch && replacements.length > 0) {
+				const clearEnc = this.device.createCommandEncoder({ label: "dspark_kv_grow" });
+				for (const r of replacements) {
+					clearEnc.clearBuffer(r.k);
+					clearEnc.clearBuffer(r.v);
+				}
+				this.device.queue.submit([clearEnc.finish()]);
+			}
+
+			// Build replacement bind groups before mutating any state so bind-group errors roll back cleanly.
+			const replacementByLayer = new Map<number, { k: GPUBuffer; v: GPUBuffer }>();
+			for (const r of replacements) replacementByLayer.set(r.l, { k: r.k, v: r.v });
+			nextLayerBgs = this.layers.map((_, l) => {
+				const rep = replacementByLayer.get(l);
+				const attnSlice: BufferSlice = { buffer: this.draftDynUniformBuf, offset: (2 + l) * this.uAlign, size: 32 };
+				return {
+					...this.bakedLayerBgs[l]!,
+					...this.layerAttnBgs(
+						l,
+						attnSlice,
+						rep ? rep.k : this.kCtxBufs[l]!,
+						rep ? rep.v : this.vCtxBufs[l]!,
+						partOut,
+						partLse,
+					),
+				};
+			});
 		} catch (error) {
-			while (scopesOpen > 0) await popErrorScope().catch(() => null);
-			for (const b of fresh) b.destroy();
+			destroyBuffers(fresh);
 			throw error;
 		}
 
@@ -3592,20 +3850,23 @@ export class InklingDFlareDrafter {
 			this.kCtxBufs[r.l] = r.k;
 			this.vCtxBufs[r.l] = r.v;
 		}
-		this.partOutBuf = partOut!;
-		this.partLseBuf = partLse!;
+		this.partOutBuf = partOut;
+		this.partLseBuf = partLse;
 		this.allocatedGlobalPositions = next;
 		this.ownedBuffers.push(...fresh);
 		for (let i = this.ownedBuffers.length - 1; i >= 0; i--) {
 			if (retired.has(this.ownedBuffers[i]!)) this.ownedBuffers.splice(i, 1);
 		}
-		for (const b of retired) b.destroy();
-		// Rebind everything that referenced the replaced buffers.
-		this.layers.forEach((_, l) => {
-			const attnSlice: BufferSlice = { buffer: this.draftDynUniformBuf, offset: (2 + l) * this.uAlign, size: 32 };
-			this.bakedLayerBgs[l] = { ...this.bakedLayerBgs[l]!, ...this.layerAttnBgs(l, attnSlice) };
-		});
+		for (let l = 0; l < nextLayerBgs.length; l++) {
+			this.bakedLayerBgs[l] = nextLayerBgs[l]!;
+		}
 		this.bakedCommitCache.clear();
+		if (this.activeExports > 0) {
+			// Active exportState() reads may still copy from retired global KV buffers; free once all exports settle.
+			this.retiredPendingExportBuffers.push(...retired);
+		} else {
+			destroyBuffers(retired);
+		}
 	}
 
 	private bg(pipe: GPUComputePipeline, entries: [number, GPUBuffer | BufferSlice][]): GPUBindGroup {
@@ -3632,10 +3893,17 @@ export class InklingDFlareDrafter {
 	private assertIdle(): void {
 		if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
 		if (this.busy) throw new Error("InklingDFlareDrafter is busy");
+		if (this.importInFlight) throw new Error("InklingDFlareDrafter state import is already in progress");
 	}
 
 	private assertNoPendingGpuCommit(): void {
 		if (this.pendingGpuCommitRows) throw new Error("A GPU-sourced commit is awaiting advanceContext()");
+	}
+
+	private assertNoGlobalGrowth(): void {
+		if (this.globalGrowth) {
+			throw new Error("Drafter context growth is in progress; await ensureContextCapacity() first");
+		}
 	}
 
 	/** Most rows one commit dispatch may write: distinct dispatches keep two writers off one sliding-window ring slot. */
@@ -3645,25 +3913,30 @@ export class InklingDFlareDrafter {
 	}
 
 	private destroyDeferredUniforms(includePendingDraft: boolean): void {
-		for (const b of this.deferredUniforms.splice(0)) b.destroy();
+		destroyBuffers(this.deferredUniforms.splice(0));
 		if (includePendingDraft) {
-			for (const b of this.pendingDraftUniforms.splice(0)) b.destroy();
+			destroyBuffers(this.pendingDraftUniforms.splice(0));
 		}
 	}
 
-	reset(): void {
-		this.assertIdle();
+	private resetUnlocked(): void {
+		this.resetEpoch++;
 		this.ctxLen = 0;
 		this.pendingGpuCommitRows = 0;
 		this.destroyDeferredUniforms(true);
 		this.stateSnapshots?.invalidateAll();
-		const enc = this.device.createCommandEncoder();
+		const enc = this.device.createCommandEncoder({ label: "dspark_reset" });
 		for (let l = 0; l < this.config.numLayers; l++) {
 			enc.clearBuffer(this.kCtxBufs[l]!);
 			enc.clearBuffer(this.vCtxBufs[l]!);
 		}
 		enc.clearBuffer(this.lastTapsBuf);
 		this.device.queue.submit([enc.finish()]);
+	}
+
+	reset(): void {
+		this.assertIdle();
+		this.resetUnlocked();
 	}
 
 	/**
@@ -3678,25 +3951,62 @@ export class InklingDFlareDrafter {
 		return this.stateSnapshots.capture(this.ctxLen, this.stateSources());
 	}
 
-	/** Resume at a snapshot taken by `captureState`; later snapshots become invalid. */
-	restoreState(snapshot: InklingStateSnapshot): void {
+	/** Throws where `restoreState(snapshot)` would on the drafter's side, before anything is written. */
+	validateRestoreState(snapshot: InklingStateSnapshot): void {
 		this.assertIdle();
 		this.assertNoPendingGpuCommit();
 		if (!this.stateSnapshots) throw new Error("InklingDFlareDrafter: snapshot was not captured by this drafter");
-		this.ctxLen = this.stateSnapshots.restore(snapshot);
+		const snapshots: InklingStateSnapshots = this.stateSnapshots;
+		snapshots.validateRestore(snapshot);
+	}
+
+	/** Resume at a snapshot taken by `captureState`; later snapshots become invalid. */
+	restoreState(snapshot: InklingStateSnapshot): void {
+		this.validateRestoreState(snapshot);
+		this.ctxLen = this.stateSnapshots!.restore(snapshot);
 	}
 
 	/** Copy a valid snapshot's context state to the CPU: global-layer KV prefix plus its sliding rings and taps. */
 	async exportState(snapshot: InklingStateSnapshot): Promise<InklingExportedState> {
 		if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
 		if (!this.stateSnapshots) throw new Error("InklingDFlareDrafter: snapshot was not captured by this drafter");
-		if (this.globalGrowth) await this.globalGrowth.catch(() => {});
-		return this.stateSnapshots.exportSnapshot(snapshot, this.stateLayout(), this.exportGlobals(snapshot.position));
+		while (this.globalGrowth) {
+			const growth = this.globalGrowth;
+			await growth.catch(() => {});
+			if (this.globalGrowth === growth) break;
+		}
+		if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
+		this.activeExports++;
+		try {
+			const exported = await this.stateSnapshots.exportSnapshot(
+				snapshot,
+				this.stateLayout(),
+				this.exportGlobals(snapshot.position),
+				() => {
+					if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
+				},
+			);
+			if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
+			return exported;
+		} catch (err) {
+			if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed", { cause: err });
+			throw err;
+		} finally {
+			this.activeExports--;
+			if (this.activeExports === 0 && this.retiredPendingExportBuffers.length > 0) {
+				destroyBuffers(this.retiredPendingExportBuffers.splice(0));
+			}
+		}
 	}
 
 	/** Lower bound while the global cache is growing; the existing buffers describe a valid snapshot. */
-	exportBytes(snapshot: InklingStateSnapshot): number {
-		return this.exportGlobals(snapshot.position).reduce((sum, range) => sum + range.bytes, snapshot.bytes);
+	exportBytes(snapshot?: InklingStateSnapshot): number {
+		const bytes = snapshot?.bytes ?? this.stateSources().reduce((sum, buffer) => sum + buffer.size, 0);
+		return this.exportGlobals(snapshot?.position ?? this.ctxLen).reduce((sum, range) => sum + range.bytes, bytes);
+	}
+
+	exportCurrentBytes(): number {
+		return this.exportBytes();
 	}
 
 	private exportGlobals(position: number) {
@@ -3707,25 +4017,79 @@ export class InklingDFlareDrafter {
 	}
 
 	/**
-	 * Load a state from `exportState` (same layout, enough positions), growing the context caches first if needed;
-	 * snapshots above `preserveSnapshotsThrough` become invalid.
+	 * Throws where `importState(state)` would, before anything is grown or written (so a composed loop can reject an
+	 * incompatible drafter state before touching the target).
 	 */
-	async importState(state: InklingExportedState, preserveSnapshotsThrough?: number): Promise<void> {
+	validateImportState(state: InklingExportedState): void {
 		this.assertIdle();
 		this.assertNoPendingGpuCommit();
 		if (!Number.isSafeInteger(state.position) || state.position < 0 || state.position > this.maxGlobalPositions) {
 			throw new RangeError(`InklingDFlareDrafter: exported position ${state.position} exceeds maxGlobalPositions`);
 		}
-		// Exported prefixes cover whole groups of 8 positions.
-		await this.ensureContextCapacity(Math.min(this.maxGlobalPositions, Math.ceil(state.position / 8) * 8));
-		this.assertIdle();
-		this.stateSnapshots ??= new InklingStateSnapshots(this.device, "InklingDFlareDrafter");
-		await this.stateSnapshots.importStateChecked(state, this.stateLayout(), this.globalCtxBuffers(), this.stateSources(), {
-			slots: this.allocatedGlobalPositions,
-			blockedBy8: false,
-		}, () => this.reset(), (position) => {
-			this.ctxLen = position;
-		}, preserveSnapshotsThrough);
+		if (state.engine !== "InklingDFlareDrafter" || state.layout !== this.stateLayout()) {
+			throw new Error("InklingDFlareDrafter: exported state is for a different engine or layout");
+		}
+		const globals = this.globalCtxBuffers();
+		if (!Array.isArray(state.parts) || state.parts.length !== globals.length + 1) {
+			throw new Error(`InklingDFlareDrafter: exported state has ${Array.isArray(state.parts) ? state.parts.length : 0} parts`);
+		}
+		const expectedSnap = this.stateSources().reduce((sum, buffer) => sum + buffer.size, 0);
+		const snapPart = state.parts[globals.length];
+		if (!(snapPart instanceof Uint8Array) || snapPart.byteLength !== expectedSnap) {
+			throw new Error("InklingDFlareDrafter: exported state bytes do not match the engine");
+		}
+		const paddedPos = Math.ceil(state.position / 8) * 8;
+		for (let i = 0; i < globals.length; i++) {
+			const buffer = globals[i]!;
+			const part = state.parts[i];
+			const partLen = part instanceof Uint8Array ? part.byteLength : -1;
+			const slotBytes = buffer.size / this.allocatedGlobalPositions;
+			const minimum = state.position * slotBytes;
+			const maximum = paddedPos * slotBytes;
+			if (
+				!Number.isSafeInteger(partLen) ||
+				partLen % 4 !== 0 ||
+				partLen < minimum ||
+				partLen > maximum ||
+				partLen % slotBytes !== 0
+			) {
+				throw new Error("InklingDFlareDrafter: exported KV prefix length does not match the saved position");
+			}
+		}
+	}
+
+	/**
+	 * Load a state from `exportState` (same layout, enough positions), growing the context caches first if needed;
+	 * snapshots above `preserveSnapshotsThrough` become invalid.
+	 */
+	async importState(state: InklingExportedState, preserveSnapshotsThrough?: number): Promise<void> {
+		this.validateImportState(state);
+		this.importInFlight = true;
+		try {
+			// Exported prefixes cover whole groups of 8 positions.
+			await this.ensureContextCapacityInternal(Math.min(this.maxGlobalPositions, Math.ceil(state.position / 8) * 8), true);
+			if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
+			this.stateSnapshots ??= new InklingStateSnapshots(this.device, "InklingDFlareDrafter");
+			await this.stateSnapshots.importStateChecked(
+				state,
+				this.stateLayout(),
+				this.globalCtxBuffers(),
+				this.stateSources(),
+				{
+					slots: this.allocatedGlobalPositions,
+					blockedBy8: false,
+				},
+				() => {
+					if (!this.destroyed) this.resetUnlocked();
+				},
+				(position) => {
+					if (!this.destroyed) this.ctxLen = position;
+				},
+				preserveSnapshotsThrough,
+			);
+		} finally {
+			this.importInFlight = false;
+		}
 	}
 
 	/** Buffers `captureState` copies: sliding-layer context KV rings and the last committed taps. */
@@ -3764,27 +4128,109 @@ export class InklingDFlareDrafter {
 		this.assertIdle();
 		this.assertNoPendingGpuCommit();
 		validateCommitRequest(this.config, this.maxGlobalPositions, this.ctxLen, taps4, count);
-		if (this.globalGrowth || this.ctxLen + count > this.allocatedGlobalPositions) {
-			await this.ensureContextCapacity(this.ctxLen + count);
-			this.assertIdle();
-			this.assertNoPendingGpuCommit();
-		}
 		const noWait = opts.noWait === true;
-		// Uniforms from earlier no-wait drafts/commits belong to already-queued work (see draftBlock).
-		this.destroyDeferredUniforms(true);
 		this.busy = true;
+		let submitted = false;
+		let completedOk = false;
 		try {
+			if (this.globalGrowth || this.ctxLen + count > this.allocatedGlobalPositions) {
+				await this.ensureContextCapacityInternal(this.ctxLen + count, true);
+			}
+			if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
+			this.assertNoPendingGpuCommit();
+			validateCommitRequest(this.config, this.maxGlobalPositions, this.ctxLen, taps4, count);
+			// Uniforms from earlier no-wait drafts/commits belong to already-queued work (see draftBlock).
+			this.destroyDeferredUniforms(true);
 			const width = this.commitWidth();
 			const stride = this.config.numTaps * this.config.hiddenSize;
 			for (let i = 0; i < count; i += width) {
 				const n = Math.min(width, count - i);
+				submitted = true;
 				await this.commitChunk(taps4.subarray(i * stride, (i + n) * stride), n, noWait);
 			}
+			completedOk = true;
 		} finally {
 			// With noWait the commit is only queued: later drafter work on the same queue runs after it.
-			if (!noWait) await this.device.queue.onSubmittedWorkDone().catch(() => {});
+			if (!noWait && submitted && !completedOk) await this.device.queue.onSubmittedWorkDone().catch(() => {});
 			this.busy = false;
 		}
+	}
+
+	private gpuTapBuffers(tapBufs: ReadonlyMap<number, GPUBuffer>, tapIds: readonly number[], n: number): GPUBuffer[] {
+		const cfg = this.config;
+		if (tapIds.length !== cfg.numTaps) throw new RangeError(`tapIds must list ${cfg.numTaps} taps`);
+		const rowBytes = cfg.hiddenSize * 4;
+		return tapIds.map((id) => {
+			const b = tapBufs.get(id);
+			if (!b) throw new RangeError(`Missing tap buffer for id ${id}`);
+			if (b.size < n * rowBytes) throw new RangeError(`Tap buffer ${id} holds fewer than ${n} rows`);
+			if (!(b.usage & GPUBufferUsage.COPY_SRC)) throw new RangeError(`Tap buffer ${id} lacks COPY_SRC usage`);
+			return b;
+		});
+	}
+
+	/** Allocate once before target submission. A prompt commits every row, in sliding-ring order. */
+	prepareWideTapCommit(tapIds: readonly number[]): ((tapBufs: ReadonlyMap<number, GPUBuffer>, rows: number) => void) | undefined {
+		if (!this.useFastQ4Drafter) return;
+		this.assertIdle();
+		const maxRows = 512; // InklingSpecEngine.MAX_WIDE_PREFILL_TOKENS
+		const step = Math.min(8, this.commitWidth());
+		const rowBytes = this.config.hiddenSize * 4;
+		const ropeBytes = HEAD_DIM * 4;
+		const stride = (this.config.numLayers - 1) * this.uAlign + 32;
+		if (!this.wideCommitUpload) {
+			const data = new ArrayBuffer(maxRows * ropeBytes + Math.ceil(maxRows / step) * stride);
+			const buffer = this.device.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+			this.ownedBuffers.push(buffer);
+			this.wideCommitUpload = { data, buffer };
+		}
+		const { data, buffer } = this.wideCommitUpload;
+		return (tapBufs, rows) => {
+			this.assertIdle();
+			this.assertNoPendingGpuCommit();
+			this.assertNoGlobalGrowth();
+			if (!Number.isSafeInteger(rows) || rows < 1 || rows > maxRows || this.ctxLen + rows > this.allocatedGlobalPositions) {
+				throw new RangeError("Wide commit must fit the current context and contain 1..512 rows");
+			}
+			const taps = this.gpuTapBuffers(tapBufs, tapIds, rows);
+			this.destroyDeferredUniforms(false);
+			// Queue writes to shared uniforms would all precede the first pass. Stage the per-slice
+			// positions together and copy each slice into the existing bindings just before use.
+			const params = rows * ropeBytes;
+			this.fillRopeCosSin(new Float32Array(data, 0, rows * HEAD_DIM), this.ctxLen, rows);
+			for (let i = 0; i < rows; i += step) {
+				const dst = new Uint8Array(data, params + (i / step) * stride, stride);
+				dst.fill(0); // On shorter chunks this range may still contain rotary data between uniforms.
+				this.fillCommitLayers(dst, Math.min(step, rows - i), this.ctxLen + i, 0);
+			}
+			this.device.queue.writeBuffer(buffer, 0, data, 0, params + Math.ceil(rows / step) * stride);
+			// Let the GPU start while we encode the rest. A single 512-row submit delayed completion.
+			const rowsPerSubmit = 4 * step;
+			let enc = this.device.createCommandEncoder({ label: "dspark_prefill_commit" });
+			for (let i = 0; i < rows; i += step) {
+				if (i > 0 && i % rowsPerSubmit === 0) {
+					this.device.queue.submit([enc.finish()]);
+					enc = this.device.createCommandEncoder({ label: "dspark_prefill_commit" });
+				}
+				const count = Math.min(step, rows - i);
+				enc.copyBufferToBuffer(buffer, i * ropeBytes, this.commitCosSinBuf, 0, count * ropeBytes);
+				enc.copyBufferToBuffer(buffer, params + (i / step) * stride, this.commitDynUniformBuf, this.uAlign, stride);
+				for (let r = 0; r < count; r++) {
+					for (let t = 0; t < taps.length; t++) {
+						enc.copyBufferToBuffer(taps[t]!, (i + r) * rowBytes, this.tapsUploadBuf, (r * taps.length + t) * rowBytes, rowBytes);
+					}
+				}
+				const pass = enc.beginComputePass();
+				this.encodeCommitLayersFast(pass, count, null);
+				pass.end();
+			}
+			// Only the next draft consumes lastTaps, after the entire prompt chunk.
+			for (let t = 0; t < taps.length; t++) {
+				enc.copyBufferToBuffer(taps[t]!, (rows - 1) * rowBytes, this.lastTapsBuf, t * rowBytes, rowBytes);
+			}
+			this.device.queue.submit([enc.finish()]);
+			this.ctxLen += rows;
+		};
 	}
 
 	/**
@@ -3810,15 +4256,8 @@ export class InklingDFlareDrafter {
 		if (this.ctxLen + n > this.allocatedGlobalPositions) {
 			throw new RangeError("Commit exceeds the allocated context; await ensureContextCapacity() before encoding it");
 		}
-		if (src.tapIds.length !== cfg.numTaps) throw new RangeError(`tapIds must list ${cfg.numTaps} taps`);
+		const taps = this.gpuTapBuffers(src.tapBufs, src.tapIds, n);
 		const rowBytes = H * 4;
-		const taps = src.tapIds.map((id) => {
-			const b = src.tapBufs.get(id);
-			if (!b) throw new RangeError(`Missing tap buffer for id ${id}`);
-			if (b.size < n * rowBytes) throw new RangeError(`Tap buffer ${id} holds fewer than ${n} rows`);
-			if (!(b.usage & GPUBufferUsage.COPY_SRC)) throw new RangeError(`Tap buffer ${id} lacks COPY_SRC usage`);
-			return b;
-		});
 		const { buffer: cBuf, offset: cOff } = src.committed;
 		if (!Number.isInteger(cOff) || cOff < 0 || cOff % 4 !== 0 || cOff + 4 > cBuf.size) {
 			throw new RangeError("committed must be a 4-byte-aligned u32 inside its buffer");
@@ -3873,9 +4312,11 @@ export class InklingDFlareDrafter {
 			this.encodeCommitLayers(pass, n, this.ctxLen, u, indirect);
 			pass.end();
 			this.pendingGpuCommitRows = n;
-		} finally {
 			// Released at the next drafter call, which the contract orders after the caller's submit of `enc`.
 			this.deferredUniforms.push(...tmpUniforms);
+		} catch (err) {
+			destroyBuffers(tmpUniforms);
+			throw err;
 		}
 	}
 
@@ -3912,18 +4353,21 @@ export class InklingDFlareDrafter {
 			this.fillRopeCosSin(this.commitCosSinStaging, startPos, count);
 			this.device.queue.writeBuffer(this.commitCosSinBuf, 0, this.commitCosSinStaging.buffer as ArrayBuffer, 0, count * HEAD_DIM * 4);
 			this.writeCommitDynamicUniforms(count, startPos, null);
-			const enc = this.device.createCommandEncoder();
+			const enc = this.device.createCommandEncoder({ label: "dspark_commit" });
 			const pass = enc.beginComputePass();
 			this.encodeCommitLayersFast(pass, count, null);
 			pass.end();
 			this.device.queue.submit([enc.finish()]);
 			if (!noWait) await this.device.queue.onSubmittedWorkDone();
+			if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
 			this.ctxLen += count;
 			return;
 		}
 		this.device.queue.writeBuffer(this.commitCosSinBuf, 0, toOwnedArrayBuffer(computeRopeCosSin(startPos, count, cfg.ropeTheta)));
 
 		const tmpUniforms: GPUBuffer[] = [];
+		let submitted = false;
+		let waitedOk = false;
 		try {
 			const u = (ab: ArrayBuffer | ArrayBufferView) => {
 				const b = this.makeUniform(ab);
@@ -3931,19 +4375,24 @@ export class InklingDFlareDrafter {
 				return b;
 			};
 
-			const enc = this.device.createCommandEncoder();
+			const enc = this.device.createCommandEncoder({ label: "dspark_commit" });
 			const pass = enc.beginComputePass();
 			this.encodeCommitLayers(pass, count, startPos, u, null);
 			pass.end();
 			this.device.queue.submit([enc.finish()]);
-			if (!noWait) await this.device.queue.onSubmittedWorkDone();
+			submitted = true;
+			if (!noWait) {
+				await this.device.queue.onSubmittedWorkDone();
+				waitedOk = true;
+			}
+			if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
 			this.ctxLen += count;
 		} finally {
-			if (noWait) {
+			if (noWait && submitted && !this.destroyed) {
 				this.deferredUniforms.push(...tmpUniforms.splice(0));
 			} else {
-				await this.device.queue.onSubmittedWorkDone().catch(() => {});
-				for (const b of tmpUniforms) b.destroy();
+				if (submitted && !waitedOk) await this.device.queue.onSubmittedWorkDone().catch(() => {});
+				destroyBuffers(tmpUniforms);
 			}
 		}
 	}
@@ -4064,8 +4513,10 @@ export class InklingDFlareDrafter {
 	 */
 	async setSampling(s: InklingSampling | null): Promise<void> {
 		if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
+		const next = snapshotSampling(s);
+		const epoch = ++this.samplingEpoch;
 		this.sampling = null;
-		if (s && !this.sampledFold && this.foldEntries.length > 0) {
+		if (next && !this.sampledFold && this.foldEntries.length > 0) {
 			const isQ4 = this.drafterFormat === "q4";
 			const binding = isQ4 ? 7 : 8;
 			// The same subgroup variant as the greedy fold pipeline.
@@ -4077,17 +4528,41 @@ export class InklingDFlareDrafter {
 			const pipe = await compileSampledPipeline(this.device, "dflare_screened_fold_sampled", code);
 			if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
 			if (this.sampledFold) {
-				this.sampling = s;
+				if (epoch === this.samplingEpoch) this.sampling = next;
 				return;
 			}
 			const steps = this.foldEntries.length;
-			const params = this.device.createBuffer({ size: steps * this.uAlign, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-			this.ownedBuffers.push(params);
-			const bgs = this.foldEntries.map((entries, b) =>
-				this.bg(pipe, [...entries, [binding, { buffer: params, offset: b * this.uAlign, size: SAMPLE_PARAMS_BYTES }]]));
-			this.sampledFold = { pipe, params, stage: new ArrayBuffer(steps * this.uAlign), bgs };
+			const pendingScopes: DualErrorScopePair[] = [];
+			let params: GPUBuffer | null = null;
+			let bgs: GPUBindGroup[];
+			try {
+				bgs = runScoped(this.device, pendingScopes, () => {
+					params = this.device.createBuffer({
+						size: steps * this.uAlign,
+						usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+					});
+					return this.foldEntries.map((entries, b) =>
+						this.bg(pipe, [...entries, [binding, { buffer: params!, offset: b * this.uAlign, size: SAMPLE_PARAMS_BYTES }]]),
+					);
+				});
+				await drainGpu(this.device, pendingScopes, undefined, "InklingDFlareDrafter.setSampling");
+			} catch (err) {
+				destroyResourceSafely(params);
+				throw err;
+			}
+			if (this.destroyed) {
+				destroyResourceSafely(params);
+				throw new Error("InklingDFlareDrafter has been destroyed");
+			}
+			if (this.sampledFold) {
+				destroyResourceSafely(params);
+				if (epoch === this.samplingEpoch) this.sampling = next;
+				return;
+			}
+			this.ownedBuffers.push(params!);
+			this.sampledFold = { pipe, params: params!, stage: new ArrayBuffer(steps * this.uAlign), bgs };
 		}
-		this.sampling = s;
+		if (epoch === this.samplingEpoch) this.sampling = next;
 	}
 
 	/**
@@ -4104,6 +4579,7 @@ export class InklingDFlareDrafter {
 	): { buffer: GPUBuffer; offset: number; size: number } {
 		this.assertIdle();
 		this.assertNoPendingGpuCommit();
+		this.assertNoGlobalGrowth();
 		const cfg = this.config;
 		validateDraftRequest(cfg, anchorToken, numDraft);
 		if (this.draftVocabMapBuf && !this.useFastQ4Drafter) {
@@ -4114,7 +4590,7 @@ export class InklingDFlareDrafter {
 		try {
 			this.encodeDraftBlockInto(enc, anchorToken, numDraft, this.useScreenedVocab, withTimestamps, tmpUniforms);
 		} catch (err) {
-			for (const b of tmpUniforms) b.destroy();
+			destroyBuffers(tmpUniforms);
 			throw err;
 		}
 		if (tmpUniforms.length > 0) this.pendingDraftUniforms.push(...tmpUniforms);
@@ -4134,36 +4610,46 @@ export class InklingDFlareDrafter {
 		opts: { readGpuMs?: boolean } = {},
 	): Promise<{ draftTokens: number[]; acceptProbs: number[]; gpuMs: number | null }> {
 		if (!this.hasDraftConfidence) throw new Error("Draft confidence needs the Q4 drafter with a screened vocabulary");
+		this.assertIdle();
+		this.assertNoPendingGpuCommit();
+		this.assertNoGlobalGrowth();
 		const readGpuMs = opts.readGpuMs === true;
 		const canTime = readGpuMs && this.tsQuerySet !== null && this.tsResolveBuf !== null && this.tsReadBuf !== null;
 		const B = this.config.blockSize;
-		const enc = this.device.createCommandEncoder();
+		const enc = this.device.createCommandEncoder({ label: "dspark_draft" });
 		this.encodeDraftBlock(enc, anchorToken, numDraft, canTime);
-		enc.copyBufferToBuffer(this.outTokBuf, 0, this.outTokReadBuf, 0, 2 * B * 4);
-		if (canTime) {
-			enc.resolveQuerySet(this.tsQuerySet!, 0, 2, this.tsResolveBuf!, 0);
-			enc.copyBufferToBuffer(this.tsResolveBuf!, 0, this.tsReadBuf!, 0, 16);
-		}
+		let submitted = false;
+		let mappedOk = false;
 		this.busy = true;
 		try {
+			enc.copyBufferToBuffer(this.outTokBuf, 0, this.outTokReadBuf, 0, 2 * B * 4);
+			if (canTime) {
+				enc.resolveQuerySet(this.tsQuerySet!, 0, 2, this.tsResolveBuf!, 0);
+				enc.copyBufferToBuffer(this.tsResolveBuf!, 0, this.tsReadBuf!, 0, 16);
+			}
 			this.device.queue.submit([enc.finish()]);
+			submitted = true;
 			const tokenRead = this.outTokReadBuf.mapAsync(GPUMapMode.READ);
+			void tokenRead.catch(() => {});
 			const timestampRead = canTime && this.tsReadBuf ? this.tsReadBuf.mapAsync(GPUMapMode.READ) : null;
+			if (timestampRead) void timestampRead.catch(() => {});
 			// Both reads get a handler now. Waiting on the token map first left a timestamp
 			// rejection unhandled while that map was still pending.
 			const settled = await Promise.allSettled(timestampRead ? [tokenRead, timestampRead] : [tokenRead]);
+			if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
 			const tokenSettled = settled[0]!;
 			const timestampSettled = timestampRead ? settled[1]! : null;
 			if (tokenSettled.status === "rejected") throw tokenSettled.reason;
 			if (timestampSettled?.status === "rejected") throw timestampSettled.reason;
+			mappedOk = true;
 			const words = this.outTokReadBuf.getMappedRange().slice(0);
-			this.outTokReadBuf.unmap();
+			unmapSafely(this.outTokReadBuf);
 			const rest = new Float32Array(words, B * 4, numDraft);
 			let gpuMs: number | null = null;
 			if (canTime && this.tsReadBuf) {
 				const ns = new BigUint64Array(this.tsReadBuf.getMappedRange());
 				gpuMs = ns[1]! >= ns[0]! ? Number(ns[1]! - ns[0]!) / 1e6 : null;
-				this.tsReadBuf.unmap();
+				unmapSafely(this.tsReadBuf);
 			}
 			return {
 				draftTokens: Array.from(new Uint32Array(words, 0, numDraft)),
@@ -4172,8 +4658,10 @@ export class InklingDFlareDrafter {
 				gpuMs,
 			};
 		} finally {
-			this.outTokReadBuf.unmap();
-			if (canTime) this.tsReadBuf?.unmap();
+			if (submitted && !mappedOk) await this.device.queue.onSubmittedWorkDone().catch(() => {});
+			unmapSafely(this.outTokReadBuf);
+			if (canTime) unmapSafely(this.tsReadBuf);
+			this.destroyDeferredUniforms(true);
 			this.busy = false;
 		}
 	}
@@ -4189,6 +4677,7 @@ export class InklingDFlareDrafter {
 	): Promise<DraftBlockResult> {
 		this.assertIdle();
 		this.assertNoPendingGpuCommit();
+		this.assertNoGlobalGrowth();
 		const cfg = this.config;
 		const H = cfg.hiddenSize;
 		validateDraftRequest(cfg, anchorToken, numDraft);
@@ -4210,10 +4699,12 @@ export class InklingDFlareDrafter {
 		const tmpUniforms: GPUBuffer[] = [];
 		let hiddenReadBuf: GPUBuffer | null = null;
 		let logitsReadBuf: GPUBuffer | null = null;
+		let submitted = false;
+		let mappedOk = false;
 		let skipCompletionWait = false;
 		try {
 			const wallStart = performance.now();
-			const enc = this.device.createCommandEncoder();
+			const enc = this.device.createCommandEncoder({ label: "dspark_draft" });
 			this.encodeDraftBlockInto(enc, anchorToken, numDraft, screened, !gpuOnly, tmpUniforms);
 			if (!gpuOnly) enc.copyBufferToBuffer(this.outTokBuf, 0, this.outTokReadBuf, 0, numDraft * 4);
 
@@ -4228,12 +4719,14 @@ export class InklingDFlareDrafter {
 				});
 				enc.copyBufferToBuffer(this.logitsBuf, 0, logitsReadBuf, 0, cfg.unpaddedVocabSize * 4);
 			}
-			if (!gpuOnly && this.tsQuerySet && this.tsResolveBuf && this.tsReadBuf) {
-				enc.resolveQuerySet(this.tsQuerySet, 0, 2, this.tsResolveBuf, 0);
-				enc.copyBufferToBuffer(this.tsResolveBuf, 0, this.tsReadBuf, 0, 16);
+			const canTime = !gpuOnly && Boolean(this.tsQuerySet && this.tsResolveBuf && this.tsReadBuf);
+			if (canTime) {
+				enc.resolveQuerySet(this.tsQuerySet!, 0, 2, this.tsResolveBuf!, 0);
+				enc.copyBufferToBuffer(this.tsResolveBuf!, 0, this.tsReadBuf!, 0, 16);
 			}
 
 			this.device.queue.submit([enc.finish()]);
+			submitted = true;
 			if (gpuOnly) {
 				// No readback and no completion wait: the caller consumes the ids on the GPU in queue order.
 				this.deferredUniforms.push(...tmpUniforms.splice(0));
@@ -4247,31 +4740,52 @@ export class InklingDFlareDrafter {
 					draftTokenIds: { buffer: this.outTokBuf, offset: 0, size: numDraft * 4 },
 				};
 			}
-			await this.outTokReadBuf.mapAsync(GPUMapMode.READ);
+
+			// Start all active readbacks together with rejection suppression so no sibling mapAsync failure can escape unhandled.
+			const mapOps: Promise<void>[] = [];
+			const trackMap = (buf: GPUBuffer): number => {
+				const p = Promise.resolve(buf.mapAsync(GPUMapMode.READ));
+				void p.catch(() => {});
+				mapOps.push(p);
+				return mapOps.length - 1;
+			};
+			const tokIdx = trackMap(this.outTokReadBuf);
+			const tsIdx = canTime && this.tsReadBuf ? trackMap(this.tsReadBuf) : -1;
+			const hiddenIdx = hiddenReadBuf ? trackMap(hiddenReadBuf) : -1;
+			const logitsIdx = logitsReadBuf ? trackMap(logitsReadBuf) : -1;
+
+			const settled = await Promise.allSettled(mapOps);
+			if (this.destroyed) throw new Error("InklingDFlareDrafter has been destroyed");
+			for (const idx of [tokIdx, tsIdx, hiddenIdx, logitsIdx]) {
+				if (idx >= 0 && settled[idx]!.status === "rejected") {
+					throw (settled[idx] as PromiseRejectedResult).reason;
+				}
+			}
+			mappedOk = true;
+
 			const draftTokens = Array.from(new Uint32Array(this.outTokReadBuf.getMappedRange(), 0, numDraft));
-			this.outTokReadBuf.unmap();
+			unmapSafely(this.outTokReadBuf);
 
 			let gpuMs: number | null = null;
-			if (this.tsReadBuf && this.tsResolveBuf && this.tsQuerySet) {
-				await this.tsReadBuf.mapAsync(GPUMapMode.READ);
+			if (tsIdx >= 0 && this.tsReadBuf) {
 				const ns = new BigUint64Array(this.tsReadBuf.getMappedRange());
 				gpuMs = ns[1]! >= ns[0]! ? Number(ns[1]! - ns[0]!) / 1e6 : null;
-				this.tsReadBuf.unmap();
+				unmapSafely(this.tsReadBuf);
 			}
 
 			let draftHidden: Float32Array | undefined;
 			if (hiddenReadBuf) {
-				await hiddenReadBuf.mapAsync(GPUMapMode.READ);
 				draftHidden = new Float32Array(hiddenReadBuf.getMappedRange()).slice();
-				hiddenReadBuf.unmap();
-				hiddenReadBuf.destroy();
+				unmapSafely(hiddenReadBuf);
+				destroyResourceSafely(hiddenReadBuf);
+				hiddenReadBuf = null;
 			}
 			let firstStepLogits: Float32Array | undefined;
 			if (logitsReadBuf) {
-				await logitsReadBuf.mapAsync(GPUMapMode.READ);
 				firstStepLogits = new Float32Array(logitsReadBuf.getMappedRange()).slice();
-				logitsReadBuf.unmap();
-				logitsReadBuf.destroy();
+				unmapSafely(logitsReadBuf);
+				destroyResourceSafely(logitsReadBuf);
+				logitsReadBuf = null;
 			}
 
 			return {
@@ -4285,13 +4799,15 @@ export class InklingDFlareDrafter {
 			};
 		} finally {
 			if (!skipCompletionWait) {
-				await this.device.queue.onSubmittedWorkDone().catch(() => {});
-				this.outTokReadBuf.unmap();
-				this.tsReadBuf?.unmap();
+				if (submitted && !mappedOk) await this.device.queue.onSubmittedWorkDone().catch(() => {});
+				unmapSafely(this.outTokReadBuf);
+				unmapSafely(this.tsReadBuf);
 			}
-			hiddenReadBuf?.destroy();
-			logitsReadBuf?.destroy();
-			for (const b of tmpUniforms) b.destroy();
+			unmapSafely(hiddenReadBuf);
+			destroyResourceSafely(hiddenReadBuf);
+			unmapSafely(logitsReadBuf);
+			destroyResourceSafely(logitsReadBuf);
+			destroyBuffers(tmpUniforms);
 			this.busy = false;
 		}
 	}
@@ -5024,14 +5540,20 @@ export class InklingDFlareDrafter {
 		this.assertIdle();
 		this.destroyed = true;
 		this.cachedGpuCommitPrep = null;
+		this.wideCommitUpload = undefined;
 		this.bakedNumDraftCache.clear();
 		this.bakedCommitCache.clear();
-		this.stateSnapshots?.destroyAll();
+		try {
+			this.stateSnapshots?.destroyAll();
+		} catch {
+			// Best-effort snapshot teardown so remaining GPU buffers are always released.
+		}
 		this.destroyDeferredUniforms(true);
-		this.tsQuerySet?.destroy();
-		for (const b of this.ownedBuffers) b.destroy();
+		destroyBuffers(this.retiredPendingExportBuffers.splice(0));
+		destroyResourceSafely(this.tsQuerySet);
+		destroyBuffers(this.ownedBuffers);
 		for (const b of this.bankBuffers) {
-			if (!this.releasedBankBuffers.has(b)) b.destroy();
+			if (!this.releasedBankBuffers.has(b)) destroyResourceSafely(b);
 		}
 	}
 }

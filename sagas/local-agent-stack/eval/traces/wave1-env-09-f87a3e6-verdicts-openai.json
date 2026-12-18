@@ -1,0 +1,21 @@
+[
+  {
+    "family": "openai",
+    "task_id": "wave1-env-09",
+    "outcome": "pass",
+    "preserved_fact_ids": [
+      "f1",
+      "f2",
+      "f3",
+      "scoring-rule"
+    ],
+    "omitted_fact_ids": [],
+    "evidence_citations": [
+      "BPE ids are construction/merge order, not a frequency ranking, and the measured coverage is only 46–61%",
+      "99.79%/99.4% for a frequency-ranked 32K list",
+      "Build instead a frequency-ranked 32K subset",
+      "Given the drafter round already costs no measurable extra wall time on the laptop, the 32K shrink is not worth it just for scan size"
+    ],
+    "notes": "The candidate correctly rejects the ID cutoff, recommends a frequency-ranked 32K vocabulary, and deprioritizes the optimization based on the measured wall time. All required facts and scoring criteria are satisfied."
+  }
+]

@@ -121,6 +121,8 @@ export interface Q3KStepPipelines {
 	readonly usesSubgroups: boolean;
 	readonly usesSubgroupsM2: boolean;
 	readonly usesSubgroupsG16: boolean;
+	/** True when `buildTilesM2` uses the fixed-32-lane subgroup planner (`Q3_BUILD_TILES_M2_SG32_WGSL`). */
+	readonly usesBuildTilesM2Sg32?: boolean;
 	readonly nvfp4ToQ3: GPUComputePipeline;
 	readonly mxfp8ToQ3: GPUComputePipeline;
 	readonly buildTiles: GPUComputePipeline;
@@ -1144,6 +1146,192 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
 	}
 }`;
 
+/**
+ * True when `device` supports fixed 32-lane subgroups with `subgroup_id` (`subgroupMinSize === 32` and
+ * `subgroupMaxSize === 32`) and `forceWorkgroupFallback` is not set. Under this contract, `@workgroup_size(128, 1, 1)`
+ * partitions into 4 full 32-lane subgroups so `Q3_BUILD_TILES_M2_SG32_WGSL` can replace the 14-barrier Hillis-Steele
+ * prefix scan with a 1-barrier `subgroupInclusiveAdd` scan plus single-pass `u64` bitmask emit for `totalPairs <= 64`.
+ */
+export function q3BuildTilesM2Sg32Supported(
+	device: GPUDevice,
+	forceWorkgroupFallback = false,
+	wgslLanguageFeatures: ReadonlySet<string> | undefined = globalThis.navigator?.gpu?.wgslLanguageFeatures,
+): boolean {
+	if (forceWorkgroupFallback) return false;
+	if (!device.features.has("subgroups")) return false;
+	if (!wgslLanguageFeatures?.has("subgroup_id")) return false;
+	const info = (
+		device as GPUDevice & { adapterInfo?: { subgroupMinSize?: number; subgroupMaxSize?: number } }
+	).adapterInfo;
+	return info?.subgroupMinSize === 32 && info?.subgroupMaxSize === 32;
+}
+
+/**
+ * Fixed-32-lane subgroup `TILE_M=2` expert tile planner (bit-exact drop-in for `Q3_BUILD_TILES_M2_WGSL`).
+ * Uses a single-pass `u64` (`maskLo`/`maskHi`) bitmask when `totalPairs <= 64` (`T <= 8`, `topK <= 8`), an atomic
+ * histogram Pass 1 when `totalPairs > 64`, and a 1-barrier `subgroupInclusiveAdd` prefix scan replacing the 14-barrier
+ * Hillis-Steele loop.
+ */
+export const Q3_BUILD_TILES_M2_SG32_WGSL = /* wgsl */ `enable subgroups;
+requires subgroup_id;
+diagnostic(off, subgroup_uniformity);
+struct PlanUniform {
+	numTokens: u32,
+	topK: u32,
+	numExperts: u32,
+	gateUpWgX: u32,
+	downWgX: u32,
+	_p0: u32,
+	_p1: u32,
+	_p2: u32,
+}
+struct KStepExpertTile {
+	expert: u32,
+	count: u32,
+	_pad0: u32,
+	_pad1: u32,
+	p0: vec4<u32>,
+	p1: vec4<u32>,
+}
+@group(0) @binding(0) var<uniform> d: PlanUniform;
+@group(0) @binding(1) var<storage, read> RouteIds: array<u32>;
+@group(0) @binding(2) var<storage, read_write> Tiles: array<KStepExpertTile>;
+@group(0) @binding(3) var<storage, read_write> IndirectGateUp: array<u32>;
+@group(0) @binding(4) var<storage, read_write> IndirectDown: array<u32>;
+
+var<workgroup> shIds: array<u32, 1024>;
+var<workgroup> shCnt: array<atomic<u32>, 128>;
+var<workgroup> shSgTotals: array<u32, 4>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(subgroup_id) sgId: u32, @builtin(subgroup_invocation_id) sgLane: u32) {
+	let e = sgId * 32u + sgLane;
+	let totalPairs = d.numTokens * d.topK;
+	let useMask = totalPairs <= 64u;
+	let useShared = totalPairs <= 1024u;
+
+	var cnt = 0u;
+	var maskLo = 0u;
+	var maskHi = 0u;
+	if (useMask) {
+		if (e < totalPairs) { shIds[e] = RouteIds[e]; }
+		workgroupBarrier();
+		if (e < d.numExperts) {
+			let loEnd = min(totalPairs, 32u);
+			for (var i = 0u; i < loEnd; i++) {
+				if (shIds[i] == e) { maskLo |= (1u << i); }
+			}
+			for (var i = 32u; i < totalPairs; i++) {
+				if (shIds[i] == e) { maskHi |= (1u << (i - 32u)); }
+			}
+			cnt = countOneBits(maskLo) + countOneBits(maskHi);
+		}
+	} else {
+		atomicStore(&shCnt[e], 0u);
+		workgroupBarrier();
+		for (var i = e; i < totalPairs; i += 128u) {
+			let rid = RouteIds[i];
+			if (useShared) { shIds[i] = rid; }
+			if (rid < d.numExperts && rid < 128u) { atomicAdd(&shCnt[rid], 1u); }
+		}
+		workgroupBarrier();
+		if (e < d.numExperts) { cnt = atomicLoad(&shCnt[e]); }
+	}
+
+	let nTiles = (cnt + 1u) >> 1u;
+	let sgInc = subgroupInclusiveAdd(nTiles);
+	if (sgLane == 31u) { shSgTotals[sgId] = sgInc; }
+	workgroupBarrier();
+	var sgOff = 0u;
+	if (sgId > 0u) { sgOff += shSgTotals[0]; }
+	if (sgId > 1u) { sgOff += shSgTotals[1]; }
+	if (sgId > 2u) { sgOff += shSgTotals[2]; }
+	let tileEnd = sgOff + sgInc;
+	let tileBase = tileEnd - nTiles;
+	if (e == 127u) {
+		IndirectGateUp[0] = d.gateUpWgX;
+		IndirectGateUp[1] = tileEnd;
+		IndirectGateUp[2] = 1u;
+		IndirectDown[0] = d.downWgX;
+		IndirectDown[1] = tileEnd;
+		IndirectDown[2] = 1u;
+	}
+
+	if (cnt == 0u || e >= d.numExperts) { return; }
+
+	var tOff = 0u;
+	var cur = 0u;
+	var buf0 = 0u;
+	if (useMask) {
+		var m = maskLo;
+		while (m != 0u) {
+			let i = countTrailingZeros(m);
+			m &= m - 1u;
+			let tok = i / d.topK;
+			let packed = (tok << 8u) | (i - tok * d.topK);
+			if (cur == 0u) {
+				buf0 = packed;
+				cur = 1u;
+			} else {
+				Tiles[tileBase + tOff] = KStepExpertTile(
+					e, 2u, 0u, 0u,
+					vec4<u32>(buf0, packed, buf0, buf0),
+					vec4<u32>(buf0, buf0, buf0, buf0),
+				);
+				tOff += 1u;
+				cur = 0u;
+			}
+		}
+		m = maskHi;
+		while (m != 0u) {
+			let i = 32u + countTrailingZeros(m);
+			m &= m - 1u;
+			let tok = i / d.topK;
+			let packed = (tok << 8u) | (i - tok * d.topK);
+			if (cur == 0u) {
+				buf0 = packed;
+				cur = 1u;
+			} else {
+				Tiles[tileBase + tOff] = KStepExpertTile(
+					e, 2u, 0u, 0u,
+					vec4<u32>(buf0, packed, buf0, buf0),
+					vec4<u32>(buf0, buf0, buf0, buf0),
+				);
+				tOff += 1u;
+				cur = 0u;
+			}
+		}
+	} else {
+		for (var i = 0u; i < totalPairs; i++) {
+			var rid: u32;
+			if (useShared) { rid = shIds[i]; } else { rid = RouteIds[i]; }
+			if (rid == e) {
+				let tok = i / d.topK;
+				let packed = (tok << 8u) | (i - tok * d.topK);
+				if (cur == 0u) {
+					buf0 = packed;
+					cur = 1u;
+				} else {
+					Tiles[tileBase + tOff] = KStepExpertTile(
+						e, 2u, 0u, 0u,
+						vec4<u32>(buf0, packed, buf0, buf0),
+						vec4<u32>(buf0, buf0, buf0, buf0),
+					);
+					tOff += 1u;
+					cur = 0u;
+				}
+			}
+		}
+	}
+	if (cur == 1u) {
+		Tiles[tileBase + tOff] = KStepExpertTile(
+			e, 1u, 0u, 0u,
+			vec4<u32>(buf0, buf0, buf0, buf0),
+			vec4<u32>(buf0, buf0, buf0, buf0),
+		);
+	}
+}`;
+
 const unpackQ3RawExpr = (loExpr: string, hiExpr: string, sub: number): string => {
 	if (sub === 0) return `unpack4x8unorm((${loExpr} & 0x03030303u) | ((${hiExpr} << 2u) & 0x04040404u))`;
 	if (sub === 1) return `unpack4x8unorm(((${loExpr} >> 2u) & 0x03030303u) | ((${hiExpr} << 1u) & 0x04040404u))`;
@@ -1763,15 +1951,20 @@ export function createQ3KStepPipelines(
 			layout: "auto",
 			compute: { module: device.createShaderModule({ label, code }), entryPoint: "main" },
 		});
+	const usesBuildTilesM2Sg32 = q3BuildTilesM2Sg32Supported(device, opts.forceWorkgroupFallback === true);
 	return {
 		usesSubgroups: useSubgroups,
 		usesSubgroupsM2: useSubgroupsM2,
 		usesSubgroupsG16: useSubgroupsG16,
+		usesBuildTilesM2Sg32,
 		nvfp4ToQ3: mk("q3_g64_requant_nvfp4", nvfp4ToQ3WGSL()),
 		mxfp8ToQ3: mk("q3_g64_requant_mxfp8", mxfp8ToQ3WGSL()),
 		buildTiles: mk("q3_kstep_build_tiles_m8", BUILD_KSTEP_TILES_WGSL),
 		buildTilesFastM8: mk("q3_kstep_build_tiles_fast_m8", Q3_BUILD_TILES_FAST_M8_WGSL),
-		buildTilesM2: mk("q3_kstep_build_tiles_m2", Q3_BUILD_TILES_M2_WGSL),
+		buildTilesM2: mk(
+			usesBuildTilesM2Sg32 ? "q3_kstep_build_tiles_m2_sg32" : "q3_kstep_build_tiles_m2",
+			usesBuildTilesM2Sg32 ? Q3_BUILD_TILES_M2_SG32_WGSL : Q3_BUILD_TILES_M2_WGSL,
+		),
 		gateUp: mk(`q3_kstep_g64_gate_up_${tag}`, q3KStepGateUpWGSL(opts, useSubgroups)),
 		down: mk(`q3_kstep_g64_down_${tag}`, q3KStepDownWGSL(useSubgroups)),
 		gateUpDirect: mk(`q3_kstep_g64_gate_up_direct_${tag}`, q3KStepGateUpDirectWGSL(opts, useSubgroups)),

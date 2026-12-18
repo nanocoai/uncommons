@@ -232,16 +232,22 @@ export function prefillAttentionKv35Fa2WGSL(
 		smS[sq] = s0a; smS[sq + 1u] = s1a; smS[sq + 2u] = s2a; smS[sq + 3u] = s3a;
 		smS[sq + 4u] = s0b; smS[sq + 5u] = s1b; smS[sq + 6u] = s2b; smS[sq + 7u] = s3b;`;
 
+	const fwhtWorkgroupStages = (indent: string) =>
+		[1, 2, 4, 8, 16]
+			.map(
+				(bit) => `${indent}{
+${indent}	smS[sOff] = res.x; smS[sOff + 1u] = res.y; smS[sOff + 2u] = res.z; smS[sOff + 3u] = res.w;
+${indent}	workgroupBarrier();
+${indent}	let pOff = (mq * 32u + (lane ^ ${bit}u)) * 4u;
+${indent}	let peer = vec4<f32>(smS[pOff], smS[pOff + 1u], smS[pOff + 2u], smS[pOff + 3u]);
+${indent}	workgroupBarrier();
+${indent}	res = select(res + peer, peer - res, (lane & ${bit}u) != 0u);
+${indent}}`,
+			)
+			.join("\n");
 	const fwhtWorkgroup = `		res = fwht4(res);
 		workgroupBarrier();
-		for (var bit = 1u; bit < 32u; bit <<= 1u) {
-			smS[sOff] = res.x; smS[sOff + 1u] = res.y; smS[sOff + 2u] = res.z; smS[sOff + 3u] = res.w;
-			workgroupBarrier();
-			let pOff = (mq * 32u + (lane ^ bit)) * 4u;
-			let peer = vec4<f32>(smS[pOff], smS[pOff + 1u], smS[pOff + 2u], smS[pOff + 3u]);
-			workgroupBarrier();
-			res = select(res + peer, peer - res, (lane & bit) != 0u);
-		}
+${fwhtWorkgroupStages("\t\t")}
 		res *= INV_SQRT_128;`;
 	const fwhtBody = useSubgroups
 		? `		if (kv35_mapped) {
@@ -254,14 +260,7 @@ export function prefillAttentionKv35Fa2WGSL(
 		} else {
 			res = fwht4(res);
 			workgroupBarrier();
-			for (var bit = 1u; bit < 32u; bit <<= 1u) {
-				smS[sOff] = res.x; smS[sOff + 1u] = res.y; smS[sOff + 2u] = res.z; smS[sOff + 3u] = res.w;
-				workgroupBarrier();
-				let pOff = (mq * 32u + (lane ^ bit)) * 4u;
-				let peer = vec4<f32>(smS[pOff], smS[pOff + 1u], smS[pOff + 2u], smS[pOff + 3u]);
-				workgroupBarrier();
-				res = select(res + peer, peer - res, (lane & bit) != 0u);
-			}
+${fwhtWorkgroupStages("\t\t\t")}
 			res *= INV_SQRT_128;
 		}`
 		: fwhtWorkgroup;

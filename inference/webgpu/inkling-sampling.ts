@@ -13,7 +13,7 @@
 
 /** Sampling for one turn. Greedy decoding is `null`, never a temperature of 0. */
 export interface InklingSampling {
-	/** Finite and > 0. */
+	/** Finite and in (0, MAX_SAMPLING_TEMPERATURE]. */
 	temperature: number;
 	/** Any u32. The same seed and prompt replay the same tokens. */
 	seed: number;
@@ -47,6 +47,23 @@ function foldSeed(seed: number): number {
 	return (seed ^ Math.imul(hi | 0, 0x9e3779b1)) >>> 0;
 }
 
+function validateSampling(temperature: number, seed: number): void {
+	if (typeof temperature !== "number" || !(temperature > 0 && temperature <= MAX_SAMPLING_TEMPERATURE)) {
+		throw new RangeError(`\`temperature\` must be a finite number in (0, ${MAX_SAMPLING_TEMPERATURE}]`);
+	}
+	if (!Number.isSafeInteger(seed)) {
+		throw new RangeError("`seed` must be a safe integer");
+	}
+}
+
+/** Capture one turn before an asynchronous pipeline compile or a handoff between engines. */
+export function snapshotSampling(s: InklingSampling | null): InklingSampling | null {
+	if (s === null) return null;
+	const { temperature, seed } = s;
+	validateSampling(temperature, seed);
+	return { temperature, seed: seed >>> 0 };
+}
+
 /** `SampleParams` uniform: seed, position predicted by row 0 (row k predicts basePos + k), temperature. */
 export const SAMPLE_PARAMS_BYTES = 16;
 
@@ -54,20 +71,16 @@ export function writeSampleParams(dst: ArrayBuffer, byteOffset: number, s: Inkli
 	if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 || byteOffset % 4 !== 0 || byteOffset + SAMPLE_PARAMS_BYTES > dst.byteLength) {
 		throw new RangeError(`byteOffset (${byteOffset}) must be 4-byte aligned with ${SAMPLE_PARAMS_BYTES} bytes available`);
 	}
-	if (typeof s.temperature !== "number" || !(s.temperature > 0 && s.temperature <= MAX_SAMPLING_TEMPERATURE)) {
-		throw new RangeError(`\`temperature\` must be a finite number in (0, ${MAX_SAMPLING_TEMPERATURE}]`);
-	}
-	if (!Number.isSafeInteger(s.seed)) {
-		throw new RangeError("`seed` must be a safe integer");
-	}
+	const { temperature, seed } = s;
+	validateSampling(temperature, seed);
 	if (!Number.isSafeInteger(basePos) || basePos < 0 || basePos > 0xffffffff) {
 		throw new RangeError(`\`basePos\` (${basePos}) must be a u32 integer`);
 	}
 	const u = new Uint32Array(dst, byteOffset, 4);
-	u[0] = s.seed >>> 0;
+	u[0] = seed >>> 0;
 	u[1] = basePos >>> 0;
 	u[3] = 0;
-	new Float32Array(dst, byteOffset + 8, 1)[0] = s.temperature;
+	new Float32Array(dst, byteOffset + 8, 1)[0] = temperature;
 }
 
 export function sampleParams(s: InklingSampling, basePos: number): ArrayBuffer {
@@ -97,7 +110,7 @@ fn smpl_gumbel(rowKey: u32, i: u32) -> f32 {
 	return -log(e);
 }`;
 
-function sampleParamsWGSL(binding: number): string {
+export function sampleParamsWGSL(binding: number): string {
 	return `struct SampleParams { seed: u32, basePos: u32, temperature: f32, _p0: u32 }
 @group(0) @binding(${binding}) var<uniform> sp: SampleParams;${GUMBEL_WGSL}`;
 }
@@ -133,6 +146,38 @@ export function sampledSpecArgmaxPass1WGSL(greedy: string): string {
 		"\tlet rowBase = k * p.stride;\n\tlet rowKey = smpl_row_key(sp.seed, sp.basePos + k);\n", 1, "rowBase line");
 	return replaceExact(t, "let v = Logits[rowBase + i];",
 		"let v = Logits[rowBase + i] + sp.temperature * smpl_gumbel(rowKey, i);", loads, "logit load");
+}
+
+/**
+ * Sampled chunked argmax pass 1 for arbitrary speculative trees (`W <= 8`, GPU or CPU): row `k` predicts
+ * `sp.basePos + depth(k)` where `depth(k) = (Meta[k] >> 20u) & 7u` from binding 5 (`Meta[9]`).
+ * Works on both `SPEC_ARGMAX_PASS1_WGSL` (subgroup) and `SPEC_ARGMAX_PASS1_WG_WGSL` (workgroup fallback);
+ * on linear chains (`depth(k) == k`), noise is bit-identical to `sampledSpecArgmaxPass1WGSL`.
+ */
+export function sampledSpecTreeArgmaxPass1WGSL(greedy: string): string {
+	const loads = greedy.split("let v = Logits[rowBase + i];").length - 1;
+	if (loads < 1) throw new Error("sampled kernel build: no logit load found");
+	let t = replaceExact(
+		greedy,
+		"@group(0) @binding(0) var<uniform> p: ArgmaxParams;",
+		`@group(0) @binding(0) var<uniform> p: ArgmaxParams;\n${sampleParamsWGSL(4)}\n@group(0) @binding(5) var<storage, read> Meta: array<u32>;`,
+		1,
+		"params binding",
+	);
+	t = replaceExact(
+		t,
+		"\tlet rowBase = k * p.stride;\n",
+		"\tlet rowBase = k * p.stride;\n\tvar depth = k;\n\tif (k < 8u && arrayLength(&Meta) >= 9u) { depth = (Meta[k] >> 20u) & 7u; }\n\tlet rowKey = smpl_row_key(sp.seed, sp.basePos + depth);\n",
+		1,
+		"rowBase line",
+	);
+	return replaceExact(
+		t,
+		"let v = Logits[rowBase + i];",
+		"let v = Logits[rowBase + i] + sp.temperature * smpl_gumbel(rowKey, i);",
+		loads,
+		"logit load",
+	);
 }
 
 /** Sampled single-row argmax pass 1 for the 16 GB engine: the row predicts `sp.basePos`. Sample params are binding 4. */

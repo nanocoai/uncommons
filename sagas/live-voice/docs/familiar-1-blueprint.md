@@ -1,5 +1,13 @@
 # Familiar-1 blueprint
 
+> **2026-12-11 Architectural Reset (Target Backbones, Single-Model Familiar-1 Rule & True Spike Rule):**
+> 1. **Single integrated model only (no separate speech engine, no cascaded stand-ins):** Follow the Familiar-1 single-model speech-to-speech recipe end-to-end on the 80 ms (12.5 Hz) clock using integrated acoustic codec tokens (Mimi) and a compact Depth Transformer / audio head. Do NOT adopt a separate speech engine or decoupled TTS Talker (such as AmphionLive's `dots.tts` / `Qwen3-TTS` / `bridge.pt` path), and never substitute a three-step `STT -> text LLM -> browser TTS` chain as a Playground "Try it" milestone. Every Saga's first "Try it" must be an early vertical spike of the actual target architecture (here, a single native 80 ms audio-in to audio-out full-duplex model, even rough and single-voice).
+> 2. **Target backbones pivoted from Qwen3.5-4B to Inkling 2 Mini and Qwen 4:**
+>    - **Inkling 2 Mini** is our primary browser WebGPU target (~21 ms/token on 16 GB laptops, ~6 to 7 ms/token on M5 Max, well inside the 80 ms row budget) and lets voice adapters (audio projector, depth head, Mimi codec) mount as small modular add-ons onto the shared Inkling weights already cached on device.
+>    - **Qwen 4 (`35B-A3B`)** is our secondary target (3B active parameters per step plus Gated-DeltaNet recurrent layers that keep 5-minute duplex KV state tiny).
+>    - Historical `Qwen3.5-4B` / `Qwen3.5-9B` rows below are retained purely as the initial Track 1/2 analytical baseline and are superseded for all new codec budgets, training runs, and spikes.
+> 3. **Reference boundary (`Familiar-1` primary + `AmphionLive` for aligned parts only):** Anchor the model design to Familiar-1 plus Moshi/Mimi 12.5 Hz integrated audio decoding. Use [AmphionLive](https://github.com/AmphionTeam/AmphionLive) strictly as a reference for the parts that align (frozen hybrid linear + full-attention backbone with modular LoRA on an 80 ms clock, streaming audio ingress and projector, causal barge-in / yield head, and the 55.8k-hour EmiliaDuplex two-channel corpus), excluding its separate speech synthesis engine (`dots.tts` / decoupled Talker).
+
 Track 1 (`nod_c2d485b90f`). Merges two notes: wren's recreation blueprint (`art_ecd8ecef64`) and ops-coordinator's forensic synthesis (`art_dab1f0a0be`). Every published fact below was re-checked against Familiar's own pages on 10 Dec 2026. Claims that could not be found there were dropped or moved to the inference section (see [Corrections](#corrections-to-the-source-notes)).
 
 ## Thirty-second read

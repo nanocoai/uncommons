@@ -8,20 +8,30 @@
 // `InklingRealEngine` WebGPU buffers with <= 16 MiB bounded chunk streaming and zero GPU re-quantization.
 
 import {
+	verifyFixedExpertSubsetPin,
+	type FixedExpertSubsetPinInput,
+	type ResolvedFixedExpertSubsetIdentity,
+} from "../expert-subset.ts";
+import {
 	validatePackManifest,
 	type BackgroundFillHandle,
 	type OpenPack,
+	type PackBulkReader,
 	type PackManifest,
+	type TensorSliceRequest,
 } from "./inkling-opfs-store.ts";
 import {
 	createBoundedExpertController,
 	planBoundedExpertSlots,
+	resolveBoundedEvictionPolicy,
 	type BoundedExpertController,
 	type BoundedExpertEvictionPolicy,
 	type BoundedExpertPlacementPolicy,
+	type BoundedExpertRun,
 	type BoundedExpertSlotPlan,
 	type LayerExpertSlotCache,
 } from "./inkling-bounded-expert-cache.ts";
+import { MappedUploads } from "./inkling-mapped-uploads.ts";
 import {
 	defaultInkling2MiniPrewarmLayerOrder,
 	isInkling2MiniPublishedGeometry,
@@ -31,6 +41,44 @@ import { buildQ4EmbedTable, type Q4EmbedTable } from "./inkling-gpu-embed-q4.ts"
 import type { GpuBankPlan, GpuBankSlice, SafetensorsDType } from "./safetensors.ts";
 import { q3DenseBufferSizes } from "../quant/inkling-dense-q3.ts";
 import { Q25_WORDS_PER_GROUP, q25ByteLength } from "../quant/inkling-mixed-moe-quant.ts";
+import {
+	Q25Compact19Repacker,
+	Q25_COMPACT19_PACKED_BYTES_PER_GROUP,
+	type Q25Compact19RepackTargets,
+} from "../quant/inkling-q25-compact19.ts";
+import {
+	Q25Compact20Repacker,
+	Q25_COMPACT20_PALETTE_BYTES_PER_EXPERT,
+	Q25_COMPACT20_PALETTE_WORDS_PER_EXPERT,
+	assertCompact20ScalePlaneValid,
+	q25Compact20ByteLength,
+	q25Compact20PackedByteLength,
+	q25Compact20PalByteLength,
+	type Q25Compact20RepackTargets,
+} from "../quant/inkling-q25-compact20.ts";
+import {
+	CPTC_WEIGHTS_PER_U32,
+	cptcByteLength,
+	cptcLFromCoeffs,
+	cptcPackedByteLength,
+	cptcScalesByteLength,
+	snapshotCptcCodec,
+	type CptcCodecSpec,
+} from "../quant/inkling-cptc.ts";
+import {
+	trellisLayerMetaOffsets,
+	TRELLIS_MAX_PAGES_PER_EXPERT,
+	TRELLIS_PAGE_BYTES,
+	type TrellisCodebookConfig,
+} from "../quant/inkling-trellis-vhash.ts";
+import {
+	InklingTrellisPagedExpertCache,
+	planTrellisLayerPages,
+	type TrellisLayerIndexInfo,
+} from "./inkling-trellis-paged-cache.ts";
+
+type Q25CompactRepacker = Q25Compact19Repacker | Q25Compact20Repacker;
+type Q25CompactRepackTargets = Q25Compact19RepackTargets & Q25Compact20RepackTargets;
 import { denseQuantBufferSizes } from "../webgpu/inkling-dense-quant.ts";
 import { q3ByteLength } from "../webgpu/inkling-q3-kstep-moe.ts";
 import {
@@ -44,6 +92,26 @@ import {
 export const PACK_UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024;
 /** Uploads a `PackUploadQueue` runs at once; each holds up to two chunks in memory. */
 const PACK_UPLOAD_CONCURRENCY = 4;
+const BOUNDED_BULK_READER_IDLE_MS = 2_000;
+const BOUNDED_RUNTIME_BULK_SPARE_BYTES = 32 * 1024 * 1024;
+const BOUNDED_BULK_READER_MAX_HANDLES = 24;
+const BOUNDED_BULK_READER_MAX_HANDLES_CAP = 64;
+
+/**
+ * Size per-worker OPFS SyncAccessHandle LRU capacity to the pack's shard count so bounded/progressive
+ * expert paging across all 24 layers (e.g. <= 4.0 GiB 8 GB runs on 149-shard packs) does not evict
+ * and reopen SyncAccessHandles on every token step. Adds 50% work-stealing headroom over the sticky
+ * per-worker shard share (`ceil(1.5 * shards / maxWorkers)`), clamped to `[24, 64]`.
+ */
+export function resolveBoundedBulkMaxHandles(shardCount: number, maxWorkers = PACK_UPLOAD_CONCURRENCY): number {
+	const safeWorkers = Number.isFinite(maxWorkers) && maxWorkers > 0 ? Math.floor(maxWorkers) : 1;
+	if (!Number.isFinite(shardCount) || shardCount <= 0) return BOUNDED_BULK_READER_MAX_HANDLES;
+	const clampedShards = Math.min(Math.floor(shardCount), 1_000_000_000);
+	const perWorker = Math.ceil((clampedShards * 3) / (safeWorkers * 2));
+	return Math.max(BOUNDED_BULK_READER_MAX_HANDLES, Math.min(BOUNDED_BULK_READER_MAX_HANDLES_CAP, perWorker));
+}
+/** Mapped buffers for missing experts: one fetch batch. With none free, an upload uses queue.writeBuffer. */
+const MAPPED_EXPERT_UPLOADS = 8;
 const PACK_TENSOR_ALIGN_BYTES = 256;
 /** Maximum largest-plane byte span per coalesced foreground cold-expert read run. */
 const MAX_COALESCED_EXPERT_READ_BYTES = 8 * 1024 * 1024;
@@ -116,15 +184,48 @@ export function createChunkAlignedEmbedRowReader(
 }
 
 export type PreQuantizedDenseFormat = "q3a" | "q4";
-export type PreQuantizedMoeFormat = "q25" | "q3";
+export type PreQuantizedMoeFormat = "q25" | "q3" | "cptc" | "trellis";
+
+export interface PreQuantizedTrellisConfig extends TrellisCodebookConfig {
+	pageBytes: number;
+	maxPagesPerExpert: number;
+	layerTotalPages: readonly number[];
+}
+/** Pack-level expert format: one format for every layer, or "mixed" (Q3 on `mixedQ3Layers`, Q25 elsewhere). */
+export type PreQuantizedPackMoeFormat = PreQuantizedMoeFormat | "mixed";
 export type PreQuantizedKvFormat = "f16" | "q8" | "kv35_hadamard";
 export type PreQuantizedEmbedPlacement = "cpu" | "gpu";
+
+export interface PreQuantizedCptcConfig {
+	/** Trellis hash multiplier a0 (16-bit odd integer, e.g. 0x77D0 = 30672). */
+	a0: number;
+	/** Trellis hash multiplier a1 (16-bit odd integer, e.g. 0xC7A0 = 51104). */
+	a1: number;
+	/** Tail-biting trellis block size for w13 (128 or 256). */
+	w13BlockSize: 128 | 256;
+	/** FP16 RMS scale group size for w13 (64, 128, or 256). */
+	w13ScaleGroupSize: 64 | 128 | 256;
+	/** Tail-biting trellis block size for w2 (128 or 256). */
+	w2BlockSize: 128 | 256;
+	/** FP16 RMS scale group size for w2 (64, 128, or 256). */
+	w2ScaleGroupSize: 64 | 128 | 256;
+	/** 127-entry signed weight lookup table (E2M5/FP16-exact when L <= 12 pair_lut). */
+	lut127: readonly number[];
+}
 
 export interface PreQuantizedPackRuntimeConfig {
 	engine: "real" | "spec";
 	denseFormat: PreQuantizedDenseFormat;
 	lmHeadFormat: "q4";
-	moeFormat: PreQuantizedMoeFormat;
+	moeFormat: PreQuantizedPackMoeFormat;
+	/** Required iff `moeFormat === "mixed"`: strictly ascending layer indices whose experts are stored as Q3. */
+	mixedQ3Layers?: number[];
+	/** Required iff `moeFormat === "cptc"`: Balin CPTC K=2 codec parameters and 127-entry signed LUT. */
+	cptcConfig?: PreQuantizedCptcConfig;
+	/** Required iff `moeFormat === "trellis"`: Majorana-1 VHASH/V1_HASH/NVFP4 codebooks & paging spec. */
+	trellisConfig?: PreQuantizedTrellisConfig;
+	/** True when Q25 expert layers are pre-packed on disk in `compact20` layout (`q25_c20_g64_packed` + `q25_c20_g64_pal`). */
+	q25Compact20?: boolean;
 	kvFormat: PreQuantizedKvFormat;
 	embedPlacement: PreQuantizedEmbedPlacement;
 	drafterFormat: "q4" | null;
@@ -171,7 +272,7 @@ export interface PreQuantizedExpertMatrixSpec {
 	experts: number;
 	rowsPerExpert: number;
 	cols: number;
-	/** Q25: [packed, scales]; Q3: [lo, hi, scales]. */
+	/** Q25: [packed, scales] (or [packed, pal] when `prepackedQ25Compact20`); Q3: [lo, hi, scales]; CPTC: [packed, scales]. */
 	planes: PreQuantizedPackTensor[];
 }
 
@@ -180,6 +281,11 @@ export interface PreQuantizedLayerExpertsSpec {
 	format: PreQuantizedMoeFormat;
 	w13: PreQuantizedExpertMatrixSpec;
 	w2: PreQuantizedExpertMatrixSpec;
+	trellis?: {
+		meta: PreQuantizedPackTensor;
+		index: PreQuantizedPackTensor;
+		blob: PreQuantizedPackTensor;
+	};
 }
 
 export interface PreQuantizedPackPlan {
@@ -187,7 +293,15 @@ export interface PreQuantizedPackPlan {
 	runtimeConfig: PreQuantizedPackRuntimeConfig;
 	resolvedDenseFormat: PreQuantizedDenseFormat;
 	resolvedLmHeadFormat: "q4";
-	resolvedMoeFormat: PreQuantizedMoeFormat;
+	resolvedMoeFormat: PreQuantizedPackMoeFormat;
+	/** Q3 layers when `resolvedMoeFormat === "mixed"`, otherwise null. */
+	resolvedMixedQ3Layers: number[] | null;
+	/** Resolved CPTC K=2 codec specs for w13 and w2 when `resolvedMoeFormat === "cptc"`, otherwise null. */
+	resolvedCptcCodecs: { w13: CptcCodecSpec; w2: CptcCodecSpec } | null;
+	/** Resolved Majorana-1 trellis codebook & paging config when `resolvedMoeFormat === "trellis"`, otherwise null. */
+	resolvedTrellisConfig?: PreQuantizedTrellisConfig | null;
+	/** True when Q25 expert layers are pre-packed on disk in `compact20` layout (no runtime GPU repacker needed). */
+	prepackedQ25Compact20: boolean;
 	resolvedEmbedPlacement: PreQuantizedEmbedPlacement;
 	resolvedKvFormat: PreQuantizedKvFormat;
 	streamBytes: number;
@@ -259,12 +373,19 @@ export interface PreQuantizedLayerExpertBuffers {
 	q25W2?: { packed: GPUBuffer; scales: GPUBuffer };
 	q3W13?: { lo: GPUBuffer; hi: GPUBuffer; scales: GPUBuffer };
 	q3W2?: { lo: GPUBuffer; hi: GPUBuffer; scales: GPUBuffer };
+	cptcW13?: { packed: GPUBuffer; scales: GPUBuffer };
+	cptcW2?: { packed: GPUBuffer; scales: GPUBuffer };
+	trellis?: { codes: GPUBuffer; pageTable: GPUBuffer; meta: GPUBuffer; hasRareFormats?: boolean; hasRareGu?: boolean; hasRareDn?: boolean; rareGuMask?: Uint32Array; rareDnMask?: Uint32Array };
 }
 
 export interface PreQuantizedEngineWeights {
 	denseFormat: PreQuantizedDenseFormat;
 	lmHeadFormat: "q4";
-	moeFormat: PreQuantizedMoeFormat;
+	moeFormat: PreQuantizedPackMoeFormat;
+	/** Resolved CPTC K=2 codec specs when `moeFormat === "cptc"`. */
+	cptcCodecs?: { w13: CptcCodecSpec; w2: CptcCodecSpec };
+	/** Resolved Majorana-1 trellis config when `moeFormat === "trellis"`. */
+	trellisConfig?: PreQuantizedTrellisConfig;
 	fusedAttnProjections: boolean;
 	/** Quantized plane buffers keyed by source tensor name (wo_ud, k/v_sconv.weight_proj, unembed, and attn inputs if unfused). */
 	denseByName: Map<string, GPUBuffer[]>;
@@ -281,6 +402,12 @@ export interface PreQuantizedEngineWeights {
 	pagedCpuEmbed?: PagedCpuEmbedTable | null;
 	/** Track 6o: Present when `embedPlacement === "cpu"` and `gpuQ4Embed === true` streamed directly into GPU Q4. */
 	q4EmbedTable?: Q4EmbedTable | null;
+	/** True when Q25 expert layers were GPU-repacked into compact 19-bit pair layout (`21 B/group`, half-size `ScHi`). */
+	q25Compact19?: boolean;
+	/** True when Q25 expert layers use `compact20` layout (pre-packed on disk or GPU-repacked: 20 B/group + 512 B f16 scale palette per expert plane). */
+	q25Compact20?: boolean;
+	/** Verified fixed expert subset identity when loaded with `opts.expertSubset` (#27947). */
+	expertSubsetIdentity?: ResolvedFixedExpertSubsetIdentity | null;
 }
 
 export interface LoadedPreQuantizedPack {
@@ -294,10 +421,14 @@ export interface LoadedPreQuantizedPack {
 	resolvedOpts: {
 		denseFormat: PreQuantizedDenseFormat;
 		lmHeadFormat: "q4";
-		moeFormat: PreQuantizedMoeFormat;
+		moeFormat: PreQuantizedPackMoeFormat;
+		mixedQ3Layers?: number[];
 		embedPlacement: PreQuantizedEmbedPlacement;
 		kvFormat: PreQuantizedKvFormat;
 		fusedAttnProjections: boolean;
+		q25Compact19?: boolean;
+		q25Compact20?: boolean;
+		startupUploadBytesPerSec?: number;
 	};
 	/** True when progressive core shard OPFS hydration hit QuotaExceededError and fell back to Range reads. */
 	coreHydrateQuotaExceeded?: boolean;
@@ -331,7 +462,7 @@ export interface PackLoadOptions {
 	maxExpertGpuBytes?: number;
 	/** Optional explicit per-layer GPU expert slot capacities (`topK <= C_l <= E`). */
 	boundedExpertSlotsByLayer?: readonly number[];
-	/** Slot distribution strategy when `maxExpertGpuBytes` is set without `boundedExpertSlotsByLayer` (default `"loop-resident"`). */
+	/** Without explicit slots, boundedExpertLayerWeights selects `"loop-weighted"` by default. Otherwise Inkling 2 Mini defaults to `"weighted"` below 60% of full residency, `"sync-aware"` from 60% to under 100%, then `"loop-resident"`. */
 	boundedExpertPolicy?: BoundedExpertPlacementPolicy;
 	/** Optional positive finite per-layer demand weights for `"loop-weighted"` / `"weighted"` slot allocation. */
 	boundedExpertLayerWeights?: readonly number[];
@@ -339,8 +470,10 @@ export interface PackLoadOptions {
 	boundedExpertMinSlots?: number;
 	/** Max newly loaded experts per bounded prefill wave (default 8). */
 	boundedPrefillMaxColdExperts?: number;
-	/** Eviction policy on bounded GPU expert layers (`"hybrid"` default, or `"lru"` for A/B). */
+	/** Bounded eviction policy. Choose `"hybrid"` (default), `"lru"` or experimental `"expert-history"` (half-life 64, cap 32). */
 	boundedEvictionPolicy?: BoundedExpertEvictionPolicy;
+	/** Optional visit half-life for bounded `"hybrid"` eviction decay scoring (default `16`, positive finite number). */
+	boundedHybridHalfLife?: number;
 	/**
 	 * Track 6l: When true (default), bounded loads of published Inkling 2 Mini geometry without explicit
 	 * `prewarmExperts` seed bounded layers from the built-in frequency-ranked prewarm prior (sorted ascending
@@ -348,17 +481,48 @@ export interface PackLoadOptions {
 	 * `prewarmExperts: []` to force legacy sequential `0..capacity-1` seeding.
 	 */
 	boundedDefaultPrewarm?: boolean;
-	/** When true, stream `embed.weight` in bounded chunks directly into a GPU Q4 table (zero 883 MiB host buffer). */
+	/**
+	 * Optional digest-pinned per-layer fixed expert subset binding (#27947).
+	 * Validated strictly against the pack manifest digest and model MoE geometry (`numLayers`,
+	 * `expertsPerLayer`, `topK`); selection, remapping, and masked-routing execution are owned by
+	 * OSS inference implementations. Left unset for unchanged full-model runs.
+	 */
+	expertSubset?: FixedExpertSubsetPinInput | null;
+	/**
+	 * When true, stream `embed.weight` in bounded chunks directly into a GPU Q4 table (zero 883 MiB host buffer). A capped
+	 * engine without `boundedIndirectGate` knows every token on the CPU, so it keeps the rows in `PagedCpuEmbedTable` and
+	 * quantizes the ones it uses with the same kernel: same values, 248.5 MiB less on the GPU for Inkling 2 Mini.
+	 */
 	gpuQ4Embed?: boolean;
+	/** The engine's GPU expert gate. It can chain tokens on the GPU, so it needs the whole Q4 table there. */
+	boundedIndirectGate?: boolean;
 	/**
 	 * Track 6m: Keep `embedPlacement: "cpu"` rows in a bounded lazy-slab OPFS-backed LRU cache
-	 * (default `true` whenever `!progressive` or all `embed.weight` shards are cached in OPFS, and `!gpuQ4Embed`).
+	 * (default `true` whenever `!progressive` or all `embed.weight` shards are cached in OPFS, unless `gpuQ4Embed` builds its table).
 	 * Cuts live 16 GB CPU RSS by ~847-870 MiB and eliminates 883.4 MiB of warm-resume I/O with 0-ULP BF16 parity.
-	 * Pass `false` to force legacy monolithic CPU RAM loading.
+	 * If the cold CPU table cannot be allocated, default to paging. Pass `false` to require the full table.
 	 */
 	pagedCpuEmbed?: boolean;
 	/** Max rows held in `PagedCpuEmbedTable` (default `8192` -> <= 36.9 MiB on Inkling 2 Mini). */
 	cpuEmbedMaxCacheRows?: number;
+	/**
+	 * Opt-in all-layer 19-bit Q25 pair packing (`2,612,736 B/expert`, −4.55% GPU VRAM inside the same fixed
+	 * `maxExpertGpuBytes` cap) with on-GPU repacking from existing unmodified Q25 packs (default `false`).
+	 */
+	compact19Q25?: boolean;
+	/**
+	 * Opt-in all-layer `compact20` Q25 (`2,489,344 B/expert`, −9.05% GPU VRAM): 20 B/group plus a per-expert-plane
+	 * 256-entry f16 scale palette, GPU-repacked from existing Q25 packs. Fails closed if any expert plane has
+	 * > 256 unique scales. Mutually exclusive with `compact19Q25` (default `false`).
+	 */
+	compact20Q25?: boolean;
+	/**
+	 * Opt-in per-load startup storage-to-device upload rate cap in bytes/sec (positive finite number, e.g. `48 * 1024 * 1024`).
+	 * Applies ONLY during initial load until `loadPreQuantizedPackToGpu` resolves: bounds in-flight read chunk size,
+	 * drains each GPU submission before sleeping between reads with abortable cancellation and zero extra staging copy,
+	 * and disarms automatically before returning so live expert cache misses run unpaced at full speed (#22621).
+	 */
+	startupUploadBytesPerSec?: number;
 	signal?: AbortSignal;
 	onProgress?: (p: { phase: string; loadedBytes: number; totalBytes: number; percent: number }) => void;
 	onProgressiveProgress?: (p: ProgressiveExpertProgress) => void;
@@ -412,8 +576,116 @@ function parseRuntimeConfig(raw: unknown): PreQuantizedPackRuntimeConfig {
 	if (r.lmHeadFormat !== "q4") {
 		throw new RangeError(`Unsupported pack runtimeConfig.lmHeadFormat "${String(r.lmHeadFormat)}"`);
 	}
-	if (r.moeFormat !== "q25" && r.moeFormat !== "q3") {
+	if (r.moeFormat !== "q25" && r.moeFormat !== "q3" && r.moeFormat !== "mixed" && r.moeFormat !== "cptc" && r.moeFormat !== "trellis") {
 		throw new RangeError(`Unsupported pack runtimeConfig.moeFormat "${String(r.moeFormat)}"`);
+	}
+	let mixedQ3Layers: number[] | undefined;
+	if (r.moeFormat === "mixed") {
+		const raw = r.mixedQ3Layers;
+		if (!Array.isArray(raw) || raw.length === 0) {
+			throw new RangeError('Pack runtimeConfig.moeFormat "mixed" requires a non-empty mixedQ3Layers array');
+		}
+		mixedQ3Layers = [];
+		for (const l of raw) {
+			const prev = mixedQ3Layers.length > 0 ? mixedQ3Layers[mixedQ3Layers.length - 1]! : -1;
+			if (typeof l !== "number" || !Number.isSafeInteger(l) || l <= prev) {
+				throw new RangeError("Pack runtimeConfig.mixedQ3Layers must be strictly ascending non-negative integers");
+			}
+			mixedQ3Layers.push(l);
+		}
+	} else if (r.mixedQ3Layers !== undefined) {
+		throw new RangeError(`Pack runtimeConfig.mixedQ3Layers is only valid with moeFormat "mixed" (got "${r.moeFormat}")`);
+	}
+	let cptcConfig: PreQuantizedCptcConfig | undefined;
+	if (r.moeFormat === "cptc") {
+		const rawCptc = r.cptcConfig;
+		if (!rawCptc || typeof rawCptc !== "object" || Array.isArray(rawCptc)) {
+			throw new RangeError('Pack runtimeConfig.moeFormat "cptc" requires a cptcConfig object');
+		}
+		const cr = rawCptc as Record<string, unknown>;
+		if (!Array.isArray(cr.lut127)) {
+			throw new RangeError("Pack runtimeConfig.cptcConfig.lut127 must be a 127-element number array");
+		}
+		const w13Snap = snapshotCptcCodec({
+			a0: cr.a0 as number,
+			a1: cr.a1 as number,
+			blockSize: cr.w13BlockSize as 128 | 256,
+			scaleGroupSize: cr.w13ScaleGroupSize as 64 | 128 | 256,
+			lut127: cr.lut127 as number[],
+		});
+		const w2Snap = snapshotCptcCodec({
+			a0: cr.a0 as number,
+			a1: cr.a1 as number,
+			blockSize: cr.w2BlockSize as 128 | 256,
+			scaleGroupSize: cr.w2ScaleGroupSize as 64 | 128 | 256,
+			lut127: cr.lut127 as number[],
+		});
+		if (cptcLFromCoeffs(w13Snap.a0, w13Snap.a1) <= 12) {
+			for (let i = 0; i < w13Snap.lut127.length; i++) {
+				if (!(Math.abs(Math.fround(w13Snap.lut127[i]!)) < 65520)) {
+					throw new RangeError(`Pack runtimeConfig.cptcConfig.lut127[${i}] must be finite in f16 for L<=12 pair_lut`);
+				}
+			}
+		}
+		cptcConfig = {
+			a0: w13Snap.a0,
+			a1: w13Snap.a1,
+			w13BlockSize: w13Snap.blockSize,
+			w13ScaleGroupSize: w13Snap.scaleGroupSize,
+			w2BlockSize: w2Snap.blockSize,
+			w2ScaleGroupSize: w2Snap.scaleGroupSize,
+			lut127: [...w13Snap.lut127],
+		};
+	} else if (r.cptcConfig !== undefined) {
+		throw new RangeError(`Pack runtimeConfig.cptcConfig is only valid with moeFormat "cptc" (got "${r.moeFormat}")`);
+	}
+	let trellisConfig: PreQuantizedTrellisConfig | undefined;
+	if (r.moeFormat === "trellis") {
+		const rawT = r.trellisConfig as Record<string, unknown> | undefined;
+		if (!rawT || typeof rawT !== "object" || Array.isArray(rawT)) {
+			throw new RangeError('Pack runtimeConfig.moeFormat "trellis" requires a trellisConfig object');
+		}
+		if (!Array.isArray(rawT.v4Lut256) || rawT.v4Lut256.length !== 256 || !rawT.v4Lut256.every((v) => typeof v === "number" && Number.isFinite(v))) {
+			throw new RangeError("Pack runtimeConfig.trellisConfig.v4Lut256 must have 256 finite entries");
+		}
+		for (const k of ["v1LutK1", "v1LutK2", "v1LutK3", "v1LutK4"] as const) {
+			const arr = rawT[k];
+			if (!Array.isArray(arr) || arr.length !== 127 || !arr.every((v) => typeof v === "number" && Number.isFinite(v))) {
+				throw new RangeError(`Pack runtimeConfig.trellisConfig.${k} must have 127 finite entries`);
+			}
+		}
+		const pageBytes = rawT.pageBytes === undefined ? TRELLIS_PAGE_BYTES : rawT.pageBytes;
+		if (pageBytes !== TRELLIS_PAGE_BYTES) {
+			throw new RangeError(`Unsupported pack runtimeConfig.trellisConfig.pageBytes "${String(pageBytes)}" (expected ${TRELLIS_PAGE_BYTES})`);
+		}
+		const maxPagesPerExpert = rawT.maxPagesPerExpert === undefined ? TRELLIS_MAX_PAGES_PER_EXPERT : rawT.maxPagesPerExpert;
+		if (maxPagesPerExpert !== TRELLIS_MAX_PAGES_PER_EXPERT) {
+			throw new RangeError(
+				`Unsupported pack runtimeConfig.trellisConfig.maxPagesPerExpert "${String(maxPagesPerExpert)}" (expected ${TRELLIS_MAX_PAGES_PER_EXPERT})`,
+			);
+		}
+		const layerTotalPages = rawT.layerTotalPages === undefined ? [] : rawT.layerTotalPages;
+		if (!Array.isArray(layerTotalPages) || !layerTotalPages.every((v) => Number.isSafeInteger(v) && (v as number) > 0)) {
+			throw new RangeError("Pack runtimeConfig.trellisConfig.layerTotalPages must be an array of positive integers");
+		}
+		trellisConfig = {
+			v4Lut256: [...(rawT.v4Lut256 as number[])],
+			v1LutK1: [...(rawT.v1LutK1 as number[])],
+			v1LutK2: [...(rawT.v1LutK2 as number[])],
+			v1LutK3: [...(rawT.v1LutK3 as number[])],
+			v1LutK4: [...(rawT.v1LutK4 as number[])],
+			pageBytes,
+			maxPagesPerExpert,
+			layerTotalPages: [...(layerTotalPages as number[])],
+		};
+	} else if (r.trellisConfig !== undefined) {
+		throw new RangeError(`Pack runtimeConfig.trellisConfig is only valid with moeFormat "trellis" (got "${r.moeFormat}")`);
+	}
+	if (r.q25Compact20 !== undefined && typeof r.q25Compact20 !== "boolean") {
+		throw new RangeError(`Unsupported pack runtimeConfig.q25Compact20 "${String(r.q25Compact20)}"`);
+	}
+	if (r.q25Compact20 === true && r.moeFormat !== "q25" && r.moeFormat !== "mixed") {
+		throw new RangeError(`Pack runtimeConfig.q25Compact20 is only valid when at least one layer uses Q25 (got moeFormat "${r.moeFormat}")`);
 	}
 	if (r.kvFormat !== "kv35_hadamard" && r.kvFormat !== "f16" && r.kvFormat !== "q8") {
 		throw new RangeError(`Unsupported pack runtimeConfig.kvFormat "${String(r.kvFormat)}"`);
@@ -429,6 +701,10 @@ function parseRuntimeConfig(raw: unknown): PreQuantizedPackRuntimeConfig {
 		denseFormat: r.denseFormat,
 		lmHeadFormat: r.lmHeadFormat,
 		moeFormat: r.moeFormat,
+		...(mixedQ3Layers ? { mixedQ3Layers } : {}),
+		...(cptcConfig ? { cptcConfig } : {}),
+		...(trellisConfig ? { trellisConfig } : {}),
+		...(r.q25Compact20 === true ? { q25Compact20: true } : {}),
 		kvFormat: r.kvFormat,
 		embedPlacement: r.embedPlacement,
 		drafterFormat: r.drafterFormat,
@@ -531,6 +807,58 @@ export function parsePreQuantizedPackPlan(
 	const resolvedDenseFormat = runtimeConfig.denseFormat;
 	const resolvedLmHeadFormat = runtimeConfig.lmHeadFormat;
 	const resolvedMoeFormat = runtimeConfig.moeFormat;
+	const resolvedMixedQ3Layers = resolvedMoeFormat === "mixed" ? runtimeConfig.mixedQ3Layers! : null;
+	if (resolvedMixedQ3Layers && resolvedMixedQ3Layers[resolvedMixedQ3Layers.length - 1]! >= cfg.numHiddenLayers) {
+		throw new RangeError(`Pack runtimeConfig.mixedQ3Layers must lie within 0..${cfg.numHiddenLayers - 1}`);
+	}
+	const resolvedCptcCodecs =
+		resolvedMoeFormat === "cptc"
+			? {
+				w13: snapshotCptcCodec({
+					a0: runtimeConfig.cptcConfig!.a0,
+					a1: runtimeConfig.cptcConfig!.a1,
+					blockSize: runtimeConfig.cptcConfig!.w13BlockSize,
+					scaleGroupSize: runtimeConfig.cptcConfig!.w13ScaleGroupSize,
+					lut127: runtimeConfig.cptcConfig!.lut127,
+				}),
+				w2: snapshotCptcCodec({
+					a0: runtimeConfig.cptcConfig!.a0,
+					a1: runtimeConfig.cptcConfig!.a1,
+					blockSize: runtimeConfig.cptcConfig!.w2BlockSize,
+					scaleGroupSize: runtimeConfig.cptcConfig!.w2ScaleGroupSize,
+					lut127: runtimeConfig.cptcConfig!.lut127,
+				}),
+			}
+			: null;
+	const prepackedQ25Compact20 = runtimeConfig.q25Compact20 === true;
+	if (prepackedQ25Compact20 && resolvedMixedQ3Layers && resolvedMixedQ3Layers.length >= cfg.numHiddenLayers) {
+		throw new RangeError("Pack runtimeConfig.q25Compact20 requires at least one Q25 expert layer");
+	}
+	if (opts.compact19Q25 === true && opts.compact20Q25 === true) {
+		throw new RangeError("compact19Q25 and compact20Q25 are mutually exclusive");
+	}
+	const resolvedTrellisConfig = resolvedMoeFormat === "trellis" ? runtimeConfig.trellisConfig! : null;
+	if (
+		resolvedTrellisConfig &&
+		resolvedTrellisConfig.layerTotalPages.length > 0 &&
+		resolvedTrellisConfig.layerTotalPages.length !== cfg.numHiddenLayers
+	) {
+		throw new RangeError(
+			`Pack runtimeConfig.trellisConfig.layerTotalPages length ${resolvedTrellisConfig.layerTotalPages.length} does not match numHiddenLayers ${cfg.numHiddenLayers}`,
+		);
+	}
+	if ((resolvedMoeFormat === "cptc" || resolvedMoeFormat === "trellis") && (opts.compact19Q25 === true || opts.compact20Q25 === true)) {
+		throw new RangeError(`compact19Q25 and compact20Q25 cannot be enabled on a moeFormat "${resolvedMoeFormat}" pack`);
+	}
+	if (prepackedQ25Compact20 && opts.compact19Q25 === true) {
+		throw new RangeError("compact19Q25 cannot be enabled on a pre-packed compact20 pack");
+	}
+	if (prepackedQ25Compact20 && opts.compact20Q25 === false) {
+		throw new RangeError("compact20Q25: false cannot be used on a pre-packed compact20 pack");
+	}
+	const mixedQ3Set = new Set(resolvedMixedQ3Layers ?? []);
+	const layerMoeFormat = (layer: number): PreQuantizedMoeFormat =>
+		resolvedMoeFormat !== "mixed" ? resolvedMoeFormat : mixedQ3Set.has(layer) ? "q3" : "q25";
 	const resolvedEmbedPlacement = opts.embedPlacement ?? runtimeConfig.embedPlacement;
 	const resolvedKvFormat = opts.kvFormat ?? runtimeConfig.kvFormat;
 
@@ -630,9 +958,53 @@ export function parsePreQuantizedPackPlan(
 		format: PreQuantizedMoeFormat,
 		rowsPerExpert: number,
 		cols: number,
+		which: "w13" | "w2",
 	): PreQuantizedExpertMatrixSpec => {
+		if (format === "cptc") {
+			const codec = which === "w13" ? resolvedCptcCodecs!.w13 : resolvedCptcCodecs!.w2;
+			const packedBytes = cptcPackedByteLength(E, rowsPerExpert, cols, codec.blockSize);
+			const scalesBytes = cptcScalesByteLength(E, rowsPerExpert, cols, codec.scaleGroupSize);
+			if (packedBytes + scalesBytes !== cptcByteLength(E, rowsPerExpert, cols, codec)) {
+				throw new RangeError(`CPTC byte accounting mismatch for "${sourceName}"`);
+			}
+			const packedWords = cols / CPTC_WEIGHTS_PER_U32;
+			const scaleWordsPerExp = (rowsPerExpert * cols) / (2 * codec.scaleGroupSize);
+			const packed = requireTensor(
+				`${sourceName}.cptc_packed`,
+				"cptc_k2_packed",
+				[E, rowsPerExpert, packedWords],
+				packedBytes,
+			);
+			const scales = requireTensor(
+				`${sourceName}.cptc_scales`,
+				"cptc_k2_scales",
+				[E, scaleWordsPerExp],
+				scalesBytes,
+			);
+			return { sourceName, format, experts: E, rowsPerExpert, cols, planes: [packed, scales] };
+		}
 		if (format === "q25") {
 			const packedWords = (cols / 64) * Q25_WORDS_PER_GROUP;
+			if (prepackedQ25Compact20) {
+				const packedBytes = q25Compact20PackedByteLength(E, rowsPerExpert, cols);
+				const palBytes = q25Compact20PalByteLength(E);
+				if (packedBytes + palBytes !== q25Compact20ByteLength(E, rowsPerExpert, cols)) {
+					throw new RangeError(`Q25 compact20 byte accounting mismatch for "${sourceName}"`);
+				}
+				const packed = requireTensor(
+					`${sourceName}.q25_c20_packed`,
+					"q25_c20_g64_packed",
+					[E, rowsPerExpert, packedWords],
+					packedBytes,
+				);
+				const pal = requireTensor(
+					`${sourceName}.q25_c20_pal`,
+					"q25_c20_g64_pal",
+					[E, Q25_COMPACT20_PALETTE_WORDS_PER_EXPERT],
+					palBytes,
+				);
+				return { sourceName, format, experts: E, rowsPerExpert, cols, planes: [packed, pal] };
+			}
 			const scaleWords = cols / 128;
 			const packedBytes = E * rowsPerExpert * packedWords * 4;
 			const scalesBytes = E * rowsPerExpert * scaleWords * 4;
@@ -763,9 +1135,23 @@ export function parsePreQuantizedPackPlan(
 			}
 		}
 
-		const w13 = requireExpert(`${p}.mlp.experts.w13_weight`, resolvedMoeFormat, 2 * I, H);
-		const w2 = requireExpert(`${p}.mlp.experts.w2_weight`, resolvedMoeFormat, H, I);
-		expertsByLayer.push({ layerIdx: i, format: resolvedMoeFormat, w13, w2 });
+		const layerFormat = layerMoeFormat(i);
+		if (layerFormat === "trellis") {
+			const metaOff = trellisLayerMetaOffsets(E);
+			const meta = requireTensor(`${p}.mlp.experts.trellis_meta`, "trellis_meta", [metaOff.totalWords], metaOff.totalBytes);
+			const index = requireTensor(`${p}.mlp.experts.trellis_index`, "trellis_index", [E, 4], E * 4 * 4);
+			const blob = byName.get(`${p}.mlp.experts.trellis_blob`);
+			if (!blob || blob.encoding !== "trellis_blob" || blob.bytes <= 0) {
+				throw new Error(`Missing or mismatched trellis_blob tensor for layer ${i}`);
+			}
+			matched.add(blob.name);
+			const emptyMat: PreQuantizedExpertMatrixSpec = { sourceName: `${p}.mlp.experts`, format: "trellis", experts: E, rowsPerExpert: 0, cols: 0, planes: [] };
+			expertsByLayer.push({ layerIdx: i, format: "trellis", w13: emptyMat, w2: emptyMat, trellis: { meta, index, blob } });
+		} else {
+			const w13 = requireExpert(`${p}.mlp.experts.w13_weight`, layerFormat, 2 * I, H, "w13");
+			const w2 = requireExpert(`${p}.mlp.experts.w2_weight`, layerFormat, H, I, "w2");
+			expertsByLayer.push({ layerIdx: i, format: layerFormat, w13, w2 });
+		}
 	}
 
 	const rawGpuTensors = [...rawGpuSet.values()].sort((a, b) => a.globalOffset - b.globalOffset);
@@ -781,8 +1167,12 @@ export function parsePreQuantizedPackPlan(
 	}
 	let expertUploadBytes = 0;
 	for (const ex of expertsByLayer) {
-		for (const p of ex.w13.planes) expertUploadBytes += p.bytes;
-		for (const p of ex.w2.planes) expertUploadBytes += p.bytes;
+		if (ex.trellis) {
+			expertUploadBytes += ex.trellis.meta.bytes + ex.trellis.blob.bytes;
+		} else {
+			for (const p of ex.w13.planes) expertUploadBytes += p.bytes;
+			for (const p of ex.w2.planes) expertUploadBytes += p.bytes;
+		}
 	}
 	const totalUploadBytes = coreUploadBytes + expertUploadBytes;
 
@@ -792,6 +1182,10 @@ export function parsePreQuantizedPackPlan(
 		resolvedDenseFormat,
 		resolvedLmHeadFormat,
 		resolvedMoeFormat,
+		resolvedMixedQ3Layers,
+		resolvedCptcCodecs,
+		resolvedTrellisConfig,
+		prepackedQ25Compact20,
 		resolvedEmbedPlacement,
 		resolvedKvFormat,
 		streamBytes,
@@ -974,7 +1368,7 @@ export async function streamPackRangeToGpuBuffer(
 	dstOffset: number,
 	chunkBytes = PACK_UPLOAD_CHUNK_BYTES,
 	onChunk?: (deltaBytes: number) => void,
-	reserveUpload?: (alignedBytes: number) => Promise<void>,
+	upload?: ((alignedBytes: number) => Promise<void>) | { submit(alignedBytes: number, write: () => void): Promise<void> },
 	readRange?: (offset: number, length: number) => Promise<Uint8Array>,
 	signal?: AbortSignal,
 ): Promise<void> {
@@ -992,23 +1386,31 @@ export async function streamPackRangeToGpuBuffer(
 	}
 	if (byteLength === 0) return;
 	const step = Math.max(256, Math.floor(chunkBytes / 4) * 4);
-	const reader = readRange ?? ((o: number, l: number) => pack.readGlobal(o, l));
+	const reader =
+		readRange ??
+		((o: number, l: number) =>
+			signal && pack.readTensorSlice ? pack.readTensorSlice(o, l, { signal }) : pack.readGlobal(o, l, signal ? { signal } : undefined));
 	let uploaded = 0;
 	while (uploaded < byteLength) {
 		signal?.throwIfAborted();
 		const take = Math.min(step, byteLength - uploaded);
 		const aligned = alignUp4(take);
-		if (reserveUpload) await reserveUpload(aligned);
+		if (typeof upload === "function") await upload(aligned);
 		signal?.throwIfAborted();
 		const chunk = await reader(globalOffset + uploaded, take);
 		signal?.throwIfAborted();
 		if (chunk.byteLength !== take) {
 			throw new Error(`Short pack read at offset ${globalOffset + uploaded}: got ${chunk.byteLength}, expected ${take}`);
 		}
-		writeSliceToGpuBuffer(device, dstBuffer, dstOffset + uploaded, chunk);
+		if (upload && typeof upload !== "function") {
+			// Fence actual writes after the asynchronous read, which may finish out of order.
+			await upload.submit(aligned, () => writeSliceToGpuBuffer(device, dstBuffer, dstOffset + uploaded, chunk));
+		} else {
+			writeSliceToGpuBuffer(device, dstBuffer, dstOffset + uploaded, chunk);
+		}
 		uploaded += take;
 		onChunk?.(take);
-		if (!reserveUpload && uploaded < byteLength) {
+		if (!upload && uploaded < byteLength) {
 			await device.queue.onSubmittedWorkDone();
 		}
 	}
@@ -1019,13 +1421,36 @@ export class PackUploadQueue {
 	private readonly running = new Set<Promise<void>>();
 	private failure: { error: unknown } | null = null;
 
+	constructor(
+		private readonly onFailure?: (error: unknown) => void,
+		private readonly maxInFlight = PACK_UPLOAD_CONCURRENCY,
+	) {}
+
+	private recordFailure(error: unknown): void {
+		if (this.failure) return;
+		this.failure = { error };
+		try {
+			this.onFailure?.(error);
+		} catch {
+			// Never let a failure hook break settle() or mask the original upload error.
+		}
+	}
+
 	/** Start `task` once there is room for it. Throws if an earlier task failed. */
 	async run(task: () => Promise<void>): Promise<void> {
-		while (this.running.size >= PACK_UPLOAD_CONCURRENCY && !this.failure) await Promise.race(this.running);
+		const cap = Math.max(1, this.maxInFlight);
+		while (this.running.size >= cap && !this.failure) await Promise.race(this.running);
 		if (this.failure) throw this.failure.error;
-		const p: Promise<void> = task()
+		let started: Promise<void>;
+		try {
+			started = task();
+		} catch (error: unknown) {
+			this.recordFailure(error);
+			throw error;
+		}
+		const p: Promise<void> = started
 			.catch((error: unknown) => {
-				this.failure ??= { error };
+				this.recordFailure(error);
 			})
 			.finally(() => this.running.delete(p));
 		this.running.add(p);
@@ -1047,21 +1472,204 @@ export class PackUploadQueue {
 	}
 }
 
+const STARTUP_PACED_MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+const STARTUP_PACED_MIN_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * Compute a bounded, 4-byte-aligned startup read chunk size for a target `startupUploadBytesPerSec` rate.
+ * Keeps peak in-flight read + GPU write staging <= 4 MiB (~83 ms/read at 48 MiB/s) so cancellation between reads
+ * is immediate and macOS/Chromium unified memory does not spike during multi-GB model startup (#22621).
+ */
+export function computeStartupUploadChunkBytes(
+	bytesPerSec: number,
+	maxChunkBytes = PACK_UPLOAD_CHUNK_BYTES,
+): number {
+	if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
+		throw new RangeError(`startupUploadBytesPerSec (${bytesPerSec}) must be a positive finite number`);
+	}
+	const ceiling = Math.max(4, Math.min(Math.floor(maxChunkBytes / 4) * 4, STARTUP_PACED_MAX_CHUNK_BYTES));
+	const floor = Math.min(ceiling, STARTUP_PACED_MIN_CHUNK_BYTES);
+	const quarterSecAligned = Math.floor((bytesPerSec / 4) / 4) * 4;
+	return Math.max(floor, Math.min(ceiling, quarterSecAligned));
+}
+
+export interface StartupByteRateLimiterOptions {
+	bytesPerSec: number;
+	now?: () => number;
+	sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+export interface StartupByteRateLimiterStats {
+	active: boolean;
+	bytesPerSec: number;
+	totalBytes: number;
+	totalWaitMs: number;
+	waitCalls: number;
+}
+
+function abortableSleepMs(ms: number, signal?: AbortSignal): Promise<void> {
+	signal?.throwIfAborted();
+	const waitMs = Math.max(0, ms);
+	if (waitMs <= 0) return Promise.resolve();
+	return new Promise<void>((resolve, reject) => {
+		let settled = false;
+		const onAbort = () => {
+			if (settled) return;
+			settled = true;
+			globalThis.clearTimeout(timer);
+			reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+		};
+		const timer = globalThis.setTimeout(() => {
+			if (settled) return;
+			settled = true;
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, waitMs);
+		if (signal) {
+			if (signal.aborted) {
+				onAbort();
+				return;
+			}
+			signal.addEventListener("abort", onAbort, { once: true });
+		}
+	});
+}
+
+/**
+ * Per-load startup storage-to-device byte-rate limiter (#22621).
+ * Sleeps only BETWEEN reads while armed, preserves instant AbortSignal cancellation, adds zero staging copies,
+ * and becomes a zero-overhead no-op once `disarm()` is called as the engine becomes ready.
+ */
+export class StartupByteRateLimiter {
+	readonly bytesPerSec: number;
+	private readonly nowFn: () => number;
+	private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
+	private active = true;
+	private startMs: number | null = null;
+	private totalBytes = 0;
+	private totalWaitMs = 0;
+	private waitCalls = 0;
+
+	constructor(opts: StartupByteRateLimiterOptions) {
+		if (!Number.isFinite(opts.bytesPerSec) || opts.bytesPerSec <= 0) {
+			throw new RangeError(`startupUploadBytesPerSec (${opts.bytesPerSec}) must be a positive finite number`);
+		}
+		this.bytesPerSec = opts.bytesPerSec;
+		this.nowFn = opts.now ?? (() => (typeof performance !== "undefined" ? performance.now() : Date.now()));
+		this.sleepFn = opts.sleep ?? abortableSleepMs;
+	}
+
+	get isActive(): boolean {
+		return this.active;
+	}
+
+	async waitBeforeRead(signal?: AbortSignal): Promise<void> {
+		signal?.throwIfAborted();
+		if (!this.active) return;
+		const tNow = this.nowFn();
+		if (this.startMs === null) {
+			this.startMs = tNow;
+			return;
+		}
+		const targetElapsedMs = (this.totalBytes / this.bytesPerSec) * 1000;
+		const elapsedMs = Math.max(0, tNow - this.startMs);
+		const delayMs = targetElapsedMs - elapsedMs;
+		if (delayMs > 0.5) {
+			this.waitCalls++;
+			await this.sleepFn(delayMs, signal);
+			signal?.throwIfAborted();
+			this.totalWaitMs += delayMs;
+		}
+	}
+
+	recordBytes(bytes: number): void {
+		if (!this.active || !Number.isFinite(bytes) || bytes <= 0) return;
+		if (this.startMs === null) this.startMs = this.nowFn();
+		this.totalBytes += bytes;
+	}
+
+	disarm(): void {
+		this.active = false;
+	}
+
+	getStats(): StartupByteRateLimiterStats {
+		return {
+			active: this.active,
+			bytesPerSec: this.bytesPerSec,
+			totalBytes: this.totalBytes,
+			totalWaitMs: this.totalWaitMs,
+			waitCalls: this.waitCalls,
+		};
+	}
+}
+
 /**
  * Serialized double-buffered WebGPU upload pacer.
  * Overlaps OPFS/network reads of chunk N+1 with GPU DMA of chunk N while strictly bounding
  * un-completed `device.queue.writeBuffer` bytes to `<= 2 * batchLimit` (32 MiB) and preventing
  * concurrent duplicate `onSubmittedWorkDone()` fence races.
+ * When `singleBuffered` is enabled during paced startup (#22621), drains each chunk's GPU work
+ * immediately before returning so Chromium/Dawn reclaims staging memory before the next read.
  */
 class GpuUploadPacer {
-	private chain: Promise<void> = Promise.resolve();
+	private active = false;
+	private readonly waiters: Array<() => void> = [];
+	private readonly idleWaiters: Array<() => void> = [];
 	private batchBytesQueued = 0;
 	private prevFence: Promise<void> | null = null;
+	private singleBuffered: boolean;
 
 	constructor(
 		private readonly device: GPUDevice,
 		private readonly batchLimit = PACK_UPLOAD_CHUNK_BYTES,
-	) {}
+		singleBuffered = false,
+	) {
+		this.singleBuffered = singleBuffered;
+	}
+
+	setSingleBuffered(enabled: boolean): void {
+		this.singleBuffered = enabled;
+	}
+
+	private acquireSlot(signal?: AbortSignal): Promise<void> | void {
+		signal?.throwIfAborted();
+		if (!this.active) {
+			this.active = true;
+			return;
+		}
+		return new Promise<void>((resolve, reject) => {
+			let settled = false;
+			const cleanup = () => {
+				signal?.removeEventListener("abort", onAbort);
+			};
+			const grant = () => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				resolve();
+			};
+			const onAbort = () => {
+				if (settled) return;
+				settled = true;
+				const idx = this.waiters.indexOf(grant);
+				if (idx >= 0) this.waiters.splice(idx, 1);
+				cleanup();
+				reject(signal!.reason);
+			};
+			this.waiters.push(grant);
+			signal?.addEventListener("abort", onAbort, { once: true });
+		});
+	}
+
+	private releaseSlot(): void {
+		const next = this.waiters.shift();
+		if (next) {
+			next();
+			return;
+		}
+		this.active = false;
+		while (this.idleWaiters.length > 0) this.idleWaiters.shift()!();
+	}
 
 	private static awaitFence(fence: Promise<void>, signal?: AbortSignal): Promise<void> {
 		if (!signal) return fence;
@@ -1110,8 +1718,10 @@ class GpuUploadPacer {
 	}
 
 	/** Serialize one write group (must be <= `batchLimit` aligned bytes) with double-buffered GPU fencing. */
-	submit(alignedBytes: number, writeFn: () => void, signal?: AbortSignal): Promise<void> {
-		const job = this.chain.then(async () => {
+	async submit(alignedBytes: number, writeFn: () => void, signal?: AbortSignal): Promise<void> {
+		// Always suspend one microtask so same-turn cancellation rejects before running writeFn.
+		await this.acquireSlot(signal);
+		try {
 			signal?.throwIfAborted();
 			if (this.batchBytesQueued > 0 && this.batchBytesQueued + alignedBytes > this.batchLimit) {
 				await this.flushBatch(signal);
@@ -1124,36 +1734,89 @@ class GpuUploadPacer {
 			}
 			writeFn();
 			this.batchBytesQueued += alignedBytes;
-			if (this.batchBytesQueued >= this.batchLimit) {
+			if (this.singleBuffered) {
+				const next = this.device.queue.onSubmittedWorkDone();
+				next.catch(() => {});
+				this.prevFence = next;
+				this.batchBytesQueued = 0;
+				await GpuUploadPacer.awaitFence(next, signal);
+				if (this.prevFence === next) this.prevFence = null;
+			} else if (this.batchBytesQueued >= this.batchLimit) {
 				await this.flushBatch(signal);
 			}
-		});
-		this.chain = job.catch(() => {});
-		return job;
+		} finally {
+			this.releaseSlot();
+		}
 	}
 
-	/** Wait for all queued submissions to settle (safe during abort/error cleanup before destroying buffers). */
+	/** Wait for all active and non-aborted queued submissions to exit before destroying buffers. */
 	async settle(): Promise<void> {
-		await this.chain;
+		while (this.active) {
+			await new Promise<void>((resolve) => {
+				this.idleWaiters.push(resolve);
+			});
+		}
 	}
 
 	/** Wait for every queued submission AND GPU completion. */
 	async finish(signal?: AbortSignal): Promise<void> {
-		await this.chain;
-		signal?.throwIfAborted();
-		if (this.batchBytesQueued > 0) {
-			const next = this.device.queue.onSubmittedWorkDone();
-			next.catch(() => {});
-			this.prevFence = next;
-			this.batchBytesQueued = 0;
-			await GpuUploadPacer.awaitFence(next, signal);
-			if (this.prevFence === next) this.prevFence = null;
-		} else if (this.prevFence) {
-			const prev = this.prevFence;
-			await GpuUploadPacer.awaitFence(prev, signal);
-			if (this.prevFence === prev) this.prevFence = null;
+		await this.acquireSlot(signal);
+		try {
+			signal?.throwIfAborted();
+			if (this.batchBytesQueued > 0) {
+				const next = this.device.queue.onSubmittedWorkDone();
+				next.catch(() => {});
+				this.prevFence = next;
+				this.batchBytesQueued = 0;
+				await GpuUploadPacer.awaitFence(next, signal);
+				if (this.prevFence === next) this.prevFence = null;
+			} else if (this.prevFence) {
+				const prev = this.prevFence;
+				await GpuUploadPacer.awaitFence(prev, signal);
+				if (this.prevFence === prev) this.prevFence = null;
+			}
+		} finally {
+			this.releaseSlot();
 		}
 	}
+}
+
+/**
+ * Run `count` indexed items across up to `concurrency` workers, aborting `failAbort`
+ * synchronously on the first error (async rejection or synchronous throw) so sibling
+ * workers stop without dispatching extra I/O and all started tasks settle cleanly.
+ */
+async function runFailFastPool(
+	count: number,
+	concurrency: number,
+	outerSignal: AbortSignal | undefined,
+	runItem: (index: number, signal: AbortSignal) => Promise<void>,
+): Promise<void> {
+	if (count <= 0) return;
+	outerSignal?.throwIfAborted();
+	const failAbort = new AbortController();
+	const signal = outerSignal ? AbortSignal.any([outerSignal, failAbort.signal]) : failAbort.signal;
+	const firstError: { has: boolean; error: unknown } = { has: false, error: undefined };
+	let cursor = 0;
+	const worker = async () => {
+		try {
+			while (!signal.aborted) {
+				const idx = cursor++;
+				if (idx >= count) return;
+				await runItem(idx, signal);
+			}
+		} catch (err) {
+			if (!firstError.has) {
+				firstError.has = true;
+				firstError.error = err;
+			}
+			if (!failAbort.signal.aborted) failAbort.abort(firstError.error);
+		}
+	};
+	const workers = Array.from({ length: Math.min(Math.max(1, concurrency), count) }, worker);
+	await Promise.allSettled(workers);
+	if (firstError.has) throw firstError.error;
+	signal.throwIfAborted();
 }
 
 /**
@@ -1166,33 +1829,164 @@ export async function loadPreQuantizedPackToGpu(
 	opts: PackLoadOptions = {},
 ): Promise<LoadedPreQuantizedPack> {
 	opts.signal?.throwIfAborted();
-	const configBytes = await pack.readObject("config");
+	const eviction = resolveBoundedEvictionPolicy({
+		evictionPolicy: opts.boundedEvictionPolicy,
+		hybridHalfLife: opts.boundedHybridHalfLife,
+	});
+	if (
+		opts.startupUploadBytesPerSec !== undefined &&
+		(!Number.isFinite(opts.startupUploadBytesPerSec) || opts.startupUploadBytesPerSec <= 0)
+	) {
+		throw new RangeError(
+			`startupUploadBytesPerSec (${opts.startupUploadBytesPerSec}) must be a positive finite number`,
+		);
+	}
+	const startupLimiter =
+		opts.startupUploadBytesPerSec !== undefined
+			? new StartupByteRateLimiter({ bytesPerSec: opts.startupUploadBytesPerSec })
+			: null;
+	const startupChunkBytes =
+		opts.startupUploadBytesPerSec !== undefined
+			? computeStartupUploadChunkBytes(opts.startupUploadBytesPerSec, PACK_UPLOAD_CHUNK_BYTES)
+			: PACK_UPLOAD_CHUNK_BYTES;
+	const configBytes = await pack.readObject("config", { signal: opts.signal });
 	opts.signal?.throwIfAborted();
 	const configJson = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(configBytes));
 	const cfg = parseInklingRealConfig(configJson);
+	if (opts.expertSubset !== undefined && opts.expertSubset !== null) {
+		const verifiedSubset = await verifyFixedExpertSubsetPin(opts.expertSubset, {
+			expectedModelId: pack.manifest.modelId,
+			expectedProfileId: pack.manifest.profile,
+			expectedBaseManifestSha256: pack.manifestSha256,
+			geometry: {
+				numLayers: cfg.numHiddenLayers,
+				expertsPerLayer: cfg.nRoutedExperts,
+				topK: cfg.numExpertsPerTok,
+			},
+		});
+		if (opts.boundedExpertSlotsByLayer !== undefined) {
+			const expectedCounts = verifiedSubset.identity.per_layer_counts;
+			if (
+				opts.boundedExpertSlotsByLayer.length !== expectedCounts.length ||
+				opts.boundedExpertSlotsByLayer.some((c, i) => c !== expectedCounts[i])
+			) {
+				throw new RangeError(
+					`boundedExpertSlotsByLayer is incompatible with fixed expert subset per-layer counts (${expectedCounts.join(",")})`,
+				);
+			}
+		}
+		throw new Error(
+			`Fixed expert subset ${verifiedSubset.identity.run_identity_key} validated (${verifiedSubset.identity.total_experts} experts across ${verifiedSubset.identity.layer_count} layers), ` +
+				`but OSS selection/remapping and masked-routing execution are not yet implemented in this InklingRealEngine build; refusing to silently run full-model weights under a subset identity.`,
+		);
+	}
 	const plan = parsePreQuantizedPackPlan(pack.manifest, cfg, opts);
 	const progressive = opts.progressive === true;
 	const shardBytes = pack.manifest.shardBytes;
 
 	// Fail-closed bounded expert slot plan BEFORE allocating any GPU buffers.
 	let boundedSlotPlan: BoundedExpertSlotPlan | null = null;
-	if (opts.maxExpertGpuBytes !== undefined || opts.boundedExpertSlotsByLayer !== undefined) {
+	if (opts.compact19Q25 === true && opts.compact20Q25 === true) {
+		throw new RangeError("compact19Q25 and compact20Q25 are mutually exclusive");
+	}
+	if (plan.prepackedQ25Compact20 && opts.compact19Q25 === true) {
+		throw new RangeError("compact19Q25 cannot be enabled on a pre-packed compact20 pack");
+	}
+	if (plan.prepackedQ25Compact20 && opts.compact20Q25 === false) {
+		throw new RangeError("compact20Q25: false cannot be used on a pre-packed compact20 pack");
+	}
+	const compactQ25: "c19" | "c20" | null =
+		plan.prepackedQ25Compact20 || !plan.expertsByLayer.some((l) => l.format === "q25")
+			? null
+			: opts.compact20Q25 === true
+				? "c20"
+				: opts.compact19Q25 === true
+					? "c19"
+					: null;
+	const resolvedQ25Compact20 = plan.prepackedQ25Compact20 || compactQ25 === "c20";
+	const useCompactQ25 = compactQ25 !== null;
+	// GPU bytes per expert for the scale plane: compact19 keeps a half-size ScHi, compact20 a fixed 512 B palette.
+	const compactScaleExpertBytes = (rawScaleExpertBytes: number): number =>
+		compactQ25 === "c20" ? Q25_COMPACT20_PALETTE_BYTES_PER_EXPERT : rawScaleExpertBytes / 2;
+	let maxCompactW13P = 0;
+	let maxCompactW13S = 0;
+	let maxCompactW2P = 0;
+	let maxCompactW2S = 0;
+	let maxCompactRawExpertBytes = 0;
+	if (useCompactQ25) {
+		const E = cfg.nRoutedExperts;
+		for (const layerSpec of plan.expertsByLayer) {
+			if (layerSpec.format !== "q25") continue;
+			if (layerSpec.w13.planes.length !== 2 || layerSpec.w2.planes.length !== 2) {
+				throw new RangeError(`Layer ${layerSpec.layerIdx} Q25 ${compactQ25} requires 2 planes per expert matrix`);
+			}
+			const checkMat = (label: string, planes: readonly PreQuantizedPackTensor[]): [number, number] => {
+				const pBytes = planes[0]!.bytes;
+				const sBytes = planes[1]!.bytes;
+				if (pBytes % E !== 0 || sBytes % E !== 0) {
+					throw new RangeError(`Layer ${layerSpec.layerIdx} ${label} Q25 planes not divisible by expertsPerLayer (${E})`);
+				}
+				const pe = pBytes / E;
+				const se = sBytes / E;
+				if (pe % (Q25_COMPACT19_PACKED_BYTES_PER_GROUP * 4) !== 0 || se % 8 !== 0 || se !== (pe / Q25_COMPACT19_PACKED_BYTES_PER_GROUP) * 2) {
+					throw new RangeError(
+						`Layer ${layerSpec.layerIdx} ${label} Q25 per-expert sizes (${pe} B packed, ${se} B scales) incompatible with ${compactQ25}`,
+					);
+				}
+				return [pe, se];
+			};
+			const [w13p, w13s] = checkMat("w13", layerSpec.w13.planes);
+			const [w2p, w2s] = checkMat("w2", layerSpec.w2.planes);
+			if (w13p > maxCompactW13P) maxCompactW13P = w13p;
+			if (w13s > maxCompactW13S) maxCompactW13S = w13s;
+			if (w2p > maxCompactW2P) maxCompactW2P = w2p;
+			if (w2s > maxCompactW2S) maxCompactW2S = w2s;
+			const rawSum = w13p + w13s + w2p + w2s;
+			if (rawSum > maxCompactRawExpertBytes) maxCompactRawExpertBytes = rawSum;
+		}
+	}
+
+	const rawBytesPerExpertByLayer = plan.expertsByLayer.map((layerSpec) => {
+		const E = cfg.nRoutedExperts;
+		let sum = 0;
+		for (const plane of [...layerSpec.w13.planes, ...layerSpec.w2.planes]) {
+			sum += plane.bytes / E;
+		}
+		return sum;
+	});
+
+	if (plan.resolvedMoeFormat === "trellis") {
+		if (opts.boundedExpertSlotsByLayer !== undefined) {
+			throw new RangeError('boundedExpertSlotsByLayer is not supported for moeFormat "trellis" (use maxExpertGpuBytes)');
+		}
+		if (opts.expertSubset !== undefined && opts.expertSubset !== null) {
+			throw new RangeError('expertSubset is not supported for moeFormat "trellis"');
+		}
+		if (opts.maxExpertGpuBytes !== undefined && (Number.isNaN(opts.maxExpertGpuBytes) || opts.maxExpertGpuBytes <= 0)) {
+			throw new RangeError(`Expected positive maxExpertGpuBytes, got ${opts.maxExpertGpuBytes}`);
+		}
+	} else if (opts.maxExpertGpuBytes !== undefined || opts.boundedExpertSlotsByLayer !== undefined) {
 		const E = cfg.nRoutedExperts;
 		const bytesPerExpertByLayer = plan.expertsByLayer.map((layerSpec) => {
 			let sum = 0;
-			for (const plane of [...layerSpec.w13.planes, ...layerSpec.w2.planes]) {
-				if (plane.bytes % E !== 0) {
-					throw new RangeError(
-						`Layer ${layerSpec.layerIdx} plane "${plane.name}" (${plane.bytes} B) is not divisible by expertsPerLayer (${E})`,
-					);
+			const isCompact = useCompactQ25 && layerSpec.format === "q25";
+			for (const mat of [layerSpec.w13, layerSpec.w2]) {
+				for (let pIdx = 0; pIdx < mat.planes.length; pIdx++) {
+					const plane = mat.planes[pIdx]!;
+					if (plane.bytes % E !== 0) {
+						throw new RangeError(
+							`Layer ${layerSpec.layerIdx} plane "${plane.name}" (${plane.bytes} B) is not divisible by expertsPerLayer (${E})`,
+						);
+					}
+					const rawExpertBytes = plane.bytes / E;
+					const gpuExpertBytes = isCompact && pIdx === 1 ? compactScaleExpertBytes(rawExpertBytes) : rawExpertBytes;
+					if (gpuExpertBytes % 4 !== 0) {
+						throw new RangeError(
+							`Layer ${layerSpec.layerIdx} plane "${plane.name}" per-expert size (${gpuExpertBytes} B) must be 4-byte aligned`,
+						);
+					}
+					sum += gpuExpertBytes;
 				}
-				const expertBytes = plane.bytes / E;
-				if (expertBytes % 4 !== 0) {
-					throw new RangeError(
-						`Layer ${layerSpec.layerIdx} plane "${plane.name}" per-expert size (${expertBytes} B) must be 4-byte aligned`,
-					);
-				}
-				sum += expertBytes;
 			}
 			return sum;
 		});
@@ -1217,6 +2011,15 @@ export async function loadPreQuantizedPackToGpu(
 		device.limits.maxBufferSize,
 		device.limits.maxStorageBufferBindingSize,
 	);
+	const checkedStorageSize = (byteLength: number): number => {
+		const size = Math.max(4, alignUp4(byteLength));
+		if (size > maxBufferBytes) {
+			throw new RangeError(`Packed GPU tensor (${size} B) exceeds maxBufferBytes (${maxBufferBytes} B)`);
+		}
+		return size;
+	};
+	// Each LM head plane needs one binding. Reject before progressive hydration.
+	for (const bytes of plan.unembed.uploadBytes) checkedStorageSize(bytes);
 	const bankPlan = planPackRawGpuBanks(plan.rawGpuTensors, maxBufferBytes, alignBytes);
 
 	const fusedLayout = computeFusedAttnLayout(cfg, device.limits.minStorageBufferOffsetAlignment);
@@ -1236,13 +2039,39 @@ export async function loadPreQuantizedPackToGpu(
 		return true;
 	};
 
+	let bulkReader: PackBulkReader | null = null;
+	const closeBulkReader = () => {
+		if (!bulkReader) return;
+		const r = bulkReader;
+		bulkReader = null;
+		r.close();
+	};
 	const rawRead = (offset: number, length: number, signal?: AbortSignal): Promise<Uint8Array> =>
-		pack.readTensorSlice ? pack.readTensorSlice(offset, length, { signal }) : pack.readGlobal(offset, length);
+		bulkReader
+			? bulkReader.readTensorSlice(offset, length, { signal })
+			: pack.readTensorSlice
+				? pack.readTensorSlice(offset, length, { signal })
+				: pack.readGlobal(offset, length, signal ? { signal } : undefined);
 
 	// Track 6m/6o: choose between streaming GPU Q4 embed (zero 883 MiB host buffer) and lazy-slab OPFS LRU CPU embed.
 	// Validated fail-closed BEFORE allocating any GPU buffers.
 	const embedIsLocal = rangeFullyCached(plan.embedTensor.globalOffset, plan.embedTensor.bytes);
-	const useStreamedGpuQ4Embed = plan.resolvedEmbedPlacement === "cpu" && opts.gpuQ4Embed === true;
+	const useGpuQ4Embed = plan.resolvedEmbedPlacement === "cpu" && opts.gpuQ4Embed === true;
+	const isTrellisBoundedHint =
+		plan.resolvedMoeFormat === "trellis" &&
+		opts.maxExpertGpuBytes !== undefined &&
+		Number.isFinite(opts.maxExpertGpuBytes) &&
+		opts.maxExpertGpuBytes > 0 &&
+		opts.maxExpertGpuBytes < plan.expertUploadBytes;
+	// Without a per-shard check, only a complete pack guarantees local row reads during a reply.
+	const useQ4RowsOnDemand =
+		useGpuQ4Embed &&
+		(boundedSlotPlan?.isBounded === true || isTrellisBoundedHint) &&
+		opts.boundedIndirectGate !== true &&
+		opts.pagedCpuEmbed !== false &&
+		embedIsLocal &&
+		(!!pack.isShardCached || pack.getCacheState?.().complete === true);
+	const useStreamedGpuQ4Embed = useGpuQ4Embed && !useQ4RowsOnDemand;
 	if (useStreamedGpuQ4Embed) {
 		const expectedEmbedBytes = cfg.vocabSize * cfg.hiddenSize * 2;
 		if (plan.embedTensor.bytes !== expectedEmbedBytes) {
@@ -1273,14 +2102,50 @@ export async function loadPreQuantizedPackToGpu(
 		? effectiveCoreUploadBytes
 		: boundedSlotPlan?.isBounded
 			? effectiveCoreUploadBytes + boundedSlotPlan.allocatedExpertGpuBytes
-			: effectiveCoreUploadBytes + plan.expertUploadBytes;
+			: isTrellisBoundedHint
+				? effectiveCoreUploadBytes + Math.min(plan.expertUploadBytes, opts.maxExpertGpuBytes!)
+				: effectiveCoreUploadBytes + plan.expertUploadBytes;
 	let boundedBgFillHandle: BackgroundFillHandle | null = null;
+	let finishIdentityLayers: (() => Promise<void>) | undefined;
 	let boundedBgPausedCount = 0;
 	let boundedCtrl: BoundedExpertController | null = null;
 	let progressiveCtrl: ProgressiveExpertController | null = null;
+	let initCompactRepacker: Q25CompactRepacker | null = null;
+	let runtimeCompactRepacker: Q25CompactRepacker | null = null;
+	const newCompactRepacker = (maxBatch: number): Q25CompactRepacker =>
+		new (compactQ25 === "c20" ? Q25Compact20Repacker : Q25Compact19Repacker)(
+			device,
+			maxCompactW13P,
+			maxCompactW13S,
+			maxCompactW2P,
+			maxCompactW2S,
+			maxBatch,
+		);
+	const destroyInitCompactRepacker = () => {
+		const r = initCompactRepacker;
+		initCompactRepacker = null;
+		r?.destroy();
+	};
+	const destroyRuntimeCompactRepacker = () => {
+		const r = runtimeCompactRepacker;
+		runtimeCompactRepacker = null;
+		r?.destroy();
+	};
+	const getInitCompactRepacker = (): Q25CompactRepacker => {
+		if (!initCompactRepacker) {
+			// Size startup batches by the raw reads. The repacker needs at least one complete expert.
+			const maxBatch = Math.max(1, Math.min(4, Math.floor(startupChunkBytes / Math.max(1, maxCompactRawExpertBytes))));
+			initCompactRepacker = newCompactRepacker(maxBatch);
+		}
+		return initCompactRepacker;
+	};
+	const getRuntimeCompactRepacker = (): Q25CompactRepacker => {
+		runtimeCompactRepacker ??= newCompactRepacker(1);
+		return runtimeCompactRepacker;
+	};
 	let coreHydrateQuotaExceeded = false;
 	const onForegroundReadStart = () => {
-		if (boundedSlotPlan?.isBounded) {
+		if (boundedSlotPlan?.isBounded || boundedCtrl?.plan.isBounded) {
 			if (boundedBgPausedCount === 0) boundedBgFillHandle?.pause();
 			boundedBgPausedCount++;
 		} else {
@@ -1288,18 +2153,39 @@ export async function loadPreQuantizedPackToGpu(
 		}
 	};
 	const onForegroundReadEnd = () => {
-		if (boundedSlotPlan?.isBounded) {
+		if (boundedSlotPlan?.isBounded || boundedCtrl?.plan.isBounded) {
 			boundedBgPausedCount = Math.max(0, boundedBgPausedCount - 1);
 			if (boundedBgPausedCount === 0) boundedBgFillHandle?.resume();
 		} else {
 			progressiveCtrl?.resumeBackground();
 		}
 	};
-	let pagedCpuEmbed: PagedCpuEmbedTable | null = null;
-	if (usePagedCpuEmbed) {
+	const createPagedCpuEmbed = () => {
 		const embedOffset = plan.embedTensor.globalOffset;
 		const rowBytes = cfg.hiddenSize * 2;
-		pagedCpuEmbed = new PagedCpuEmbedTable(
+		let embedBulkReader: PackBulkReader | null = null;
+		let embedStopped = false;
+		const closeEmbedBulkReader = () => {
+			embedStopped = true;
+			if (!embedBulkReader) return;
+			const r = embedBulkReader;
+			embedBulkReader = null;
+			r.close();
+		};
+		const getEmbedBulkReader = (): PackBulkReader | null => {
+			if (bulkReader) return bulkReader;
+			if (embedStopped) return null;
+			if (!embedBulkReader && pack.openBulkReader) {
+				embedBulkReader = pack.openBulkReader({
+					maxWorkers: PACK_UPLOAD_CONCURRENCY,
+					maxOpenHandles: BOUNDED_BULK_READER_MAX_HANDLES,
+					idleCloseMs: BOUNDED_BULK_READER_IDLE_MS,
+				});
+			}
+			return embedBulkReader;
+		};
+		const hasEmbedBulkReader = typeof pack.openBulkReader === "function";
+		return new PagedCpuEmbedTable(
 			{
 				vocabSize: cfg.vocabSize,
 				hiddenSize: cfg.hiddenSize,
@@ -1307,44 +2193,87 @@ export async function loadPreQuantizedPackToGpu(
 				maxCacheRows: opts.cpuEmbedMaxCacheRows,
 				maxBatchTokens: 32,
 				isRowCached: (tokenId) => rangeFullyCached(embedOffset + tokenId * rowBytes, rowBytes),
+				...(hasEmbedBulkReader ? { batchReadMinRuns: 2 } : {}),
+				readRanges:
+					hasEmbedBulkReader || pack.readTensorSlices
+						? (ranges, signal) => {
+								signal?.throwIfAborted();
+								const slices = ranges.map((r) => ({ globalOffset: embedOffset + r.byteOffset, length: r.byteLength }));
+								const anyCached = !pack.isShardCached || slices.some((sl) => rangeFullyCached(sl.globalOffset, sl.length));
+								const reader = anyCached ? getEmbedBulkReader() : null;
+								if (reader?.readTensorSlices) {
+									return reader.readTensorSlices(slices, signal ? { signal } : undefined);
+								}
+								if (pack.readTensorSlices) {
+									return pack.readTensorSlices(slices, signal ? { signal } : undefined);
+								}
+								const out = new Array<Uint8Array>(slices.length);
+								return runFailFastPool(slices.length, slices.length, signal, (idx, sliceSignal) => {
+									const sl = slices[idx]!;
+									const readP = reader
+										? reader.readTensorSlice(sl.globalOffset, sl.length, { signal: sliceSignal })
+										: rawRead(sl.globalOffset, sl.length, sliceSignal);
+									return readP.then((buf) => {
+										sliceSignal.throwIfAborted();
+										out[idx] = buf;
+									});
+								}).then(() => out);
+							}
+						: undefined,
 				onForegroundReadStart,
 				onForegroundReadEnd,
+				onDestroy: closeEmbedBulkReader,
 			},
-			(byteOffset, byteLength, signal) => rawRead(embedOffset + byteOffset, byteLength, signal),
+			(byteOffset, byteLength, signal) => {
+				const absOffset = embedOffset + byteOffset;
+				if (!pack.isShardCached || rangeFullyCached(absOffset, byteLength)) {
+					const reader = getEmbedBulkReader();
+					if (reader) return reader.readTensorSlice(absOffset, byteLength, signal ? { signal } : undefined);
+				}
+				return rawRead(absOffset, byteLength, signal);
+			},
 		);
-	}
+	};
+	let pagedCpuEmbed = usePagedCpuEmbed ? createPagedCpuEmbed() : null;
 	let loadedBytes = 0;
 	let hydratedCoreBytes = 0;
 	let uploadedCoreBytes = 0;
-	const uploads = new PackUploadQueue();
-	const pacer = new GpuUploadPacer(device, PACK_UPLOAD_CHUNK_BYTES);
+	const uploads = new PackUploadQueue((error) => loadAbort.abort(error), startupLimiter ? 1 : PACK_UPLOAD_CONCURRENCY);
+	const pacer = new GpuUploadPacer(device, startupLimiter ? startupChunkBytes : PACK_UPLOAD_CHUNK_BYTES, Boolean(startupLimiter));
 
 	const streamRangePaced = async (
 		globalOffset: number,
 		byteLength: number,
 		dstBuffer: GPUBuffer,
 		dstOffset: number,
-		chunkBytes = PACK_UPLOAD_CHUNK_BYTES,
+		chunkBytes = startupLimiter ? startupChunkBytes : PACK_UPLOAD_CHUNK_BYTES,
 		onChunk?: (deltaBytes: number) => void,
 		signal: AbortSignal = loadSignal,
 	): Promise<void> => {
 		if (byteLength === 0) return;
-		const step = Math.max(256, Math.floor(chunkBytes / 4) * 4);
+		const effectiveChunk = startupLimiter?.isActive ? Math.min(chunkBytes, startupChunkBytes) : chunkBytes;
+		const step = Math.max(256, Math.floor(effectiveChunk / 4) * 4);
 		let uploaded = 0;
 		while (uploaded < byteLength) {
 			signal.throwIfAborted();
+			if (startupLimiter?.isActive) await startupLimiter.waitBeforeRead(signal);
 			const take = Math.min(step, byteLength - uploaded);
 			const chunk = await rawRead(globalOffset + uploaded, take, signal);
-			signal.throwIfAborted();
-			if (chunk.byteLength !== take) {
-				throw new Error(`Short pack read at offset ${globalOffset + uploaded}: got ${chunk.byteLength}, expected ${take}`);
+			try {
+				signal.throwIfAborted();
+				if (chunk.byteLength !== take) {
+					throw new Error(`Short pack read at offset ${globalOffset + uploaded}: got ${chunk.byteLength}, expected ${take}`);
+				}
+				const targetOffset = dstOffset + uploaded;
+				await pacer.submit(
+					alignUp4(take),
+					() => writeSliceToGpuBuffer(device, dstBuffer, targetOffset, chunk),
+					signal,
+				);
+			} finally {
+				bulkReader?.recycleBatch?.([chunk]);
 			}
-			const targetOffset = dstOffset + uploaded;
-			await pacer.submit(
-				alignUp4(take),
-				() => writeSliceToGpuBuffer(device, dstBuffer, targetOffset, chunk),
-				signal,
-			);
+			startupLimiter?.recordBytes(take);
 			uploaded += take;
 			onChunk?.(take);
 		}
@@ -1372,12 +2301,8 @@ export async function loadPreQuantizedPackToGpu(
 	};
 
 	const mkStorage = (byteLength: number): GPUBuffer => {
-		const size = Math.max(4, alignUp4(byteLength));
-		if (size > maxBufferBytes) {
-			throw new RangeError(`Packed GPU tensor (${size} B) exceeds maxBufferBytes (${maxBufferBytes} B)`);
-		}
 		const buf = device.createBuffer({
-			size,
+			size: checkedStorageSize(byteLength),
 			usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
 		});
 		preQuantOwned.push(buf);
@@ -1385,6 +2310,13 @@ export async function loadPreQuantizedPackToGpu(
 	};
 
 	try {
+		bulkReader =
+			pack.openBulkReader?.({
+				maxWorkers: startupLimiter ? 1 : PACK_UPLOAD_CONCURRENCY,
+				maxOpenHandles: BOUNDED_BULK_READER_MAX_HANDLES,
+				maxSpareBytes: 64 * 1024 * 1024,
+				maxRecycleBufferBytes: PACK_UPLOAD_CHUNK_BYTES,
+			}) ?? null;
 		const cpuMetaNames = new Set(plan.cpuMetaTensors.map((t) => t.name));
 		const denseByName = new Map<string, GPUBuffer[]>();
 		let fusedAttnByLayer: GPUBuffer[][] | null = null;
@@ -1405,6 +2337,9 @@ export async function loadPreQuantizedPackToGpu(
 				for (const layerSpec of plan.expertsByLayer) {
 					for (const plane of layerSpec.w13.planes) addRangeShards(expertShards, plane.globalOffset, plane.bytes);
 					for (const plane of layerSpec.w2.planes) addRangeShards(expertShards, plane.globalOffset, plane.bytes);
+					if (layerSpec.trellis) {
+						addRangeShards(expertShards, layerSpec.trellis.blob.globalOffset, layerSpec.trellis.blob.bytes);
+					}
 				}
 				const coreShards = new Set<number>();
 				for (const t of plan.rawGpuTensors) addRangeShards(coreShards, t.globalOffset, t.bytes);
@@ -1424,7 +2359,7 @@ export async function loadPreQuantizedPackToGpu(
 					const pureSet = new Set(pureCoreShards);
 					try {
 						await pack.hydrateShards(pureCoreShards, {
-							concurrency: 6,
+							concurrency: 8,
 							signal: loadSignal,
 							onShardCached: (shardIdx) => {
 								if (!pureSet.has(shardIdx)) return;
@@ -1446,13 +2381,13 @@ export async function loadPreQuantizedPackToGpu(
 
 		// Unified monotonic coalesced core upload for BOTH warm-resume (!progressive / bounded) and
 		// progressive boot: allocate core GPU buffers upfront, sort every core tensor copy by globalOffset,
-		// coalesce consecutive tasks across <= 256 B alignment gaps without mixing cached & uncached shards
+		// coalesce contiguous tasks without mixing cached & uncached shards
 		// (<= 16 MiB for local OPFS windows at 4-way concurrency; <= 8 MiB for network Range windows at
 		// 6-way concurrency), and double-buffer GPU writes through `pacer`.
-		const CORE_CACHED_WINDOW_MAX_BYTES = PACK_UPLOAD_CHUNK_BYTES;
-		const CORE_NETWORK_WINDOW_MAX_BYTES = 8 * 1024 * 1024;
-		const CORE_CACHED_CONCURRENCY = PACK_UPLOAD_CONCURRENCY;
-		const CORE_NETWORK_CONCURRENCY = 6;
+		const CORE_CACHED_WINDOW_MAX_BYTES = startupLimiter ? startupChunkBytes : PACK_UPLOAD_CHUNK_BYTES;
+		const CORE_NETWORK_WINDOW_MAX_BYTES = startupLimiter ? Math.min(startupChunkBytes, 8 * 1024 * 1024) : 8 * 1024 * 1024;
+		const CORE_CACHED_CONCURRENCY = startupLimiter ? 1 : PACK_UPLOAD_CONCURRENCY;
+		const CORE_NETWORK_CONCURRENCY = startupLimiter ? 1 : 6;
 		interface CoreCopyTask {
 			offset: number;
 			length: number;
@@ -1608,7 +2543,21 @@ export async function loadPreQuantizedPackToGpu(
 						off += take;
 					}
 				} else {
-					const owned = new Uint8Array(first.length);
+					let owned: Uint8Array;
+					try {
+						owned = new Uint8Array(first.length);
+					} catch (error) {
+						// The default cold BF16 table needs one contiguous 883 MiB allocation on Inkling 2 Mini.
+						if (
+							!(error instanceof RangeError) || !progressive || opts.pagedCpuEmbed !== undefined ||
+							first.dstBuf || first.cpuName !== "model.llm.embed.weight"
+						) throw error;
+						pagedCpuEmbed = createPagedCpuEmbed();
+						// Keep the original boot progress scale. The table is now served on demand.
+						bump("Paging CPU embedding", first.length);
+						idx++;
+						continue;
+					}
 					if (first.cpuName) cpuMeta.set(first.cpuName, owned);
 					for (let off = 0; off < first.length; ) {
 						const remaining = first.length - off;
@@ -1642,8 +2591,8 @@ export async function loadPreQuantizedPackToGpu(
 				continue;
 			}
 
-			// Coalesce consecutive small core tasks separated by <= 256 B alignment gaps without crossing
-			// local-OPFS vs network-Range boundaries.
+			// Padding between tensors has no digest. Even a cached read can fall back to a network
+			// range if the file disappears, so only join tasks without a gap.
 			const winStart = first.offset;
 			let winEnd = winStart + first.length;
 			let endIdx = idx + 1;
@@ -1652,7 +2601,7 @@ export async function loadPreQuantizedPackToGpu(
 				if (next.length > winMax) break;
 				if (isRangeLocal(next.offset, next.length) !== firstLocal) break;
 				const candEnd = Math.max(winEnd, next.offset + next.length);
-				if (next.offset > winEnd + PACK_TENSOR_ALIGN_BYTES || candEnd - winStart > winMax) {
+				if (next.offset > winEnd || candEnd - winStart > winMax) {
 					break;
 				}
 				if (firstLocal && !isRangeLocal(winStart, candEnd - winStart)) break;
@@ -1703,35 +2652,26 @@ export async function loadPreQuantizedPackToGpu(
 			idx = endIdx;
 		}
 
-		const runWindowPool = async (windows: CoreReadWindow[], maxConcurrency: number): Promise<void> => {
-			if (windows.length === 0) return;
-			const failAbort = new AbortController();
-			const workerSignal = AbortSignal.any([loadSignal, failAbort.signal]);
-			let cursor = 0;
-			const worker = async () => {
-				while (!workerSignal.aborted) {
-					const pos = cursor++;
-					if (pos >= windows.length) return;
-					const win = windows[pos]!;
-					const expected = win.end - win.start;
-					const data = await rawRead(win.start, expected, workerSignal);
+		const runWindowPool = (windows: CoreReadWindow[], maxConcurrency: number): Promise<void> =>
+			runFailFastPool(windows.length, maxConcurrency, loadSignal, async (pos, workerSignal) => {
+				const win = windows[pos]!;
+				const expected = win.end - win.start;
+				if (startupLimiter?.isActive) await startupLimiter.waitBeforeRead(workerSignal);
+				const data =
+					bulkReader?.readTensorSlices && isRangeLocal(win.start, expected)
+						? (await bulkReader.readTensorSlices([{ globalOffset: win.start, length: expected }], { signal: workerSignal }))[0]!
+						: await rawRead(win.start, expected, workerSignal);
+				try {
 					workerSignal.throwIfAborted();
 					if (data.byteLength !== expected) {
 						throw new Error(`Short core pack read at offset ${win.start}: got ${data.byteLength}, expected ${expected}`);
 					}
 					await win.apply(data, workerSignal);
+				} finally {
+					bulkReader?.recycleBatch?.([data]);
 				}
-			};
-			const workers = Array.from({ length: Math.min(maxConcurrency, windows.length) }, worker);
-			try {
-				await Promise.all(workers);
-				workerSignal.throwIfAborted();
-			} catch (err) {
-				failAbort.abort(err);
-				await Promise.allSettled(workers);
-				throw err;
-			}
-		};
+				startupLimiter?.recordBytes(expected);
+			});
 
 		// Read local OPFS-cached windows with bounded 4-way concurrency, then any uncached network windows at 6-way.
 		await runWindowPool(cachedWindows, CORE_CACHED_CONCURRENCY);
@@ -1758,9 +2698,17 @@ export async function loadPreQuantizedPackToGpu(
 			const hashChunkBytes = Number.isSafeInteger(manifestChunkBytes) && (manifestChunkBytes as number) > 0
 				? manifestChunkBytes as number
 				: PACK_UPLOAD_CHUNK_BYTES;
-			const readEmbedRows = embedNowLocal
+			const rawEmbedRows = embedNowLocal
 				? (start: number, count: number) => rawRead(embedOffset + start * rowBytes, count * rowBytes, loadSignal)
 				: createChunkAlignedEmbedRowReader(rawRead, embedOffset, plan.embedTensor.bytes, rowBytes, hashChunkBytes, loadSignal);
+			const readEmbedRows = startupLimiter
+				? async (start: number, count: number): Promise<Uint8Array> => {
+						if (startupLimiter.isActive) await startupLimiter.waitBeforeRead(loadSignal);
+						const data = await rawEmbedRows(start, count);
+						startupLimiter.recordBytes(count * rowBytes);
+						return data;
+					}
+				: rawEmbedRows;
 			q4EmbedTable = await buildQ4EmbedTable(
 				device,
 				readEmbedRows,
@@ -1777,11 +2725,368 @@ export async function loadPreQuantizedPackToGpu(
 
 		// 4. Pre-quantized MoE experts (Q25_G64 or Q3_G64)
 		const expertsByLayer: PreQuantizedLayerExpertBuffers[] = [];
+		const compactTargetsByLayer: Array<Q25CompactRepackTargets | null> = new Array(cfg.numHiddenLayers).fill(null);
+		const registerCompactTarget = (
+			layerIdx: number,
+			layerSpec: PreQuantizedLayerExpertsSpec,
+			w13Packed: GPUBuffer,
+			w13ScHi: GPUBuffer,
+			w2Packed: GPUBuffer,
+			w2ScHi: GPUBuffer,
+		) => {
+			const E = cfg.nRoutedExperts;
+			// The scale-side buffer is ScHi for compact19 and Pal for compact20; one object serves both repackers.
+			compactTargetsByLayer[layerIdx] = {
+				w13Packed,
+				w13ScHi,
+				w13Pal: w13ScHi,
+				w2Packed,
+				w2ScHi,
+				w2Pal: w2ScHi,
+				rawExpertBytes: [
+					layerSpec.w13.planes[0]!.bytes / E,
+					layerSpec.w13.planes[1]!.bytes / E,
+					layerSpec.w2.planes[0]!.bytes / E,
+					layerSpec.w2.planes[1]!.bytes / E,
+				],
+			};
+		};
+		// compact20 runtime misses: the GPU repack clamps palette overflow, so check each expert's scale planes on
+		// the CPU before any GPU write (init loads use the GPU overflow counter instead). Each expert passes once.
+		const compact20Checked = compactQ25 === "c20" ? new Uint8Array(cfg.numHiddenLayers * cfg.nRoutedExperts) : null;
+		const checkCompact20Experts = (layerIdx: number, startExpert: number, count: number, chunks: readonly Uint8Array[]) => {
+			const target = compactTargetsByLayer[layerIdx];
+			if (!compact20Checked || !target) return;
+			const [, w13S, , w2S] = target.rawExpertBytes;
+			for (let i = 0; i < count; i++) {
+				const key = layerIdx * cfg.nRoutedExperts + startExpert + i;
+				if (compact20Checked[key]) continue;
+				assertCompact20ScalePlaneValid(chunks[1]!, i * w13S, w13S, `L${layerIdx} E${startExpert + i} w13`);
+				assertCompact20ScalePlaneValid(chunks[3]!, i * w2S, w2S, `L${layerIdx} E${startExpert + i} w2`);
+				compact20Checked[key] = 1;
+			}
+		};
 
-		if (boundedSlotPlan?.isBounded) {
+		if (plan.resolvedMoeFormat === "trellis") {
+			const numLayers = cfg.numHiddenLayers;
+			const E = cfg.nRoutedExperts;
+			const layerMetaBufs: GPUBuffer[] = [];
+			const layerIndexWords: Uint32Array[] = [];
+			const layerTotalPages: number[] = [];
+			const layerMaxExpertPages: number[] = [];
+
+			const layerHasRareFormats: boolean[] = [];
+			const layerHasRareGu: boolean[] = [];
+			const layerHasRareDn: boolean[] = [];
+			const layerRareGuMask: Uint32Array[] = [];
+			const layerRareDnMask: Uint32Array[] = [];
+			for (const layerSpec of plan.expertsByLayer) {
+				const tr = layerSpec.trellis!;
+				const metaBytes = await rawRead(tr.meta.globalOffset, tr.meta.bytes, loadSignal);
+				loadSignal.throwIfAborted();
+				if (metaBytes.byteLength !== tr.meta.bytes) {
+					throw new Error(`Short trellis_meta read L${layerSpec.layerIdx}: got ${metaBytes.byteLength}, expected ${tr.meta.bytes}`);
+				}
+				// Validate descriptor kinds/bits and detect rare formats (`NVFP4` or `V1 bits != 2,3`) before GPU upload.
+				const descView = new DataView(metaBytes.buffer, metaBytes.byteOffset, E * 3 * 32);
+				let hasRareGu = false;
+				let hasRareDn = false;
+				const rareGuMask = new Uint32Array((E + 31) >>> 5);
+				const rareDnMask = new Uint32Array((E + 31) >>> 5);
+				for (let mi = 0; mi < E * 3; mi++) {
+					const kind = descView.getUint32(mi * 32, true);
+					const bits = descView.getUint32(mi * 32 + 4, true);
+					let isRare = false;
+					if (kind === 0) {
+						if (bits < 1 || bits > 15) {
+							throw new RangeError(`Trellis meta L${layerSpec.layerIdx} m=${mi}: unsupported VHASH bits=${bits}`);
+						}
+					} else if (kind === 1) {
+						if (bits < 1 || bits > 4) {
+							throw new RangeError(`Trellis meta L${layerSpec.layerIdx} m=${mi}: unsupported V1_HASH bits=${bits}`);
+						}
+						if (bits !== 2 && bits !== 3) isRare = true;
+					} else if (kind === 2) {
+						isRare = true;
+					} else {
+						throw new RangeError(`Trellis meta L${layerSpec.layerIdx} m=${mi}: unsupported format kind=${kind}`);
+					}
+					if (isRare) {
+						const exIdx = (mi / 3) | 0;
+						if (mi % 3 === 2) {
+							hasRareDn = true;
+							rareDnMask[exIdx >>> 5]! |= 1 << (exIdx & 31);
+						} else {
+							hasRareGu = true;
+							rareGuMask[exIdx >>> 5]! |= 1 << (exIdx & 31);
+						}
+					}
+				}
+				const metaBuf = mkStorage(tr.meta.bytes);
+				writeSliceToGpuBuffer(device, metaBuf, 0, metaBytes);
+				layerMetaBufs.push(metaBuf);
+				layerHasRareFormats.push(hasRareGu || hasRareDn);
+				layerHasRareGu.push(hasRareGu);
+				layerHasRareDn.push(hasRareDn);
+				layerRareGuMask.push(rareGuMask);
+				layerRareDnMask.push(rareDnMask);
+				bump(`Loading layer ${layerSpec.layerIdx + 1}/${numLayers} trellis meta`, tr.meta.bytes);
+
+				const idxRaw = await rawRead(tr.index.globalOffset, tr.index.bytes, loadSignal);
+				loadSignal.throwIfAborted();
+				if (idxRaw.byteLength !== tr.index.bytes) {
+					throw new Error(`Short trellis_index read L${layerSpec.layerIdx}: got ${idxRaw.byteLength}, expected ${tr.index.bytes}`);
+				}
+				const idxCopy = new Uint8Array(idxRaw.byteLength);
+				idxCopy.set(idxRaw);
+				const idxU32 = new Uint32Array(idxCopy.buffer);
+				layerIndexWords.push(idxU32);
+				let totP = 0;
+				let maxP = 1;
+				for (let e = 0; e < E; e++) {
+					const off = idxU32[e * 4 + 0]!;
+					const codeBytes = idxU32[e * 4 + 1]!;
+					const np = idxU32[e * 4 + 2]!;
+					const expectedPages = Math.ceil(codeBytes / TRELLIS_PAGE_BYTES);
+					if (codeBytes === 0 || off + codeBytes > tr.blob.bytes) {
+						throw new RangeError(
+							`Trellis index L${layerSpec.layerIdx} e=${e} range [${off}, ${off + codeBytes}) exceeds blob size ${tr.blob.bytes}`,
+						);
+					}
+					if (np < 1 || np > TRELLIS_MAX_PAGES_PER_EXPERT || np !== expectedPages) {
+						throw new RangeError(
+							`Trellis index L${layerSpec.layerIdx} e=${e} page count ${np} invalid for ${codeBytes} B (expected ${expectedPages})`,
+						);
+					}
+					totP += np;
+					if (np > maxP) maxP = np;
+				}
+				layerTotalPages.push(totP);
+				layerMaxExpertPages.push(maxP);
+			}
+
+			const trellisPagePlan = planTrellisLayerPages({
+				numLayers,
+				expertsPerLayer: E,
+				topK: cfg.numExpertsPerTok,
+				layerTotalPages,
+				layerMaxExpertPages,
+				maxExpertGpuBytes: opts.maxExpertGpuBytes ?? Number.POSITIVE_INFINITY,
+				maxBufferSize: maxBufferBytes,
+				layerWeights: opts.boundedExpertLayerWeights,
+			});
+
+			let trellisBulkReader: PackBulkReader | null = null;
+			let trellisStopped = false;
+			const closeTrellisBulkReader = () => {
+				trellisStopped = true;
+				if (!trellisBulkReader) return;
+				const r = trellisBulkReader;
+				trellisBulkReader = null;
+				r.close();
+			};
+			const getTrellisBulkReader = (): PackBulkReader | null => {
+				if (bulkReader) return bulkReader;
+				if (trellisStopped) return null;
+				if (!trellisBulkReader && pack.openBulkReader) {
+					trellisBulkReader = pack.openBulkReader({
+						maxWorkers: PACK_UPLOAD_CONCURRENCY,
+						maxOpenHandles: resolveBoundedBulkMaxHandles(pack.manifest.shards?.length ?? 0, PACK_UPLOAD_CONCURRENCY),
+						idleCloseMs: BOUNDED_BULK_READER_IDLE_MS,
+						maxSpareBytes: BOUNDED_RUNTIME_BULK_SPARE_BYTES,
+						maxRecycleBufferBytes: PACK_UPLOAD_CHUNK_BYTES,
+					});
+				}
+				return trellisBulkReader;
+			};
+
+			const layerInfos: TrellisLayerIndexInfo[] = [];
+			for (let l = 0; l < numLayers; l++) {
+				const tr = plan.expertsByLayer[l]!.trellis!;
+				const capPages = trellisPagePlan.capPagesByLayer[l]!;
+				const codesBuf = mkStorage(capPages * TRELLIS_PAGE_BYTES);
+				const pageTableBuf = mkStorage(E * TRELLIS_MAX_PAGES_PER_EXPERT * 4);
+				expertsByLayer.push({
+					format: "trellis",
+					trellis: {
+						codes: codesBuf,
+						pageTable: pageTableBuf,
+						meta: layerMetaBufs[l]!,
+						hasRareFormats: layerHasRareFormats[l]!,
+						hasRareGu: layerHasRareGu[l]!,
+						hasRareDn: layerHasRareDn[l]!,
+						rareGuMask: layerRareGuMask[l]!,
+						rareDnMask: layerRareDnMask[l]!,
+					},
+				});
+				const idxU32 = layerIndexWords[l]!;
+				const expertBlobOffsets = new Uint32Array(E);
+				const expertCodeBytes = new Uint32Array(E);
+				const expertNumPages = new Uint32Array(E);
+				for (let e = 0; e < E; e++) {
+					expertBlobOffsets[e] = idxU32[e * 4 + 0]!;
+					expertCodeBytes[e] = idxU32[e * 4 + 1]!;
+					expertNumPages[e] = idxU32[e * 4 + 2]!;
+				}
+				layerInfos.push({
+					layerIdx: l,
+					blobGlobalOffset: tr.blob.globalOffset,
+					expertBlobOffsets,
+					expertCodeBytes,
+					expertNumPages,
+					totalPages: layerTotalPages[l]!,
+					codesBuf,
+					pageTableBuf,
+					capPages,
+				});
+			}
+
+			const trellisRecyclableOwner = new WeakMap<ArrayBufferLike, PackBulkReader>();
+			const trellisCache = new InklingTrellisPagedExpertCache({
+				device,
+				expertsPerLayer: E,
+				topK: cfg.numExpertsPerTok,
+				layers: layerInfos,
+				readRange: (off, len, sig) => {
+					const reader = getTrellisBulkReader();
+					return reader ? reader.readTensorSlice(off, len, { signal: sig }) : rawRead(off, len, sig);
+				},
+				readSlicesBatch: async (slices, sig) => {
+					const reader = getTrellisBulkReader();
+					if (reader?.readTensorSlices) {
+						const out = await reader.readTensorSlices(slices, sig ? { signal: sig } : undefined);
+						if (reader.recycleBatch) {
+							for (const c of out) trellisRecyclableOwner.set(c.buffer, reader);
+						}
+						return out;
+					}
+					return Promise.all(slices.map((sl) => rawRead(sl.globalOffset, sl.length, sig)));
+				},
+				recycleChunks: (chunks) => {
+					const groups = new Map<PackBulkReader, Uint8Array[]>();
+					for (const c of chunks) {
+						const owner = trellisRecyclableOwner.get(c.buffer);
+						if (!owner) continue;
+						trellisRecyclableOwner.delete(c.buffer);
+						if (owner !== bulkReader && owner !== trellisBulkReader) continue;
+						const arr = groups.get(owner) ?? [];
+						arr.push(c);
+						groups.set(owner, arr);
+					}
+					for (const [owner, grp] of groups) owner.recycleBatch?.(grp);
+				},
+				onStop: () => {
+					const fill = boundedBgFillHandle;
+					boundedBgFillHandle = null;
+					try {
+						closeTrellisBulkReader();
+					} finally {
+						fill?.stop();
+					}
+				},
+			});
+
+			try {
+				const hasExplicitPrewarm = opts.prewarmExperts !== undefined;
+				const useDefaultPrior =
+					!hasExplicitPrewarm && opts.boundedDefaultPrewarm !== false && isInkling2MiniPublishedGeometry(cfg);
+				const prewarmByLayer = new Map<number, number[]>();
+				if (opts.prewarmExperts && opts.prewarmExperts.length > 0) {
+					for (const { layer, expert } of opts.prewarmExperts) {
+						if (!Number.isInteger(layer) || layer < 0 || layer >= numLayers) {
+							throw new RangeError(`prewarmExperts layer ${layer} out of bounds [0, ${numLayers})`);
+						}
+						if (!Number.isInteger(expert) || expert < 0 || expert >= E) {
+							throw new RangeError(`prewarmExperts expert ${expert} out of bounds [0, ${E})`);
+						}
+						let list = prewarmByLayer.get(layer);
+						if (!list) {
+							list = [];
+							prewarmByLayer.set(layer, list);
+						}
+						list.push(expert);
+					}
+				}
+				const isProgressiveBounded = progressive && trellisPagePlan.boundedLayers > 0;
+				for (let l = 0; l < numLayers; l++) {
+					loadSignal.throwIfAborted();
+					const info = layerInfos[l]!;
+					const isFull = info.capPages >= info.totalPages;
+					const explicitIds = prewarmByLayer.get(l) ?? [];
+					const explicitSet = explicitIds.length > 0 ? new Set(explicitIds) : null;
+					let seedOrder: number[];
+					if (isFull && !isProgressiveBounded) {
+						seedOrder = Array.from({ length: E }, (_, i) => i);
+					} else {
+						const chosen: number[] = [];
+						const picked = new Set<number>();
+						let usedP = 0;
+						const tryPick = (e: number, requireLocal: boolean) => {
+							if (picked.has(e)) return;
+							const np = info.expertNumPages[e]!;
+							if (usedP + np > info.capPages) return;
+							if (requireLocal) {
+								const off = info.blobGlobalOffset + info.expertBlobOffsets[e]!;
+								if (!rangeFullyCached(off, info.expertCodeBytes[e]!)) return;
+							}
+							picked.add(e);
+							chosen.push(e);
+							usedP += np;
+						};
+						for (const e of explicitIds) tryPick(e, false);
+						if (useDefaultPrior) {
+							for (const e of defaultInkling2MiniPrewarmLayerOrder(l, E)) tryPick(e, isProgressiveBounded);
+						}
+						for (let e = 0; e < E; e++) {
+							tryPick(e, isProgressiveBounded && !(explicitSet?.has(e) ?? false));
+						}
+						seedOrder = chosen;
+					}
+					// Sort by blob byte offset so non-monotonic trellis_index offsets never underflow coalesced runs.
+					seedOrder.sort((a, b) => info.expertBlobOffsets[a]! - info.expertBlobOffsets[b]! || a - b);
+					const runs: Array<{ experts: number[]; start: number; end: number }> = [];
+					for (const e of seedOrder) {
+						const off = info.blobGlobalOffset + info.expertBlobOffsets[e]!;
+						const len = info.expertCodeBytes[e]!;
+						const last = runs[runs.length - 1];
+						if (last && off >= last.end && off - last.end <= 131072 && off + len - last.start <= 16 * 1024 * 1024) {
+							last.experts.push(e);
+							last.end = Math.max(last.end, off + len);
+						} else {
+							runs.push({ experts: [e], start: off, end: off + len });
+						}
+					}
+					for (const run of runs) {
+						loadSignal.throwIfAborted();
+						const expectedRunBytes = run.end - run.start;
+						const buf = await rawRead(run.start, expectedRunBytes, loadSignal);
+						if (buf.byteLength < expectedRunBytes) {
+							throw new Error(`Short trellis seed read L${l}: got ${buf.byteLength}, expected ${expectedRunBytes}`);
+						}
+						for (const e of run.experts) {
+							const rel = info.blobGlobalOffset + info.expertBlobOffsets[e]! - run.start;
+							const len = info.expertCodeBytes[e]!;
+							trellisCache.seedExpert(l, e, buf.subarray(rel, rel + len));
+						}
+						bump(`Seeding layer ${l + 1}/${numLayers} trellis experts`, expectedRunBytes);
+					}
+				}
+			} catch (err) {
+				trellisCache.stop();
+				throw err;
+			}
+			if (trellisPagePlan.boundedLayers > 0) {
+				// Share the foreground hold with paged embedding reads and engine runs.
+				boundedCtrl = Object.assign(trellisCache, {
+					backgroundUploads: { pause: onForegroundReadStart, resume: onForegroundReadEnd },
+				});
+			} else {
+				trellisCache.stop();
+			}
+		} else if (boundedSlotPlan?.isBounded) {
 			// Bounded-VRAM mode (Track 6a): allocate only C_l <= E expert slots per layer inside the
-			// exact Q25/Q3 plane buffers (zero shader changes, zero pack repack). Full-capacity layers
-			// (C_l === E) keep identity slots and incur zero router readbacks once populated.
+			// exact Q25/Q3 plane buffers (or the compact19 ScHi / compact20 Pal scale plane when opt-in).
+			// Full-capacity layers (C_l === E) keep identity slots and incur zero router readbacks once populated.
 			const numLayers = cfg.numHiddenLayers;
 			const E = cfg.nRoutedExperts;
 			const layerPlanePairs: Array<Array<{ plane: PreQuantizedPackTensor; expertBytes: number; dst: GPUBuffer }>> = [];
@@ -1789,10 +3094,12 @@ export async function loadPreQuantizedPackToGpu(
 			for (const layerSpec of plan.expertsByLayer) {
 				const capacity = boundedSlotPlan.slotsByLayer[layerSpec.layerIdx]!;
 				const pairs: Array<{ plane: PreQuantizedPackTensor; expertBytes: number; dst: GPUBuffer }> = [];
+				const isCompact = useCompactQ25 && layerSpec.format === "q25";
 				const allocBoundedMatrix = (m: PreQuantizedExpertMatrixSpec): GPUBuffer[] =>
-					m.planes.map((plane) => {
+					m.planes.map((plane, pIdx) => {
 						const expertBytes = plane.bytes / E;
-						const dst = mkStorage(expertBytes * capacity);
+						const dstExpertBytes = isCompact && pIdx === 1 ? compactScaleExpertBytes(expertBytes) : expertBytes;
+						const dst = mkStorage(dstExpertBytes * capacity);
 						pairs.push({ plane, expertBytes, dst });
 						return dst;
 					});
@@ -1803,6 +3110,15 @@ export async function loadPreQuantizedPackToGpu(
 						format: "q25",
 						q25W13: { packed: p13!, scales: s13! },
 						q25W2: { packed: p2!, scales: s2! },
+					});
+					if (isCompact) registerCompactTarget(layerSpec.layerIdx, layerSpec, p13!, s13!, p2!, s2!);
+				} else if (layerSpec.format === "cptc") {
+					const [p13, s13] = allocBoundedMatrix(layerSpec.w13);
+					const [p2, s2] = allocBoundedMatrix(layerSpec.w2);
+					expertsByLayer.push({
+						format: "cptc",
+						cptcW13: { packed: p13!, scales: s13! },
+						cptcW2: { packed: p2!, scales: s2! },
 					});
 				} else {
 					const [lo13, hi13, s13] = allocBoundedMatrix(layerSpec.w13);
@@ -1846,6 +3162,85 @@ export async function loadPreQuantizedPackToGpu(
 			}
 
 			let layerCachesRef: readonly LayerExpertSlotCache[] = [];
+			let boundedBulkReader: PackBulkReader | null = null;
+			let boundedStopped = false;
+			let mappedUploads: MappedUploads | null = null;
+			const closeBoundedBulkReader = () => {
+				boundedStopped = true;
+				if (!boundedBulkReader) return;
+				const r = boundedBulkReader;
+				boundedBulkReader = null;
+				r.close();
+			};
+			const getBoundedBulkReader = (): PackBulkReader | null => {
+				if (bulkReader) return bulkReader;
+				if (boundedStopped) return null;
+				if (!boundedBulkReader && pack.openBulkReader) {
+					boundedBulkReader = pack.openBulkReader({
+						maxWorkers: PACK_UPLOAD_CONCURRENCY,
+						maxOpenHandles: resolveBoundedBulkMaxHandles(pack.manifest.shards?.length ?? 0, PACK_UPLOAD_CONCURRENCY),
+						idleCloseMs: BOUNDED_BULK_READER_IDLE_MS,
+						maxSpareBytes: BOUNDED_RUNTIME_BULK_SPARE_BYTES,
+						maxRecycleBufferBytes: PACK_UPLOAD_CHUNK_BYTES,
+					});
+				}
+				return boundedBulkReader;
+			};
+			const recyclableOwnerByBuffer = new WeakMap<ArrayBufferLike, PackBulkReader>();
+			const trackRecyclableChunks = (reader: PackBulkReader, chunks: readonly Uint8Array[]) => {
+				if (!reader.recycleBatch) return;
+				for (const chunk of chunks) {
+					recyclableOwnerByBuffer.set(chunk.buffer, reader);
+				}
+			};
+			const recycleBoundedChunks = (chunks: readonly Uint8Array[]) => {
+				if (chunks.length === 0) return;
+				const groups = new Map<PackBulkReader, Uint8Array[]>();
+				for (const chunk of chunks) {
+					const owner = recyclableOwnerByBuffer.get(chunk.buffer);
+					if (!owner) continue;
+					recyclableOwnerByBuffer.delete(chunk.buffer);
+					if (owner !== bulkReader && owner !== boundedBulkReader) continue;
+					let group = groups.get(owner);
+					if (!group) {
+						group = [];
+						groups.set(owner, group);
+					}
+					group.push(chunk);
+				}
+				for (const [owner, group] of groups) {
+					owner.recycleBatch?.(group);
+				}
+			};
+			const readBatchedSlices = async (
+				slices: readonly TensorSliceRequest[],
+				signal?: AbortSignal,
+				cachedOnly = false,
+			): Promise<Uint8Array[]> => {
+				signal?.throwIfAborted();
+				if (slices.length === 0) return [];
+				const anyCached = !pack.isShardCached || slices.some((sl) => rangeFullyCached(sl.globalOffset, sl.length));
+				const reader = anyCached ? getBoundedBulkReader() : null;
+				if (reader?.readTensorSlices) {
+					const out = await reader.readTensorSlices(slices, cachedOnly ? { signal, cachedOnly } : signal ? { signal } : undefined);
+					trackRecyclableChunks(reader, out);
+					return out;
+				}
+				if (cachedOnly) throw new Error("Cached batch reader unavailable");
+				const out = new Array<Uint8Array>(slices.length);
+				await runFailFastPool(slices.length, EXPERT_RUN_CONCURRENCY, signal, (pos, readSignal) => {
+					const sl = slices[pos]!;
+					const readP = reader
+						? reader.readTensorSlice(sl.globalOffset, sl.length, { signal: readSignal })
+						: rawRead(sl.globalOffset, sl.length, readSignal);
+					return readP.then((data) => {
+						readSignal.throwIfAborted();
+						if (reader?.recycleBatch) recyclableOwnerByBuffer.set(data.buffer, reader);
+						out[pos] = data;
+					});
+				});
+				return out;
+			};
 			const maxPlaneBytesByLayer = layerPlanePairs.map((pairs) => {
 				let mx = 1;
 				for (const { expertBytes } of pairs) {
@@ -1858,46 +3253,182 @@ export async function loadPreQuantizedPackToGpu(
 				startExpert: number,
 				count: number,
 				signal?: AbortSignal,
+				cachedOnly = false,
 			): Promise<Uint8Array[]> => {
 				const pairs = layerPlanePairs[layerIdx]!;
-				const slices = pairs.map(({ plane, expertBytes }) => {
+				const slices: TensorSliceRequest[] = pairs.map(({ plane, expertBytes }) => {
 					const first = expertPlaneSlice(plane, E, startExpert);
 					return {
 						globalOffset: first.globalOffset,
-						bytes: expertBytes * count,
+						length: expertBytes * count,
 					};
 				});
-				const runAbort = new AbortController();
-				const readSignal = signal ? AbortSignal.any([signal, runAbort.signal]) : runAbort.signal;
-				const reads = slices.map((sl) => rawRead(sl.globalOffset, sl.bytes, readSignal));
-				let chunks: Uint8Array[];
+				const chunks = await readBatchedSlices(slices, signal, cachedOnly);
 				try {
-					chunks = await Promise.all(reads);
-				} catch (err) {
-					runAbort.abort(err);
-					await Promise.allSettled(reads);
-					throw err;
-				}
-				for (let i = 0; i < slices.length; i++) {
-					if (chunks[i]!.byteLength !== slices[i]!.bytes) {
+					if (chunks.length !== slices.length) {
 						throw new Error(
-							`Short bounded expert read L${layerIdx} E${startExpert}${count > 1 ? `..${startExpert + count - 1}` : ""}: got ${chunks[i]!.byteLength}, expected ${slices[i]!.bytes}`,
+							`Bounded expert read L${layerIdx} E${startExpert}${count > 1 ? `..${startExpert + count - 1}` : ""} returned ${chunks.length} planes, expected ${slices.length}`,
 						);
 					}
+					for (let i = 0; i < slices.length; i++) {
+						if (chunks[i]!.byteLength !== slices[i]!.length) {
+							throw new Error(
+								`Short bounded expert read L${layerIdx} E${startExpert}${count > 1 ? `..${startExpert + count - 1}` : ""}: got ${chunks[i]!.byteLength}, expected ${slices[i]!.length}`,
+							);
+						}
+					}
+				} catch (err) {
+					recycleBoundedChunks(chunks);
+					throw err;
 				}
 				return chunks;
 			};
+			const readBoundedRuns = async (
+				layerIdx: number,
+				runs: readonly BoundedExpertRun[],
+				signal?: AbortSignal,
+			): Promise<Uint8Array[][][]> => {
+				if (runs.length === 0) return [];
+				const pairs = layerPlanePairs[layerIdx]!;
+				const slices: TensorSliceRequest[] = [];
+				for (const run of runs) {
+					for (const { plane, expertBytes } of pairs) {
+						const first = expertPlaneSlice(plane, E, run.start);
+						slices.push({
+							globalOffset: first.globalOffset,
+							length: expertBytes * run.count,
+						});
+					}
+				}
+				const chunks = await readBatchedSlices(slices, signal);
+				try {
+					if (chunks.length !== slices.length) {
+						throw new Error(`Bounded expert batch L${layerIdx} returned ${chunks.length} slices, expected ${slices.length}`);
+					}
+					const outRuns: Uint8Array[][][] = new Array(runs.length);
+					let cursor = 0;
+					for (let r = 0; r < runs.length; r++) {
+						const run = runs[r]!;
+						const planeChunks: Uint8Array[] = new Array(pairs.length);
+						for (let p = 0; p < pairs.length; p++) {
+							const sl = slices[cursor]!;
+							const chunk = chunks[cursor]!;
+							cursor++;
+							if (chunk.byteLength !== sl.length) {
+								throw new Error(
+									`Short bounded expert read L${layerIdx} E${run.start}${run.count > 1 ? `..${run.start + run.count - 1}` : ""}: got ${chunk.byteLength}, expected ${sl.length}`,
+								);
+							}
+							planeChunks[p] = chunk;
+						}
+						checkCompact20Experts(layerIdx, run.start, run.count, planeChunks);
+						const perExpert: Uint8Array[][] = new Array(run.count);
+						for (let offset = 0; offset < run.count; offset++) {
+							const expChunks: Uint8Array[] = new Array(pairs.length);
+							for (let p = 0; p < pairs.length; p++) {
+								const eb = pairs[p]!.expertBytes;
+								expChunks[p] = planeChunks[p]!.subarray(offset * eb, (offset + 1) * eb);
+							}
+							perExpert[offset] = expChunks;
+						}
+						outRuns[r] = perExpert;
+					}
+					return outRuns;
+				} catch (err) {
+					recycleBoundedChunks(chunks);
+					throw err;
+				}
+			};
+
+			// Even one cold expert forces a CPU readback on every direct visit to its layer.
+			// After download, use idle time to fill only the holes in full-capacity layers.
+			let holds = 0;
+			let wake: (() => void) | undefined;
+			const idleAbort = progressive && opts.autoBackgroundFill !== false && !coreHydrateQuotaExceeded &&
+				pack.openBulkReader && pack.startBackgroundFill && boundedSlotPlan.slotsByLayer.includes(E)
+				? new AbortController() : undefined;
+			const backgroundUploads = idleAbort
+				? {
+					pause() { holds++; },
+					resume() {
+						if (holds > 0 && --holds === 0) wake?.();
+					},
+				}
+				: undefined;
+			if (idleAbort) {
+				const signal = AbortSignal.any([loadSignal, idleAbort.signal]);
+				signal.addEventListener("abort", () => wake?.(), { once: true });
+				finishIdentityLayers = async () => {
+					for (const cache of layerCachesRef) {
+						if (cache.isBounded || !cache.needsResolution) continue;
+						const l = cache.layerIdx;
+						const pairs = layerPlanePairs[l]!;
+						// One contiguous group in flight. Do not retain a second copy of the weights.
+						const limit = Math.floor(MAX_COALESCED_EXPERT_READ_BYTES / rawBytesPerExpertByLayer[l]!);
+						if (!limit) continue;
+						for (let e = 0; e < E;) {
+							while (holds && !signal.aborted) {
+								await new Promise<void>((resolve) => { wake = resolve; });
+							}
+							wake = undefined;
+							if (signal.aborted) return;
+							if (cache.isResident(e)) { e++; continue; }
+							let count = 1;
+							while (count < limit && e + count < E && !cache.isResident(e + count)) count++;
+							const version = cache.tableVersion;
+							const chunks = await readBoundedSlices(l, e, count, signal, true);
+							let uploaded = false;
+							try {
+								if (signal.aborted) return;
+								// A foreground load may have won the race. Re-plan instead of overwriting its slots.
+								if (holds || cache.tableVersion !== version) continue;
+								const compactTarget = compactTargetsByLayer[l];
+								if (compactTarget) {
+									checkCompact20Experts(l, e, count, chunks);
+									getRuntimeCompactRepacker().uploadAndRepackExperts(compactTarget, e, count, chunks);
+								} else {
+									for (const [i, pair] of pairs.entries()) {
+										writeSliceToGpuBuffer(device, pair.dst, e * pair.expertBytes, chunks[i]!);
+									}
+								}
+								for (let i = 0; i < count; i++) cache.seedSlot(e + i);
+								e += count;
+								uploaded = true;
+							} finally {
+								recycleBoundedChunks(chunks);
+							}
+							if (uploaded) await device.queue.onSubmittedWorkDone();
+						}
+					}
+				};
+			}
 			boundedCtrl = createBoundedExpertController({
 				plan: boundedSlotPlan,
-				evictionPolicy: opts.boundedEvictionPolicy,
+				backgroundUploads,
+				...eviction,
 				maxColdExpertsPerPrefillWave: opts.boundedPrefillMaxColdExperts,
 				maxPlaneBytesByLayer,
 				isExpertCached: expertFullyCachedInOpfs,
 				onForegroundReadStart,
 				onForegroundReadEnd,
-				readExpertPlanes: (layerIdx, expertId, signal) => readBoundedSlices(layerIdx, expertId, 1, signal),
+				readExpertPlanes: async (layerIdx, expertId, signal) => {
+					const chunks = await readBoundedSlices(layerIdx, expertId, 1, signal);
+					try {
+						checkCompact20Experts(layerIdx, expertId, 1, chunks);
+					} catch (err) {
+						recycleBoundedChunks(chunks);
+						throw err;
+					}
+					return chunks;
+				},
 				readExpertRun: async (layerIdx, startExpert, count, signal) => {
 					const planeChunks = await readBoundedSlices(layerIdx, startExpert, count, signal);
+					try {
+						checkCompact20Experts(layerIdx, startExpert, count, planeChunks);
+					} catch (err) {
+						recycleBoundedChunks(planeChunks);
+						throw err;
+					}
 					const pairs = layerPlanePairs[layerIdx]!;
 					const perExpert: Uint8Array[][] = new Array(count);
 					for (let offset = 0; offset < count; offset++) {
@@ -1910,8 +3441,33 @@ export async function loadPreQuantizedPackToGpu(
 					}
 					return perExpert;
 				},
+				readExpertRuns: readBoundedRuns,
+				recycleDecodeBatch: recycleBoundedChunks,
+				// The load reader closes before the first decode reader opens. Keep only the store counter across resets.
+				fileFallbackReadCount: bulkReader?.fallbackRangeCount,
 				writeExpertSlot: (layerIdx, slot, chunks) => {
 					const pairs = layerPlanePairs[layerIdx]!;
+					mappedUploads ??= new MappedUploads(device, Math.max(...rawBytesPerExpertByLayer), MAPPED_EXPERT_UPLOADS);
+					const compactTarget = compactTargetsByLayer[layerIdx];
+					if (compactTarget) {
+						const repacker = getRuntimeCompactRepacker();
+						if (
+							mappedUploads.upload(
+								[
+									{ data: chunks[0]!, dst: repacker.stageW13Packed, dstOffset: 0 },
+									{ data: chunks[1]!, dst: repacker.stageW13Scales, dstOffset: 0 },
+									{ data: chunks[2]!, dst: repacker.stageW2Packed, dstOffset: 0 },
+									{ data: chunks[3]!, dst: repacker.stageW2Scales, dstOffset: 0 },
+								],
+								(enc) => repacker.encodeStagedRepack(enc, compactTarget, slot, 1),
+							)
+						) {
+							return;
+						}
+						repacker.uploadAndRepackExperts(compactTarget, slot, 1, chunks);
+						return;
+					}
+					if (mappedUploads.upload(pairs.map((pair, i) => ({ data: chunks[i]!, dst: pair.dst, dstOffset: slot * pair.expertBytes })))) return;
 					for (let i = 0; i < pairs.length; i++) {
 						const pair = pairs[i]!;
 						writeSliceToGpuBuffer(device, pair.dst, slot * pair.expertBytes, chunks[i]!);
@@ -1921,50 +3477,62 @@ export async function loadPreQuantizedPackToGpu(
 					layerCachesRef = caches;
 				},
 				onStop: () => {
+					idleAbort?.abort();
+					closeBoundedBulkReader();
+					mappedUploads?.close();
+					destroyRuntimeCompactRepacker();
 					boundedBgFillHandle?.stop();
 					boundedBgFillHandle = null;
 				},
 			});
 
-			const uploadSeedExpertRun = async (l: number, startExpert: number, startSlot: number, count: number): Promise<void> => {
+			interface SeedSliceTask {
+				dst: GPUBuffer;
+				globalOffset: number;
+				dstOffset: number;
+				bytes: number;
+				cached: boolean;
+			}
+			interface SeedSliceBatch {
+				slices: SeedSliceTask[];
+				totalBytes: number;
+				alignedBytes: number;
+			}
+			const uploadSeedSliceBatch = async (l: number, batch: SeedSliceBatch): Promise<void> => {
 				loadSignal.throwIfAborted();
-				const pairs = layerPlanePairs[l]!;
-				const slices = pairs.map((p) => {
-					const sl = expertPlaneSlice(p.plane, E, startExpert);
-					return {
-						dst: p.dst,
-						globalOffset: sl.globalOffset,
-						bytes: p.expertBytes * count,
-						dstOffset: startSlot * p.expertBytes,
-					};
-				});
-				const runAbort = new AbortController();
-				const readSignal = AbortSignal.any([loadSignal, runAbort.signal]);
-				const reads = slices.map((sl) => rawRead(sl.globalOffset, sl.bytes, readSignal));
-				let chunks: Uint8Array[];
+				if (startupLimiter?.isActive) await startupLimiter.waitBeforeRead(loadSignal);
+				const slices = batch.slices;
+				const chunks = await readBatchedSlices(
+					slices.map((sl) => ({ globalOffset: sl.globalOffset, length: sl.bytes })),
+					loadSignal,
+				);
 				try {
-					chunks = await Promise.all(reads);
-				} catch (err) {
-					runAbort.abort(err);
-					await Promise.allSettled(reads);
-					throw err;
-				}
-				loadSignal.throwIfAborted();
-				for (let i = 0; i < slices.length; i++) {
-					const sl = slices[i]!;
-					const chunk = chunks[i]!;
-					if (chunk.byteLength !== sl.bytes) {
-						throw new Error(
-							`Short initial bounded expert read L${l} E${startExpert}${count > 1 ? `..${startExpert + count - 1}` : ""}: got ${chunk.byteLength}, expected ${sl.bytes}`,
-						);
+					loadSignal.throwIfAborted();
+					if (chunks.length !== slices.length) {
+						throw new Error(`Initial bounded expert batch L${l} returned ${chunks.length} slices, expected ${slices.length}`);
+					}
+					for (let i = 0; i < slices.length; i++) {
+						const sl = slices[i]!;
+						const chunk = chunks[i]!;
+						if (chunk.byteLength !== sl.bytes) {
+							throw new Error(`Short initial bounded expert read L${l}: got ${chunk.byteLength}, expected ${sl.bytes}`);
+						}
 					}
 					await pacer.submit(
-						alignUp4(sl.bytes),
-						() => writeSliceToGpuBuffer(device, sl.dst, sl.dstOffset, chunk),
+						batch.alignedBytes,
+						() => {
+							for (let i = 0; i < slices.length; i++) {
+								const sl = slices[i]!;
+								writeSliceToGpuBuffer(device, sl.dst, sl.dstOffset, chunks[i]!);
+							}
+						},
 						loadSignal,
 					);
-					if (!progressive) bump(`Loading layer ${l + 1}/${numLayers} experts`, sl.bytes);
+				} finally {
+					bulkReader?.recycleBatch?.(chunks);
 				}
+				startupLimiter?.recordBytes(batch.totalBytes);
+				if (!progressive) bump(`Loading layer ${l + 1}/${numLayers} experts`, batch.totalBytes);
 			};
 
 			// Populate initial GPU slots:
@@ -1985,19 +3553,46 @@ export async function loadPreQuantizedPackToGpu(
 				const useContiguousStream =
 					prefixFullyCached && (capacity === E || (!useDefaultPrior && prewarmIds.length === 0));
 
+				const compactTarget = compactTargetsByLayer[l];
 				if (useContiguousStream) {
-					for (const { plane, expertBytes, dst } of pairs) {
-						const totalBytes = expertBytes * capacity;
-						await uploads.run(() =>
-							streamRangePaced(
-								plane.globalOffset,
-								totalBytes,
-								dst,
-								0,
-								PACK_UPLOAD_CHUNK_BYTES,
-								!progressive ? (n) => bump(`Loading layer ${l + 1}/${numLayers} experts`, n) : undefined,
-							),
-						);
+					if (compactTarget) {
+						const repacker = getInitCompactRepacker();
+						const step = repacker.maxBatchExperts;
+						const gpuBytesPerExpert = boundedSlotPlan.bytesPerExpertByLayer[l]!;
+						for (let e = 0; e < capacity; e += step) {
+							const take = Math.min(step, capacity - e);
+							const rawBytes = rawBytesPerExpertByLayer[l]! * take;
+							await uploads.run(async () => {
+								if (startupLimiter?.isActive) await startupLimiter.waitBeforeRead(loadSignal);
+								const chunks = await readBoundedSlices(l, e, take, loadSignal);
+								try {
+									loadSignal.throwIfAborted();
+									await pacer.submit(
+										alignUp4(rawBytes),
+										() => repacker.uploadAndRepackExperts(compactTarget, e, take, chunks),
+										loadSignal,
+									);
+								} finally {
+									bulkReader?.recycleBatch?.(chunks);
+								}
+								startupLimiter?.recordBytes(rawBytes);
+								if (!progressive) bump(`Loading layer ${l + 1}/${numLayers} experts`, gpuBytesPerExpert * take);
+							});
+						}
+					} else {
+						for (const { plane, expertBytes, dst } of pairs) {
+							const totalBytes = expertBytes * capacity;
+							await uploads.run(() =>
+								streamRangePaced(
+									plane.globalOffset,
+									totalBytes,
+									dst,
+									0,
+									PACK_UPLOAD_CHUNK_BYTES,
+									!progressive ? (n) => bump(`Loading layer ${l + 1}/${numLayers} experts`, n) : undefined,
+								),
+							);
+						}
 					}
 					if (capacity === E) {
 						cache.seedIdentityAll();
@@ -2035,28 +3630,118 @@ export async function loadPreQuantizedPackToGpu(
 						const slot = cache.seedSlot(e);
 						if (slot >= 0) seeded.push({ e, slot, cached: expertFullyCachedInOpfs(l, e) });
 					}
-					const maxPlane = maxPlaneBytesByLayer[l] ?? 1;
-					let sIdx = 0;
-					while (sIdx < seeded.length) {
-						const first = seeded[sIdx]!;
-						let count = 1;
-						while (sIdx + count < seeded.length) {
-							const next = seeded[sIdx + count]!;
-							if (
-								next.e !== first.e + count ||
-								next.slot !== first.slot + count ||
-								next.cached !== first.cached ||
-								(count + 1) * maxPlane > MAX_COALESCED_EXPERT_READ_BYTES
-							) {
-								break;
+					if (compactTarget) {
+						const repacker = getInitCompactRepacker();
+						const step = repacker.maxBatchExperts;
+						const gpuBytesPerExpert = boundedSlotPlan.bytesPerExpertByLayer[l]!;
+						let sIdx = 0;
+						while (sIdx < seeded.length) {
+							const first = seeded[sIdx]!;
+							let count = 1;
+							while (sIdx + count < seeded.length) {
+								const next = seeded[sIdx + count]!;
+								if (next.e !== first.e + count || next.slot !== first.slot + count || next.cached !== first.cached) {
+									break;
+								}
+								count++;
 							}
-							count++;
+							for (let off = 0; off < count; off += step) {
+								const take = Math.min(step, count - off);
+								const rawBytes = rawBytesPerExpertByLayer[l]! * take;
+								const eStart = first.e + off;
+								const slotStart = first.slot + off;
+								await uploads.run(async () => {
+									if (startupLimiter?.isActive) await startupLimiter.waitBeforeRead(loadSignal);
+									const chunks = await readBoundedSlices(l, eStart, take, loadSignal);
+									try {
+										loadSignal.throwIfAborted();
+										await pacer.submit(
+											alignUp4(rawBytes),
+											() => repacker.uploadAndRepackExperts(compactTarget, slotStart, take, chunks),
+											loadSignal,
+										);
+									} finally {
+										bulkReader?.recycleBatch?.(chunks);
+									}
+									startupLimiter?.recordBytes(rawBytes);
+									if (!progressive) bump(`Loading layer ${l + 1}/${numLayers} experts`, gpuBytesPerExpert * take);
+								});
+							}
+							sIdx += count;
 						}
-						const startE = first.e;
-						const startSlot = first.slot;
-						const runCount = count;
-						await uploads.run(() => uploadSeedExpertRun(l, startE, startSlot, runCount));
-						sIdx += count;
+					} else {
+						// Coalesce contiguous (expert, slot, cached) runs, expand per plane into <=winMax
+						// 4-byte-aligned slices, sort by monotonic globalOffset, and pack same-cachedness
+						// slices into <=16 MiB (cached OPFS) or <=8 MiB (network) batches so each batch
+						// issues one readBatchedSlices + one pacer.submit.
+						const seedSlices: SeedSliceTask[] = [];
+						let sIdx = 0;
+						while (sIdx < seeded.length) {
+							const first = seeded[sIdx]!;
+							let count = 1;
+							while (sIdx + count < seeded.length) {
+								const next = seeded[sIdx + count]!;
+								if (next.e !== first.e + count || next.slot !== first.slot + count || next.cached !== first.cached) {
+									break;
+								}
+								count++;
+							}
+							const winMax = startupLimiter
+								? startupChunkBytes
+								: first.cached
+									? PACK_UPLOAD_CHUNK_BYTES
+									: MAX_COALESCED_EXPERT_READ_BYTES;
+							const maxStep = Math.max(256, Math.floor(winMax / 4) * 4);
+							for (const { plane, expertBytes, dst } of pairs) {
+								const sl = expertPlaneSlice(plane, E, first.e);
+								const runBytes = expertBytes * count;
+								const baseDst = first.slot * expertBytes;
+								for (let off = 0; off < runBytes; ) {
+									const take = Math.min(maxStep, runBytes - off);
+									const absOff = sl.globalOffset + off;
+									const sliceCached = first.cached || rangeFullyCached(absOff, take);
+									seedSlices.push({
+										dst,
+										globalOffset: absOff,
+										dstOffset: baseDst + off,
+										bytes: take,
+										cached: sliceCached,
+									});
+									off += take;
+								}
+							}
+							sIdx += count;
+						}
+						seedSlices.sort((a, b) => a.globalOffset - b.globalOffset);
+						let batch: SeedSliceBatch | null = null;
+						let batchCached = false;
+						let batchLimit = PACK_UPLOAD_CHUNK_BYTES;
+						const flushSeedBatch = async () => {
+							if (!batch) return;
+							const ready = batch;
+							batch = null;
+							await uploads.run(() => uploadSeedSliceBatch(l, ready));
+						};
+						for (const sl of seedSlices) {
+							const aligned = alignUp4(sl.bytes);
+							const limit = startupLimiter
+								? startupChunkBytes
+								: sl.cached
+									? PACK_UPLOAD_CHUNK_BYTES
+									: MAX_COALESCED_EXPERT_READ_BYTES;
+							if (batch && (sl.cached !== batchCached || batch.alignedBytes + aligned > batchLimit)) {
+								await flushSeedBatch();
+							}
+							if (!batch) {
+								batch = { slices: [], totalBytes: 0, alignedBytes: 0 };
+								batchCached = sl.cached;
+								batchLimit = limit;
+							}
+							batch.slices.push(sl);
+							batch.totalBytes += sl.bytes;
+							batch.alignedBytes += aligned;
+						}
+						await flushSeedBatch();
 					}
 				}
 			}
@@ -2083,12 +3768,69 @@ export async function loadPreQuantizedPackToGpu(
 				};
 
 				if (layerSpec.format === "q25") {
+					if (useCompactQ25) {
+						const E = cfg.nRoutedExperts;
+						const p13 = mkStorage(layerSpec.w13.planes[0]!.bytes);
+						const s13 = mkStorage(E * compactScaleExpertBytes(layerSpec.w13.planes[1]!.bytes / E));
+						const p2 = mkStorage(layerSpec.w2.planes[0]!.bytes);
+						const s2 = mkStorage(E * compactScaleExpertBytes(layerSpec.w2.planes[1]!.bytes / E));
+						expertsByLayer.push({
+							format: "q25",
+							q25W13: { packed: p13, scales: s13 },
+							q25W2: { packed: p2, scales: s2 },
+						});
+						registerCompactTarget(layerSpec.layerIdx, layerSpec, p13, s13, p2, s2);
+						const target = compactTargetsByLayer[layerSpec.layerIdx]!;
+						const repacker = getInitCompactRepacker();
+						const step = repacker.maxBatchExperts;
+						const rawPlanes = [...layerSpec.w13.planes, ...layerSpec.w2.planes];
+						const rawBytesPerExp = rawBytesPerExpertByLayer[layerSpec.layerIdx]!;
+						for (let e = 0; e < E; e += step) {
+							const take = Math.min(step, E - e);
+							await uploads.run(async () => {
+								if (startupLimiter?.isActive) await startupLimiter.waitBeforeRead(loadSignal);
+								const slices = rawPlanes.map((plane) => {
+									const first = expertPlaneSlice(plane, E, e);
+									return { globalOffset: first.globalOffset, length: first.bytes * take };
+								});
+								const chunks = bulkReader?.readTensorSlices
+									? await bulkReader.readTensorSlices(slices, { signal: loadSignal })
+									: await Promise.all(slices.map((sl) => rawRead(sl.globalOffset, sl.length, loadSignal)));
+								try {
+									loadSignal.throwIfAborted();
+									for (let i = 0; i < slices.length; i++) {
+										if (chunks[i]!.byteLength !== slices[i]!.length) {
+											throw new Error(`Short Q25 ${compactQ25} read L${layerSpec.layerIdx} E${e}: got ${chunks[i]!.byteLength}, expected ${slices[i]!.length}`);
+										}
+									}
+									await pacer.submit(
+										alignUp4(rawBytesPerExp * take),
+										() => repacker.uploadAndRepackExperts(target, e, take, chunks),
+										loadSignal,
+									);
+								} finally {
+									bulkReader?.recycleBatch?.(chunks);
+								}
+								startupLimiter?.recordBytes(rawBytesPerExp * take);
+								bump(`Loading layer ${layerSpec.layerIdx + 1}/${cfg.numHiddenLayers} experts`, rawBytesPerExp * take);
+							});
+						}
+					} else {
+						const [p13, s13] = await uploadExpert(layerSpec.w13);
+						const [p2, s2] = await uploadExpert(layerSpec.w2);
+						expertsByLayer.push({
+							format: "q25",
+							q25W13: { packed: p13!, scales: s13! },
+							q25W2: { packed: p2!, scales: s2! },
+						});
+					}
+				} else if (layerSpec.format === "cptc") {
 					const [p13, s13] = await uploadExpert(layerSpec.w13);
 					const [p2, s2] = await uploadExpert(layerSpec.w2);
 					expertsByLayer.push({
-						format: "q25",
-						q25W13: { packed: p13!, scales: s13! },
-						q25W2: { packed: p2!, scales: s2! },
+						format: "cptc",
+						cptcW13: { packed: p13!, scales: s13! },
+						cptcW2: { packed: p2!, scales: s2! },
 					});
 				} else {
 					const [lo13, hi13, s13] = await uploadExpert(layerSpec.w13);
@@ -2111,9 +3853,10 @@ export async function loadPreQuantizedPackToGpu(
 
 			for (const layerSpec of plan.expertsByLayer) {
 				const pairs: Array<{ plane: PreQuantizedPackTensor; dst: GPUBuffer }> = [];
+				const isCompact = useCompactQ25 && layerSpec.format === "q25";
 				const allocMatrix = (m: PreQuantizedExpertMatrixSpec): GPUBuffer[] =>
-					m.planes.map((plane) => {
-						const dst = mkStorage(plane.bytes);
+					m.planes.map((plane, pIdx) => {
+						const dst = mkStorage(isCompact && pIdx === 1 ? E * compactScaleExpertBytes(plane.bytes / E) : plane.bytes);
 						pairs.push({ plane, dst });
 						return dst;
 					});
@@ -2124,6 +3867,15 @@ export async function loadPreQuantizedPackToGpu(
 						format: "q25",
 						q25W13: { packed: p13!, scales: s13! },
 						q25W2: { packed: p2!, scales: s2! },
+					});
+					if (isCompact) registerCompactTarget(layerSpec.layerIdx, layerSpec, p13!, s13!, p2!, s2!);
+				} else if (layerSpec.format === "cptc") {
+					const [p13, s13] = allocMatrix(layerSpec.w13);
+					const [p2, s2] = allocMatrix(layerSpec.w2);
+					expertsByLayer.push({
+						format: "cptc",
+						cptcW13: { packed: p13!, scales: s13! },
+						cptcW2: { packed: p2!, scales: s2! },
 					});
 				} else {
 					const [lo13, hi13, s13] = allocMatrix(layerSpec.w13);
@@ -2148,6 +3900,52 @@ export async function loadPreQuantizedPackToGpu(
 			let netPauseCount = 0;
 			let bgFillHandle: BackgroundFillHandle | null = null;
 			let startingBgFill = false;
+			let progressiveBulkReader: PackBulkReader | null = null;
+			const closeProgressiveBulkReader = () => {
+				if (!progressiveBulkReader) return;
+				const r = progressiveBulkReader;
+				progressiveBulkReader = null;
+				r.close();
+			};
+			const getProgressiveBulkReader = (): PackBulkReader | null => {
+				if (bulkReader) return bulkReader;
+				if (stopped) return null;
+				if (!progressiveBulkReader && pack.openBulkReader) {
+					progressiveBulkReader = pack.openBulkReader({
+						maxWorkers: PACK_UPLOAD_CONCURRENCY,
+						maxOpenHandles: resolveBoundedBulkMaxHandles(pack.manifest.shards?.length ?? 0, PACK_UPLOAD_CONCURRENCY),
+						idleCloseMs: BOUNDED_BULK_READER_IDLE_MS,
+					});
+				}
+				return progressiveBulkReader;
+			};
+			const readProgressiveSlices = async (
+				slices: readonly { globalOffset: number; bytes: number }[],
+				signal: AbortSignal,
+			): Promise<Uint8Array[]> => {
+				signal.throwIfAborted();
+				if (slices.length === 0) return [];
+				const anyCached = !pack.isShardCached || slices.some((sl) => rangeFullyCached(sl.globalOffset, sl.bytes));
+				const reader = anyCached ? getProgressiveBulkReader() : null;
+				if (reader?.readTensorSlices) {
+					return await reader.readTensorSlices(
+						slices.map((sl) => ({ globalOffset: sl.globalOffset, length: sl.bytes })),
+						{ signal },
+					);
+				}
+				const out = new Array<Uint8Array>(slices.length);
+				await runFailFastPool(slices.length, slices.length, signal, (pos, sliceSignal) => {
+					const sl = slices[pos]!;
+					const readP = reader
+						? reader.readTensorSlice(sl.globalOffset, sl.bytes, { signal: sliceSignal })
+						: rawRead(sl.globalOffset, sl.bytes, sliceSignal);
+					return readP.then((data) => {
+						sliceSignal.throwIfAborted();
+						out[pos] = data;
+					});
+				});
+				return out;
+			};
 			const bgListeners = new Set<(p: ProgressiveExpertProgress) => void>();
 			if (opts.onProgressiveProgress) bgListeners.add(opts.onProgressiveProgress);
 			interface ExpertUpload {
@@ -2367,17 +4165,21 @@ export async function loadPreQuantizedPackToGpu(
 									bytes: first.bytes * sub.count,
 								};
 							});
-							const reads = slices.map((sl) => rawRead(sl.globalOffset, sl.bytes, readSignal));
+							if (startupLimiter?.isActive) await startupLimiter.waitBeforeRead(readSignal);
 							let chunks: Uint8Array[];
 							try {
-								chunks = await Promise.all(reads);
+								chunks = await readProgressiveSlices(slices, readSignal);
 							} catch (error) {
 								job.abort.abort(error);
-								await Promise.allSettled(reads);
 								throw error;
 							}
 							readSignal.throwIfAborted();
 							if (stopped) return;
+							if (chunks.length !== slices.length) {
+								throw new Error(
+									`Expert read L${l} E${sub.start}${sub.count > 1 ? `..${sub.start + sub.count - 1}` : ""} returned ${chunks.length} planes, expected ${slices.length}`,
+								);
+							}
 							for (let i = 0; i < slices.length; i++) {
 								const sl = slices[i]!;
 								const chunk = chunks[i]!;
@@ -2387,27 +4189,44 @@ export async function loadPreQuantizedPackToGpu(
 									);
 								}
 							}
-							let sIdx = 0;
-							while (sIdx < slices.length) {
-								let groupBytes = 0;
-								const groupStart = sIdx;
-								while (sIdx < slices.length) {
-									const aligned = alignUp4(slices[sIdx]!.bytes);
-									if (groupBytes > 0 && groupBytes + aligned > PACK_UPLOAD_CHUNK_BYTES) break;
-									groupBytes += aligned;
-									sIdx++;
-								}
-								const groupEnd = sIdx;
+							const compactTarget = compactTargetsByLayer[l];
+							if (compactTarget) {
+								checkCompact20Experts(l, sub.start, sub.count, chunks);
+								const totalBytes = alignUp4(rawBytesPerExpertByLayer[l]! * sub.count);
 								await pacer.submit(
-									groupBytes,
+									totalBytes,
 									() => {
 										if (stopped) return;
-										for (let i = groupStart; i < groupEnd; i++) {
-											writeSliceToGpuBuffer(device, slices[i]!.dst, slices[i]!.dstOffset, chunks[i]!);
-										}
+										getRuntimeCompactRepacker().uploadAndRepackExperts(compactTarget, sub.start, sub.count, chunks);
 									},
 									readSignal,
 								);
+							} else {
+								let sIdx = 0;
+								while (sIdx < slices.length) {
+									let groupBytes = 0;
+									const groupStart = sIdx;
+									while (sIdx < slices.length) {
+										const aligned = alignUp4(slices[sIdx]!.bytes);
+										if (groupBytes > 0 && groupBytes + aligned > PACK_UPLOAD_CHUNK_BYTES) break;
+										groupBytes += aligned;
+										sIdx++;
+									}
+									const groupEnd = sIdx;
+									await pacer.submit(
+										groupBytes,
+										() => {
+											if (stopped) return;
+											for (let i = groupStart; i < groupEnd; i++) {
+												writeSliceToGpuBuffer(device, slices[i]!.dst, slices[i]!.dstOffset, chunks[i]!);
+											}
+										},
+										readSignal,
+									);
+								}
+							}
+							if (startupLimiter?.isActive) {
+								startupLimiter.recordBytes(rawBytesPerExpertByLayer[l]! * sub.count);
 							}
 							if (stopped) return;
 							let newlyResident = 0;
@@ -2431,27 +4250,40 @@ export async function loadPreQuantizedPackToGpu(
 							for (const k of subKeys) {
 								if (inflight.get(k) === job) inflight.delete(k);
 							}
+							if (expertsResident === totalExperts && inflight.size === 0) {
+								closeProgressiveBulkReader();
+							}
 						}
 					})();
 					job.promise.catch(() => {});
 					waitJobs.add(job);
 				}
 
-				if (waitJobs.size === 0) return 0;
-				if (waitJobs.size === 1) {
-					const only = waitJobs.values().next().value!;
-					await waitForUpload(only, signal);
-					return ownedJobs.reduce((sum, j) => sum + j.newlyResident, 0);
-				}
-				const subAbort = new AbortController();
-				const combined = signal ? AbortSignal.any([signal, subAbort.signal]) : subAbort.signal;
-				const waits = [...waitJobs].map((j) => waitForUpload(j, combined));
 				try {
-					await Promise.all(waits);
+					if (waitJobs.size === 0) return 0;
+					if (waitJobs.size === 1) {
+						const only = waitJobs.values().next().value!;
+						await waitForUpload(only, signal);
+					} else {
+						const jobList = [...waitJobs];
+						await runFailFastPool(jobList.length, jobList.length, signal, (idx, combined) =>
+							waitForUpload(jobList[idx]!, combined),
+						);
+					}
 					return ownedJobs.reduce((sum, j) => sum + j.newlyResident, 0);
 				} catch (error) {
-					subAbort.abort(error);
-					await Promise.allSettled(waits);
+					// The pool drops our waiter without stopping a background read. Cancel only jobs
+					// this call created that nobody else is waiting on, then drain them before rejecting.
+					const draining: Promise<unknown>[] = [];
+					for (const job of ownedJobs) {
+						if (job.done || job.waiters !== 0) continue;
+						if (!job.abort.signal.aborted) job.abort.abort(error);
+						for (const k of job.keys) {
+							if (inflight.get(k) === job) inflight.delete(k);
+						}
+						draining.push(job.promise);
+					}
+					await Promise.allSettled(draining);
 					throw error;
 				}
 			};
@@ -2560,35 +4392,26 @@ export async function loadPreQuantizedPackToGpu(
 					}
 				}
 				if (runs.length === 0) return 0;
-				const pumpFail = new AbortController();
-				const signal = AbortSignal.any([loadSignal, stopAbort.signal, pumpFail.signal]);
-				let cursor = 0;
+				const pumpSignal = AbortSignal.any([loadSignal, stopAbort.signal]);
 				let uploaded = 0;
-				const workerCount = Math.min(EXPERT_RUN_CONCURRENCY, runs.length);
-				const workers = Array.from({ length: workerCount }, async () => {
-					while (!stopped && !signal.aborted) {
-						const pos = cursor++;
-						if (pos >= runs.length) return;
+				try {
+					await runFailFastPool(runs.length, EXPERT_RUN_CONCURRENCY, pumpSignal, async (pos, signal) => {
+						if (stopped) return;
 						const run = runs[pos]!;
 						let coldBefore = 0;
 						for (let o = 0; o < run.count; o++) {
 							if (residency[run.l * E + run.start + o] === 0) coldBefore++;
 						}
-						if (coldBefore === 0) continue;
+						if (coldBefore === 0) return;
 						const added = await uploadExpertRun(run.l, run.start, run.count, "background", signal);
 						uploaded += added;
-					}
-				});
-				try {
-					await Promise.all(workers);
+					});
 					if (!stopped) {
-						signal.throwIfAborted();
-						await pacer.finish(signal);
+						pumpSignal.throwIfAborted();
+						await pacer.finish(pumpSignal);
 					}
 					return uploaded;
 				} catch (err) {
-					pumpFail.abort(err);
-					await Promise.allSettled(workers);
 					if (stopped && !loadSignal.aborted) return uploaded;
 					throw err;
 				}
@@ -2614,29 +4437,15 @@ export async function loadPreQuantizedPackToGpu(
 				missing.sort((a, b) => a - b);
 				const runs = planContiguousExpertRuns(missing, layerMaxPlaneExpertBytes[layerIdx]!, (e) => expertFullyCachedInOpfs(layerIdx, e));
 				pauseBackground();
-				const abort = new AbortController();
-				const signals: AbortSignal[] = [stopAbort.signal, abort.signal];
-				if (ensureOpts.signal) signals.push(ensureOpts.signal);
-				const signal = AbortSignal.any(signals);
-				let nextRunIdx = 0;
-				const workerCount = Math.min(EXPERT_RUN_CONCURRENCY, runs.length);
-				const workers = Array.from({ length: workerCount }, async () => {
-					for (;;) {
+				const ensureSignal = ensureOpts.signal ? AbortSignal.any([stopAbort.signal, ensureOpts.signal]) : stopAbort.signal;
+				try {
+					await runFailFastPool(runs.length, EXPERT_RUN_CONCURRENCY, ensureSignal, async (idx, signal) => {
 						signal.throwIfAborted();
 						if (stopped) throw new Error("ProgressiveExpertController has been stopped");
-						const idx = nextRunIdx++;
-						if (idx >= runs.length) return;
 						const run = runs[idx]!;
 						await uploadExpertRun(layerIdx, run.start, run.count, "foreground", signal);
-					}
-				});
-				try {
-					await Promise.all(workers);
+					});
 					return missing.length;
-				} catch (error) {
-					abort.abort(error);
-					await Promise.allSettled(workers);
-					throw error;
 				} finally {
 					resumeBackground();
 				}
@@ -2671,7 +4480,7 @@ export async function loadPreQuantizedPackToGpu(
 					let handle: BackgroundFillHandle;
 					try {
 						handle = pack.startBackgroundFill({
-							concurrency: fillOpts?.concurrency ?? opts.backgroundFillConcurrency ?? 2,
+							concurrency: fillOpts?.concurrency ?? opts.backgroundFillConcurrency ?? 4,
 							onShardCached: (shardIdx) => {
 								if (stopped) return;
 								const keys = shardToExperts.get(shardIdx);
@@ -2765,78 +4574,93 @@ export async function loadPreQuantizedPackToGpu(
 				const onSignalAbort = () => notifyPump();
 				signal.addEventListener("abort", onSignalAbort, { once: true });
 
+				const firstError: { has: boolean; error: unknown } = { has: false, error: undefined };
+				const recordFail = (err: unknown) => {
+					if (!firstError.has) {
+						firstError.has = true;
+						firstError.error = err;
+					}
+					downloadDone = true;
+					if (!failAbort.signal.aborted) failAbort.abort(firstError.error);
+					notifyPump();
+				};
+
 				const runPumpWorker = async () => {
-					while (!signal.aborted && !stopped) {
-						const run = drainContiguousQueuedRun(readyKeys, readySet);
-						if (!run) {
-							if (downloadDone) break;
-							await new Promise<void>((r) => {
-								pumpWaiters.push(r);
-							});
-							continue;
+					try {
+						while (!signal.aborted && !stopped) {
+							const run = drainContiguousQueuedRun(readyKeys, readySet);
+							if (!run) {
+								if (downloadDone) break;
+								await new Promise<void>((r) => {
+									pumpWaiters.push(r);
+								});
+								continue;
+							}
+							let coldBefore = 0;
+							for (let o = 0; o < run.count; o++) {
+								if (residency[run.l * E + run.start + o] === 0) coldBefore++;
+							}
+							if (coldBefore === 0) continue;
+							const added = await uploadExpertRun(run.l, run.start, run.count, "foreground", signal);
+							uploaded += added;
 						}
-						let coldBefore = 0;
-						for (let o = 0; o < run.count; o++) {
-							if (residency[run.l * E + run.start + o] === 0) coldBefore++;
-						}
-						if (coldBefore === 0) continue;
-						const added = await uploadExpertRun(run.l, run.start, run.count, "foreground", signal);
-						uploaded += added;
+					} catch (err) {
+						recordFail(err);
 					}
 				};
 				const pumpTask = (async () => {
 					const pumpWorkers = [runPumpWorker(), runPumpWorker()];
-					try {
-						await Promise.all(pumpWorkers);
-					} catch (err) {
-						failAbort.abort(err);
-						downloadDone = true;
-						notifyPump();
-						await Promise.allSettled(pumpWorkers);
-						throw err;
+					await Promise.allSettled(pumpWorkers);
+					if (firstError.has) return;
+					if (stopped) {
+						recordFail(new Error("ProgressiveExpertController has been stopped"));
+						return;
 					}
-					if (stopped) throw new Error("ProgressiveExpertController has been stopped");
-					signal.throwIfAborted();
-					await pacer.finish(signal);
+					try {
+						signal.throwIfAborted();
+						await pacer.finish(signal);
+					} catch (err) {
+						recordFail(err);
+					}
 				})();
 
-				const downloadTask = pack
-					.hydrateAll({
-						concurrency: hydrateOpts.concurrency ?? 6,
-						signal,
-						onShardCached: (shardIdx) => {
-							if (signal.aborted || stopped) return;
-							const keys = shardToExperts.get(shardIdx);
-							if (keys) {
-								for (const key of keys) {
-									const l = Math.floor(key / E);
-									const e = key - l * E;
-									enqueueExpert(l, e);
+				const downloadTask = (async () => {
+					try {
+						await pack.hydrateAll!({
+							concurrency: hydrateOpts.concurrency ?? 8,
+							signal,
+							onShardCached: (shardIdx) => {
+								if (signal.aborted || stopped) return;
+								const keys = shardToExperts.get(shardIdx);
+								if (keys) {
+									for (const key of keys) {
+										const l = Math.floor(key / E);
+										const e = key - l * E;
+										enqueueExpert(l, e);
+									}
+									notifyPump();
 								}
-								notifyPump();
-							}
-							emitProgress();
-						},
-						onProgress: () => emitProgress(),
-					})
-					.then(() => {
+								emitProgress();
+							},
+							onProgress: () => emitProgress(),
+						});
 						if (!signal.aborted && !stopped) {
 							enqueueCachedSweep();
 						}
 						downloadDone = true;
 						notifyPump();
-					});
+					} catch (err) {
+						recordFail(err);
+					}
+				})();
 
 				try {
-					await Promise.all([downloadTask, pumpTask]);
+					await Promise.allSettled([downloadTask, pumpTask]);
+					if (firstError.has) throw firstError.error;
+					if (stopped) throw new Error("ProgressiveExpertController has been stopped");
+					signal.throwIfAborted();
 					emitProgress();
 					return uploaded;
-				} catch (err) {
-					failAbort.abort(err);
-					downloadDone = true;
-					notifyPump();
-					await Promise.allSettled([downloadTask, pumpTask]);
-					throw err;
 				} finally {
 					signal.removeEventListener("abort", onSignalAbort);
 					resumeBackground();
@@ -2847,6 +4671,8 @@ export async function loadPreQuantizedPackToGpu(
 				stopped = true;
 				stopAbort.abort(new Error("ProgressiveExpertController has been stopped"));
 				for (const job of inflight.values()) job.abort.abort();
+				closeProgressiveBulkReader();
+				destroyRuntimeCompactRepacker();
 				bgFillHandle?.stop();
 				bgFillHandle = null;
 				bgQueue.length = 0;
@@ -2877,18 +4703,63 @@ export async function loadPreQuantizedPackToGpu(
 			if (pack.isShardCached && layerPlanePairs.every((pairs) => pairs.every(({ plane }) => rangeFullyCached(plane.globalOffset, plane.bytes)))) {
 				for (let l = 0; l < numLayers; l++) {
 					loadSignal.throwIfAborted();
-					let remaining = layerPlanePairs[l]!.length;
-					for (const { plane, dst } of layerPlanePairs[l]!) {
-						await uploads.run(async () => {
-							await streamRangePaced(plane.globalOffset, plane.bytes, dst, 0, PACK_UPLOAD_CHUNK_BYTES);
-							if (--remaining === 0) {
-								for (let e = 0; e < E; e++) residency[l * E + e] = 1;
-								layerResidentCount[l] = E;
-								expertsResident += E;
-								backgroundUploads += E;
-								emitProgress();
-							}
-						});
+					const compactTarget = compactTargetsByLayer[l];
+					if (compactTarget) {
+						const repacker = getInitCompactRepacker();
+						const step = repacker.maxBatchExperts;
+						const pairs = layerPlanePairs[l]!;
+						const rawBytesPerExp = rawBytesPerExpertByLayer[l]!;
+						let remainingChunks = Math.ceil(E / step);
+						for (let e = 0; e < E; e += step) {
+							const take = Math.min(step, E - e);
+							await uploads.run(async () => {
+								if (startupLimiter?.isActive) await startupLimiter.waitBeforeRead(loadSignal);
+								const slices = pairs.map(({ plane }) => {
+									const first = expertPlaneSlice(plane, E, e);
+									return { globalOffset: first.globalOffset, bytes: first.bytes * take };
+								});
+								const chunks = await readProgressiveSlices(slices, loadSignal);
+								try {
+									loadSignal.throwIfAborted();
+									for (let i = 0; i < slices.length; i++) {
+										if (chunks[i]!.byteLength !== slices[i]!.bytes) {
+											throw new Error(
+												`Short Q25 ${compactQ25} read L${l} E${e}: got ${chunks[i]!.byteLength}, expected ${slices[i]!.bytes}`,
+											);
+										}
+									}
+									await pacer.submit(
+										alignUp4(rawBytesPerExp * take),
+										() => repacker.uploadAndRepackExperts(compactTarget, e, take, chunks),
+										loadSignal,
+									);
+								} finally {
+									bulkReader?.recycleBatch?.(chunks);
+								}
+								startupLimiter?.recordBytes(rawBytesPerExp * take);
+								if (--remainingChunks === 0) {
+									for (let id = 0; id < E; id++) residency[l * E + id] = 1;
+									layerResidentCount[l] = E;
+									expertsResident += E;
+									backgroundUploads += E;
+									emitProgress();
+								}
+							});
+						}
+					} else {
+						let remaining = layerPlanePairs[l]!.length;
+						for (const { plane, dst } of layerPlanePairs[l]!) {
+							await uploads.run(async () => {
+								await streamRangePaced(plane.globalOffset, plane.bytes, dst, 0, PACK_UPLOAD_CHUNK_BYTES);
+								if (--remaining === 0) {
+									for (let e = 0; e < E; e++) residency[l * E + e] = 1;
+									layerResidentCount[l] = E;
+									expertsResident += E;
+									backgroundUploads += E;
+									emitProgress();
+								}
+							});
+						}
 					}
 				}
 				await uploads.finish();
@@ -2918,12 +4789,22 @@ export async function loadPreQuantizedPackToGpu(
 		loadSignal.throwIfAborted();
 		await pacer.finish(loadSignal);
 		loadSignal.throwIfAborted();
+		// Disarm startup byte-rate pacing and restore double-buffered pacer BEFORE returning ready so
+		// live expert misses never incur startup pacing (#22621).
+		startupLimiter?.disarm();
+		pacer.setSingleBuffered(false);
+		// compact20 fails closed if any init-loaded expert plane had > 256 unique scales (sticky GPU counter).
+		// (Cast: TS narrows this closure-assigned `let` to null here.)
+		const initRepacker = initCompactRepacker as Q25CompactRepacker | null;
+		if (initRepacker instanceof Q25Compact20Repacker) await initRepacker.assertNoOverflow();
+		destroyInitCompactRepacker();
+		closeBulkReader();
 
 		// In progressive+bounded mode, start background OPFS shard hydration only AFTER boot core & seed
 		// uploads have finished (and only if core hydration did not already exhaust OPFS quota), keeping
 		// GPU VRAM strictly capped at `boundedSlotPlan.allocatedExpertGpuBytes`.
 		if (
-			boundedSlotPlan?.isBounded &&
+			(boundedSlotPlan?.isBounded || boundedCtrl?.plan.isBounded) &&
 			progressive &&
 			!coreHydrateQuotaExceeded &&
 			opts.autoBackgroundFill !== false &&
@@ -2933,6 +4814,11 @@ export async function loadPreQuantizedPackToGpu(
 			const concurrency = Number.isFinite(rawBgConc) ? Math.max(1, Math.min(6, Math.floor(rawBgConc!))) : 2;
 			boundedBgFillHandle = pack.startBackgroundFill({ concurrency });
 			if (boundedBgPausedCount > 0) boundedBgFillHandle.pause();
+			void boundedBgFillHandle.done.then((state) => {
+				if (state.complete && !loadSignal.aborted) return finishIdentityLayers?.();
+			}).catch(() => {
+				// Missing slots still load on demand after a background failure.
+			});
 		}
 
 		const expertModes = new Map<number, "nvfp4" | "mxfp8">();
@@ -2961,6 +4847,8 @@ export async function loadPreQuantizedPackToGpu(
 				denseFormat: plan.resolvedDenseFormat,
 				lmHeadFormat: plan.resolvedLmHeadFormat,
 				moeFormat: plan.resolvedMoeFormat,
+				...(plan.resolvedCptcCodecs ? { cptcCodecs: plan.resolvedCptcCodecs } : {}),
+				...(plan.resolvedTrellisConfig ? { trellisConfig: plan.resolvedTrellisConfig } : {}),
 				fusedAttnProjections: fuseAttnProjections,
 				denseByName,
 				fusedAttnByLayer,
@@ -2970,29 +4858,49 @@ export async function loadPreQuantizedPackToGpu(
 				boundedExperts: boundedCtrl,
 				pagedCpuEmbed,
 				q4EmbedTable,
+				...(compactQ25 === "c19" ? { q25Compact19: true } : {}),
+				...(resolvedQ25Compact20 ? { q25Compact20: true } : {}),
 			},
 			resolvedOpts: {
 				denseFormat: plan.resolvedDenseFormat,
 				lmHeadFormat: plan.resolvedLmHeadFormat,
 				moeFormat: plan.resolvedMoeFormat,
+				...(plan.resolvedMixedQ3Layers ? { mixedQ3Layers: [...plan.resolvedMixedQ3Layers] } : {}),
 				embedPlacement: plan.resolvedEmbedPlacement,
 				kvFormat: plan.resolvedKvFormat,
 				fusedAttnProjections: fuseAttnProjections,
+				...(compactQ25 === "c19" ? { q25Compact19: true } : {}),
+				...(resolvedQ25Compact20 ? { q25Compact20: true } : {}),
+				...(opts.startupUploadBytesPerSec !== undefined
+					? { startupUploadBytesPerSec: opts.startupUploadBytesPerSec }
+					: {}),
 			},
 			...(coreHydrateQuotaExceeded ? { coreHydrateQuotaExceeded: true } : {}),
 		};
 	} catch (err) {
 		// Abort any sibling workers immediately and wait for queued uploads & pacer writes to exit before destroying buffers.
+		startupLimiter?.disarm();
 		loadAbort.abort(err);
-		pagedCpuEmbed?.destroy();
-		progressiveCtrl?.stop();
-		boundedCtrl?.stop();
-		boundedBgFillHandle?.stop();
+		// A secondary cleanup failure must not mask the load error or skip later releases.
+		const cleanup = (release: () => void) => {
+			try {
+				release();
+			} catch {
+				// Continue releasing the remaining resources.
+			}
+		};
+		cleanup(() => pagedCpuEmbed?.destroy());
+		cleanup(() => progressiveCtrl?.stop());
+		cleanup(() => boundedCtrl?.stop());
+		cleanup(() => boundedBgFillHandle?.stop());
 		boundedBgFillHandle = null;
 		await uploads.settle();
 		await pacer.settle();
-		for (const b of preQuantOwned) b.destroy();
-		for (const b of bankBuffers) b.destroy();
+		cleanup(destroyInitCompactRepacker);
+		cleanup(destroyRuntimeCompactRepacker);
+		cleanup(closeBulkReader);
+		for (const b of preQuantOwned) cleanup(() => b.destroy());
+		for (const b of bankBuffers) cleanup(() => b.destroy());
 		throw err;
 	}
 }

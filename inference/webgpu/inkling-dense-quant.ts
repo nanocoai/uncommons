@@ -289,8 +289,8 @@ ${quantizerBody("Q4Meta")} sh_q[tid] = u32(floor(norm * 15.0 + 0.5));
  }
 }`;
 // 2. Coalesced Row-Sliced Q8_G64 & Q6_G64 MatVec WGSL (subgroup + workgroup)
-function makeEpilogueWrite(epilogue: Bf16Epilogue, rIdx: number, valExpr: string): string {
- const outIdx = `p.outOffset + r${rIdx}`;
+function makeEpilogueWrite(epilogue: Bf16Epilogue, rIdx: number, valExpr: string, outBase = "p.outOffset"): string {
+ const outIdx = `${outBase} + r${rIdx}`;
  if (epilogue === "add") {
   return `if (r${rIdx} < p.rows) { Y[${outIdx}] = Y[${outIdx}] + ${valExpr}; }`;
  }
@@ -306,6 +306,8 @@ function makeSubgroupOrWgReduce(
  epilogue: Bf16Epilogue,
  rowsPerSg: DenseQuantRowsPerSubgroup,
  useSubgroups: boolean,
+ acc = "acc",
+ outBase = "p.outOffset",
 ): { wgDecl: string; reduceCode: string } {
  const idxs = rowsPerSg === 2 ? [0, 1] : [0, 1, 2, 3];
  const workgroup = {
@@ -313,13 +315,13 @@ function makeSubgroupOrWgReduce(
   reduceCode: ` let sb = sg * 32u;
 ${idxs
  .map(
-  (i) => ` wgRed[sb + lane] = acc${i};
+  (i) => ` wgRed[sb + lane] = ${acc}${i};
  workgroupBarrier();
  if (lane < 16u) { wgRed[sb + lane] += wgRed[sb + lane + 16u]; } workgroupBarrier();
  if (lane < 8u) { wgRed[sb + lane] += wgRed[sb + lane + 8u]; } workgroupBarrier();
  if (lane < 4u) { wgRed[sb + lane] += wgRed[sb + lane + 4u]; } workgroupBarrier();
  if (lane < 2u) { wgRed[sb + lane] += wgRed[sb + lane + 2u]; } workgroupBarrier();
- if (lane == 0u) { ${makeEpilogueWrite(epilogue, i, "wgRed[sb] + wgRed[sb + 1u]")} }
+ if (lane == 0u) { ${makeEpilogueWrite(epilogue, i, "wgRed[sb] + wgRed[sb + 1u]", outBase)} }
  workgroupBarrier();`,
  )
  .join("\n")}`,
@@ -327,8 +329,8 @@ ${idxs
  if (!useSubgroups) return workgroup;
  const subgroup = idxs
   .map(
-   (i) => ` let s${i} = subgroupAdd(acc${i});
- if (lane == 0u) { ${makeEpilogueWrite(epilogue, i, `s${i}`)} }`,
+   (i) => ` let s${i} = subgroupAdd(${acc}${i});
+ if (lane == 0u) { ${makeEpilogueWrite(epilogue, i, `s${i}`, outBase)} }`,
   )
   .join("\n");
  return {
@@ -604,6 +606,428 @@ ${loopBody}
 ${reduceCode}
 }`;
 }
+/**
+ * Most input rows one `q4MatvecRowsWGSL` dispatch takes. Each thread keeps inputs x rowsPerSg accumulators. On
+ * Apple GPUs (rowsPerSg 4) 3 or more inputs spill registers: one 200k x 2304 head pass took 2.3 ms for 1 row,
+ * 3.5 ms for 2, 6.9 ms for 3 and 13.3 ms for 4 on a 16 GB M2 Pro (#23445). Callers split longer batches into
+ * passes of at most 2 rows.
+ */
+export const Q4_MATVEC_MAX_INPUTS = 2;
+/** Uniform params for one `q4MatvecRowsWGSL` pass: its input rows start at row `inputOffset` of X. */
+export function q4MatvecRowsParams(
+ rows: number,
+ cols: number,
+ opts: { rowOffset?: number; outOffset?: number; softcap?: number; inputOffset?: number } = {},
+): ArrayBuffer {
+ const { inputOffset = 0, ...base } = opts;
+ const ab = denseQuantMatvecParams(rows, cols, base);
+ u32(inputOffset, "input offset");
+ if ((inputOffset + Q4_MATVEC_MAX_INPUTS) * (cols / 4) > 0x100000000) throw new RangeError("Input span exceeds u32");
+ if ((base.outOffset ?? 0) + Q4_MATVEC_MAX_INPUTS * rows > 0x100000000) throw new RangeError("Output span exceeds u32");
+ new Uint32Array(ab, 20, 1)[0] = inputOffset;
+ return ab;
+}
+/**
+ * Q4_G64 matvec over `inputs` input rows in one pass, reading each weight once. The pass reads X rows
+ * `p.inputOffset ..< p.inputOffset + inputs` (X is [*, cols]) and writes Y as [inputs, rows] from `p.outOffset`.
+ * Every output row uses the same arithmetic as `q4MatvecWGSL`, so results should match it bit for bit.
+ * Params come from `q4MatvecRowsParams`; the fused multi-input split is not supported.
+ */
+export function q4MatvecRowsWGSL(
+ epilogue: Bf16Epilogue,
+ useSubgroups: boolean,
+ rowsPerSg: DenseQuantRowsPerSubgroup,
+ inputs: number,
+): string {
+ if (!Number.isInteger(inputs) || inputs < 1 || inputs > Q4_MATVEC_MAX_INPUTS) {
+  throw new RangeError(`inputs must be an integer in 1..${Q4_MATVEC_MAX_INPUTS}`);
+ }
+ denseQuantRowsPerWorkgroup(rowsPerSg);
+ const sgHeader = useSubgroups ? DENSE_QUANT_SG_HEADER : "";
+ const mainEntry = denseQuantMainEntry(useSubgroups);
+ const rowsPerWg = DENSE_QUANT_SUBGROUPS * rowsPerSg;
+ const idxs = rowsPerSg === 2 ? [0, 1] : [0, 1, 2, 3];
+ const ts = Array.from({ length: inputs }, (_, t) => t);
+ const rowDecls = idxs.map((i) => ` let r${i} = rowBase + ${i}u;`).join("\n");
+ const wrDecls = idxs.map((i) => ` let wr${i} = p.rowOffset + min(r${i}, maxLocal);`).join("\n");
+ const baseDecls = idxs
+  .map((i) => ` let c${i} = wr${i} * chunksPerRow;\n let m${i} = wr${i} * groupsPerRow;`)
+  .join("\n");
+ const accDecls = ts.map((t) => idxs.map((i) => ` var acc${t}_${i} = 0.0;`).join("\n")).join("\n");
+ const weightLoads = idxs
+  .map((i) => `  let w${i} = Q4Lo4[c${i} + idx];\n  let sb${i} = unpack2x16float(Q4Meta[m${i} + grp]);`)
+  .join("\n");
+ const perInput = ts
+  .map(
+   (t) => `  {
+   let xb = (p.inputOffset + ${t}u) * cols4 + (idx << 2u);
+   let x0 = X[xb];
+   let x1 = X[xb + 1u];
+   let x2 = X[xb + 2u];
+   let x3 = X[xb + 3u];
+   let xsum = dot((x0 + x1) + (x2 + x3), vec4<f32>(1.0));
+${idxs.map((i) => `   acc${t}_${i} += (sb${i}.x * SCALE15) * q4Dot16(w${i}, x0, x1, x2, x3) + sb${i}.y * xsum;`).join("\n")}
+  }`,
+  )
+  .join("\n");
+ const reduces = ts
+  .map((t) => {
+   const { reduceCode } = makeSubgroupOrWgReduce(epilogue, rowsPerSg, useSubgroups, `acc${t}_`, `p.outOffset + ${t}u * p.rows`);
+   return ` {\n${reduceCode}\n }`;
+  })
+  .join("\n");
+ const { wgDecl } = makeSubgroupOrWgReduce(epilogue, rowsPerSg, useSubgroups);
+ return /* wgsl */ `${sgHeader}const SCALE15: f32 = 17.0; // 255.0 / 15.0 (undoes unpack4x8unorm / 255)
+struct MatvecParams {
+ rows: u32, cols: u32, rowOffset: u32, outOffset: u32,
+ softcap: f32, inputOffset: u32, _pad0: u32, _pad1: u32,
+}
+@group(0) @binding(0) var<uniform> p: MatvecParams;
+@group(0) @binding(1) var<storage, read> Q4Lo4: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> Q4Meta: array<u32>;
+@group(0) @binding(3) var<storage, read> X: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> Y: array<f32>;
+${wgDecl}
+fn q4Dot16(lo: vec2<u32>, x0: vec4<f32>, x1: vec4<f32>, x2: vec4<f32>, x3: vec4<f32>) -> f32 {
+ let b0 = lo.x & 0x0f0f0f0fu;
+ let b1 = (lo.x >> 4u) & 0x0f0f0f0fu;
+ let b2 = lo.y & 0x0f0f0f0fu;
+ let b3 = (lo.y >> 4u) & 0x0f0f0f0fu;
+ return dot(unpack4x8unorm(b0), x0)
+  + dot(unpack4x8unorm(b1), x1)
+  + dot(unpack4x8unorm(b2), x2)
+  + dot(unpack4x8unorm(b3), x3);
+}
+@compute @workgroup_size(32, 4, 1)
+${mainEntry}
+ let rowBase = wg.x * ${rowsPerWg}u + sg * ${rowsPerSg}u;
+${rowDecls}
+ let maxLocal = p.rows - 1u;
+${wrDecls}
+ let chunksPerRow = p.cols >> 4u; // 16 weights per vec2<u32> lo4
+ let groupsPerRow = p.cols >> 6u; // 64 weights per group
+ let cols4 = p.cols >> 2u;
+${baseDecls}
+${accDecls}
+ for (var idx = lane; idx < chunksPerRow; idx += 32u) {
+  let grp = idx >> 2u;
+${weightLoads}
+${perInput}
+ }
+${reduces}
+}`;
+}
+/** Most input rows one `q4MatvecRowsShXWGSL` dispatch takes (single weight pass for up to 8 rows). */
+export const Q4_MATVEC_SHX_MAX_INPUTS = 8;
+/** Output rows computed per workgroup by `q4MatvecRowsShXWGSL` (`L=2` wg256, `G=2` for f16 / `G=1` for f32; 128 rows/WG). */
+export const Q4_MATVEC_SHX_ROWS_PER_WG = 128;
+/** Dispatch workgroupsX for `q4MatvecRowsShXWGSL` (128 output rows per workgroup). */
+export function q4MatvecRowsShXWorkgroups(rows: number): number {
+ u32(rows, "rows", 1);
+ const groups = Math.ceil(rows / Q4_MATVEC_SHX_ROWS_PER_WG);
+ if (groups > 65535) throw new RangeError("Matvec dispatch exceeds WebGPU grid limits");
+ return groups;
+}
+/** Uniform params for one `q4MatvecRowsShXWGSL` pass: shares the 32-byte `q4MatvecRowsParams` layout. */
+export function q4MatvecRowsShXParams(
+ rows: number,
+ cols: number,
+ opts: { rowOffset?: number; outOffset?: number; softcap?: number; inputOffset?: number; inputs?: number } = {},
+): ArrayBuffer {
+ const { inputOffset = 0, inputs = Q4_MATVEC_SHX_MAX_INPUTS, ...base } = opts;
+ if (!Number.isInteger(inputs) || inputs < 1 || inputs > Q4_MATVEC_SHX_MAX_INPUTS) {
+  throw new RangeError(`inputs must be an integer in 1..${Q4_MATVEC_SHX_MAX_INPUTS}`);
+ }
+ const ab = denseQuantMatvecParams(rows, cols, base);
+ u32(inputOffset, "input offset");
+ if ((inputOffset + inputs) * (cols / 4) > 0x100000000) throw new RangeError("Input span exceeds u32");
+ if ((base.outOffset ?? 0) + inputs * rows > 0x100000000) throw new RangeError("Output span exceeds u32");
+ new Uint32Array(ab, 20, 1)[0] = inputOffset;
+ return ab;
+}
+/**
+ * Shared-X multi-row Q4_G64 matvec (128 output rows/WG, 1..8 input rows in one weight pass).
+ * Loads 1..8 input rows into workgroup SRAM, unpacks each Q4 weight group once, and amortizes
+ * shared-X loads across 128 output rows (`L=2`, `WG=256`) for cold-DRAM vocabulary unembed.
+ * When `useF16` is true, uses `G=2` groups/barrier (128 cols/barrier, 1-wave `shX` load
+ * `inputs * 32 <= 256`, 3.06 KiB smem) and exact 0-ULP IEEE-754 f16 bitcast nibble unpack
+ * (`bitcast<vec2<f16>>(((w<<1)&0x001e001e)|0x44004400) - 4.05859375h = (q - 7.5)/128`,
+ * max 16-term half-group sum <= 61,410 < 65,504 for clamped `|x| <= 65504`, overflow-free);
+ * `useF16=false` stays pure FP32 (`L=2`, `G=1`, `@workgroup_size(256, 1, 1)`).
+ * Includes a portable WGSL §15.5 workgroup reduction fallback whenever runtime subgroups are non-uniform or < 16 lanes.
+ * Dispatch: `(q4MatvecRowsShXWorkgroups(rows), 1, 1)` with `q4MatvecRowsShXParams`.
+ */
+export function q4MatvecRowsShXWGSL(
+ epilogue: Bf16Epilogue,
+ useSubgroups: boolean,
+ useF16: boolean,
+ inputs: number,
+): string {
+ if (!Number.isInteger(inputs) || inputs < 1 || inputs > Q4_MATVEC_SHX_MAX_INPUTS) {
+  throw new RangeError(`inputs must be an integer in 1..${Q4_MATVEC_SHX_MAX_INPUTS}`);
+ }
+ if (epilogue !== "none" && epilogue !== "add" && epilogue !== "softcap") {
+  throw new RangeError(`Unknown epilogue: ${String(epilogue)}`);
+ }
+ const ts = Array.from({ length: inputs }, (_, t) => t);
+ const writeVal = (t: number, valExpr: string) => {
+  const outIdx = `p.outOffset + ${t}u * p.rows + row`;
+  if (epilogue === "add") return `Y[${outIdx}] = Y[${outIdx}] + ${valExpr};`;
+  if (epilogue === "softcap") {
+   return `let v = ${valExpr}; let scDen = select(1.0, p.softcap, p.softcap > 0.0); Y[${outIdx}] = select(v, p.softcap * tanh(clamp(v / scDen, -20.0, 20.0)), p.softcap > 0.0);`;
+  }
+  return `Y[${outIdx}] = ${valExpr};`;
+ };
+ const lanes = 2;
+ const laneShift = 1;
+ const wgSize = lanes * Q4_MATVEC_SHX_ROWS_PER_WG; // 256
+ if (useF16) {
+  const G = 2;
+  const header = `enable f16;\n${useSubgroups ? DENSE_QUANT_SG_HEADER : ""}`;
+  const mainParams = useSubgroups
+   ? "@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(subgroup_invocation_id) sgLane: u32, @builtin(subgroup_id) sgId: u32, @builtin(subgroup_size) sgSize: u32, @builtin(num_subgroups) sgCount: u32"
+   : "@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>";
+  const xSumWgFallback = `   shRed[tid] = xSumPart;
+   workgroupBarrier();
+   if (loadK16 < 8u) { shRed[tid] += shRed[tid + 8u]; }
+   workgroupBarrier();
+   if (loadK16 < 4u) { shRed[tid] += shRed[tid + 4u]; }
+   workgroupBarrier();
+   if (loadK16 < 2u) { shRed[tid] += shRed[tid + 2u]; }
+   workgroupBarrier();
+   if (loadB < ${inputs}u && loadK16 == 0u) { shXSum[tid >> 4u] = shRed[tid] + shRed[tid + 1u]; }
+   workgroupBarrier();`;
+  const xSumSgStage = `   xSumPart += subgroupShuffleXor(xSumPart, 8u);
+   xSumPart += subgroupShuffleXor(xSumPart, 4u);
+   xSumPart += subgroupShuffleXor(xSumPart, 2u);
+   xSumPart += subgroupShuffleXor(xSumPart, 1u);
+   if (loadB < ${inputs}u && loadK16 == 0u) { shXSum[tid >> 4u] = xSumPart; }
+   workgroupBarrier();`;
+  const unpackHalf = (gi: number, sOff: number) => `   {
+    let w = Q4Lo4[wb + ${sOff}u];
+    let p0a = bitcast<vec2<f16>>(((w.x << 1u) & 0x001e001eu) | 0x44004400u) - cBias2;
+    let p0b = bitcast<vec2<f16>>(((w.x >> 7u) & 0x001e001eu) | 0x44004400u) - cBias2;
+    let u0 = vec4<f16>(p0a.x, p0b.x, p0a.y, p0b.y);
+    let p1a = bitcast<vec2<f16>>(((w.x >> 3u) & 0x001e001eu) | 0x44004400u) - cBias2;
+    let p1b = bitcast<vec2<f16>>(((w.x >> 11u) & 0x001e001eu) | 0x44004400u) - cBias2;
+    let u1 = vec4<f16>(p1a.x, p1b.x, p1a.y, p1b.y);
+    let p2a = bitcast<vec2<f16>>(((w.y << 1u) & 0x001e001eu) | 0x44004400u) - cBias2;
+    let p2b = bitcast<vec2<f16>>(((w.y >> 7u) & 0x001e001eu) | 0x44004400u) - cBias2;
+    let u2 = vec4<f16>(p2a.x, p2b.x, p2a.y, p2b.y);
+    let p3a = bitcast<vec2<f16>>(((w.y >> 3u) & 0x001e001eu) | 0x44004400u) - cBias2;
+    let p3b = bitcast<vec2<f16>>(((w.y >> 11u) & 0x001e001eu) | 0x44004400u) - cBias2;
+    let u3 = vec4<f16>(p3a.x, p3b.x, p3a.y, p3b.y);
+${ts.map((t) => `    { let xb = ${t * G * 16 + gi * 16 + sOff * 4}u + lane4; let d0 = dot(u0, shX[xb]) + dot(u1, shX[xb + 1u]); let d1 = dot(u2, shX[xb + 2u]) + dot(u3, shX[xb + 3u]); acc${t} += sc * f32(d0 + d1); }`).join("\n")}
+   }`;
+  const emitGroupStep = (gi: number) => {
+   const gExpr = gi === 0 ? "g0" : "g0 + 1u";
+   const body = `   let g = ${gExpr};
+   let sb = unpack2x16float(Q4Meta[mRowBase + g]);
+   let sc = sb.x * (128.0 / 15.0);
+   let mid = sb.y + sb.x * 0.5;
+   let wb = wRowBase + g * 4u + lane;
+${unpackHalf(gi, 0)}
+${unpackHalf(gi, 2)}
+   if (lane == 0u) {
+${ts.map((t) => `    acc${t} += mid * shXSum[${t * G + gi}u];`).join("\n")}
+   }`;
+   return gi === 0 ? `  {\n${body}\n  }` : `  if (g0 + 1u < groupsPerRow) {\n${body}\n  }`;
+  };
+  const accDecls = ts.map((t) => ` var acc${t} = 0.0;`).join("\n");
+  const dotStage = `${emitGroupStep(0)}\n${emitGroupStep(1)}`;
+  const emitStoreStage = (fastSgPath: boolean) =>
+   ts
+    .map((t) => {
+     if (fastSgPath) {
+      return ` {
+  let s = acc${t} + subgroupShuffleXor(acc${t}, 1u);
+  if (lane == 0u && valid) { ${writeVal(t, "s")} }
+ }`;
+     }
+     return ` {
+  shRed[tid] = acc${t};
+  workgroupBarrier();
+  if (lane == 0u && valid) {
+   let s = shRed[tid] + shRed[tid + 1u];
+   ${writeVal(t, "s")}
+  }
+  workgroupBarrier();
+ }`;
+    })
+    .join("\n");
+  const emitBranch = (fastSgPath: boolean) => ` let tid = ${fastSgPath ? "sgId * sgSize + sgLane" : "lid.x"};
+ let lane = tid & 1u;
+ let lane4 = lane * 4u;
+ let rowInWg = tid >> ${laneShift}u;
+ let loadB = tid >> 5u;
+ let loadK = tid & 31u;
+ let loadK16 = tid & 15u;
+ let row = wg.x * ${Q4_MATVEC_SHX_ROWS_PER_WG}u + rowInWg;
+ let valid = row < p.rows;
+ let rc = p.rowOffset + min(row, p.rows - 1u);
+ let mRowBase = rc * groupsPerRow;
+ let wRowBase = rc * (groupsPerRow * 4u);
+${accDecls}
+ for (var g0 = 0u; g0 < groupsPerRow; g0 += ${G}u) {
+  var xSumPart = 0.0;
+  if (loadB < ${inputs}u) {
+   let colV = g0 * 16u + loadK;
+   var xc = vec4<f32>(0.0);
+   if (colV < cols4) {
+    xc = clamp(X[(p.inputOffset + loadB) * cols4 + colV], vec4<f32>(-65504.0), vec4<f32>(65504.0));
+   }
+   shX[tid] = vec4<f16>(xc);
+   xSumPart = (xc.x + xc.y) + (xc.z + xc.w);
+  }
+${fastSgPath ? xSumSgStage : xSumWgFallback}
+${dotStage}
+  workgroupBarrier();
+ }
+${emitStoreStage(fastSgPath)}`;
+  const body = useSubgroups
+   ? ` let fullSg = sgSize >= 16u && (sgSize & (sgSize - 1u)) == 0u && sgSize * sgCount == ${wgSize}u;
+ if (fullSg) {
+${emitBranch(true)}
+ } else {
+${emitBranch(false)}
+ }`
+   : emitBranch(false);
+  return /* wgsl */ `${header}struct MatvecParams {
+ rows: u32, cols: u32, rowOffset: u32, outOffset: u32,
+ softcap: f32, inputOffset: u32, _pad0: u32, _pad1: u32,
+}
+@group(0) @binding(0) var<uniform> p: MatvecParams;
+@group(0) @binding(1) var<storage, read> Q4Lo4: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> Q4Meta: array<u32>;
+@group(0) @binding(3) var<storage, read> X: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> Y: array<f32>;
+var<workgroup> shX: array<vec4<f16>, ${inputs * G * 16}>;
+var<workgroup> shXSum: array<f32, ${inputs * G}>;
+var<workgroup> shRed: array<f32, ${wgSize}>;
+@compute @workgroup_size(${wgSize}, 1, 1)
+fn main(${mainParams}) {
+ if (p.rows == 0u || p.cols == 0u) { return; }
+ let groupsPerRow = p.cols >> 6u;
+ let cols4 = p.cols >> 2u;
+ let cBias2 = vec2<f16>(4.05859375h);
+${body}
+}`;
+ }
+ const shType = "vec4<f32>";
+ const header = useSubgroups ? DENSE_QUANT_SG_HEADER : "";
+ const mainParams = useSubgroups
+  ? "@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(subgroup_invocation_id) sgLane: u32, @builtin(subgroup_id) sgId: u32, @builtin(subgroup_size) sgSize: u32, @builtin(num_subgroups) sgCount: u32"
+  : "@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>";
+ const tidSetup = useSubgroups
+  ? ` let fullSg = sgSize >= 16u && (sgSize & (sgSize - 1u)) == 0u && sgSize * sgCount == ${wgSize}u;
+ let tid = select(lid.x, sgId * sgSize + sgLane, fullSg);`
+  : ` let tid = lid.x;`;
+ const loadX = `  var xSumPart = 0.0;
+  if (loadB < ${inputs}u) {
+   let xv = X[(p.inputOffset + loadB) * cols4 + g * 16u + loadK];
+   shX[tid] = xv;
+   xSumPart = (xv.x + xv.y) + (xv.z + xv.w);
+  }`;
+ const xSumWgFallback = `   shRed[tid] = xSumPart;
+   workgroupBarrier();
+   if (loadK < 8u) { shRed[tid] += shRed[tid + 8u]; }
+   workgroupBarrier();
+   if (loadK < 4u) { shRed[tid] += shRed[tid + 4u]; }
+   workgroupBarrier();
+   if (loadK < 2u) { shRed[tid] += shRed[tid + 2u]; }
+   workgroupBarrier();
+   if (loadB < ${inputs}u && loadK == 0u) { shXSum[loadB] = shRed[tid] + shRed[tid + 1u]; }
+   workgroupBarrier();`;
+ const xSumStage = useSubgroups
+  ? `  if (fullSg) {
+   xSumPart += subgroupShuffleXor(xSumPart, 8u);
+   xSumPart += subgroupShuffleXor(xSumPart, 4u);
+   xSumPart += subgroupShuffleXor(xSumPart, 2u);
+   xSumPart += subgroupShuffleXor(xSumPart, 1u);
+   if (loadB < ${inputs}u && loadK == 0u) { shXSum[loadB] = xSumPart; }
+   workgroupBarrier();
+  } else {
+${xSumWgFallback}
+  }`
+  : xSumWgFallback;
+ const f32Half = (sOff: number) => `  {
+   let w = Q4Lo4[wRowBase + g * 4u + lane + ${sOff}u];
+   let u0 = unpack4x8unorm(w.x & 0x0f0f0f0fu);
+   let u1 = unpack4x8unorm((w.x >> 4u) & 0x0f0f0f0fu);
+   let u2 = unpack4x8unorm(w.y & 0x0f0f0f0fu);
+   let u3 = unpack4x8unorm((w.y >> 4u) & 0x0f0f0f0fu);
+   let xk = lane * 4u + ${sOff * 4}u;
+${ts.map((t) => `   { let xb = ${t * 16}u + xk; acc${t} += sc * (dot(u0, shX[xb]) + dot(u1, shX[xb + 1u]) + dot(u2, shX[xb + 2u]) + dot(u3, shX[xb + 3u])); }`).join("\n")}
+  }`;
+ const dotBody = `  let sb = unpack2x16float(Q4Meta[mRowBase + g]);
+  let sc = sb.x * 17.0;
+${f32Half(0)}
+${f32Half(2)}
+  if (lane == 0u) {
+${ts.map((t) => `   acc${t} += sb.y * shXSum[${t}u];`).join("\n")}
+  }`;
+ const storeStage = ts
+  .map((t) => {
+   const wgPart = epilogue === "add"
+    ? `  shRed[tid] = acc${t};
+  workgroupBarrier();
+  if (lane == 0u) { shRed[tid] += shRed[tid + 1u]; }
+  workgroupBarrier();
+  if (lane == 0u && valid) { ${writeVal(t, "shRed[tid]")} }
+  workgroupBarrier();`
+    : `  shRed[tid] = acc${t};
+  workgroupBarrier();
+  if (lane == 0u && valid) { ${writeVal(t, "shRed[tid] + shRed[tid + 1u]")} }
+  workgroupBarrier();`;
+   if (!useSubgroups) return ` {
+${wgPart}
+ }`;
+   return ` if (fullSg) {
+  let s = acc${t} + subgroupShuffleXor(acc${t}, 1u);
+  if (lane == 0u && valid) { ${writeVal(t, "s")} }
+ } else {
+${wgPart}
+ }`;
+  })
+  .join("\n");
+ return /* wgsl */ `${header}struct MatvecParams {
+ rows: u32, cols: u32, rowOffset: u32, outOffset: u32,
+ softcap: f32, inputOffset: u32, _pad0: u32, _pad1: u32,
+}
+@group(0) @binding(0) var<uniform> p: MatvecParams;
+@group(0) @binding(1) var<storage, read> Q4Lo4: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> Q4Meta: array<u32>;
+@group(0) @binding(3) var<storage, read> X: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> Y: array<f32>;
+var<workgroup> shX: array<${shType}, 128>;
+var<workgroup> shXSum: array<f32, ${inputs}>;
+var<workgroup> shRed: array<f32, ${wgSize}>;
+@compute @workgroup_size(${wgSize}, 1, 1)
+fn main(${mainParams}) {
+ if (p.rows == 0u || p.cols == 0u) { return; }
+${tidSetup}
+ let lane = tid & 1u;
+ let rowInWg = tid >> ${laneShift}u;
+ let loadB = tid >> 4u;
+ let loadK = tid & 15u;
+ let row = wg.x * ${Q4_MATVEC_SHX_ROWS_PER_WG}u + rowInWg;
+ let valid = row < p.rows;
+ let rc = p.rowOffset + min(row, p.rows - 1u);
+ let groupsPerRow = p.cols >> 6u;
+ let cols4 = p.cols >> 2u;
+ let mRowBase = rc * groupsPerRow;
+ let wRowBase = rc * (groupsPerRow * 4u);
+
+${ts.map((t) => ` var acc${t} = 0.0;`).join("\n")}
+ for (var g = 0u; g < groupsPerRow; g++) {
+${loadX}
+${xSumStage}
+${dotBody}
+  workgroupBarrier();
+ }
+${storeStage}
+}`;
+}
 export interface InklingDenseQuantPipelines {
  reduce: "subgroup" | "workgroup";
  rowsPerSubgroup: DenseQuantRowsPerSubgroup;
@@ -623,6 +1047,12 @@ export interface InklingDenseQuantPipelines {
  q4Matvec: GPUComputePipeline;
  q4MatvecAdd: GPUComputePipeline;
  q4MatvecSoftcap: GPUComputePipeline;
+ /** Softcap `q4MatvecRowsWGSL` for `inputs` rows (1..Q4_MATVEC_MAX_INPUTS), compiled on first call per count. */
+ q4MatvecRowsSoftcap(inputs: number): GPUComputePipeline;
+ /** Active precision of `q4MatvecRowsShXSoftcap`: `"f16"` when `shader-f16` is enabled (unless forced to f32), else `"f32"`. */
+ q4RowsShXMode: "f16" | "f32";
+ /** Softcap shared-X `q4MatvecRowsShXWGSL` for `inputs` rows (1..Q4_MATVEC_SHX_MAX_INPUTS), compiled lazily per count. */
+ q4MatvecRowsShXSoftcap(inputs: number): GPUComputePipeline;
 }
 export function createInklingDenseQuantPipelines(
  device: GPUDevice,
@@ -633,6 +1063,8 @@ export function createInklingDenseQuantPipelines(
   q6RowsPerSubgroup?: DenseQuantRowsPerSubgroup;
   q4RowsPerSubgroup?: DenseQuantRowsPerSubgroup;
   q8Load?: DenseQuantLoad;
+  /** Force the pure-FP32 `q4MatvecRowsShXWGSL` path even when `shader-f16` is supported (default false). */
+  forceF32ShX?: boolean;
   /** Defer per-pipeline shader compilation until first property access (default false). */
   lazy?: boolean;
  } = {},
@@ -660,6 +1092,11 @@ export function createInklingDenseQuantPipelines(
    layout: "auto",
    compute: { module: device.createShaderModule({ label, code }), entryPoint: "main" },
   });
+ const shXUseSubgroups =
+  !opts.forceWorkgroup &&
+  device.features.has("subgroups") &&
+  (globalThis.navigator?.gpu?.wgslLanguageFeatures?.has("subgroup_id") ?? false);
+ const q4RowsShXMode: "f16" | "f32" = !opts.forceF32ShX && device.features.has("shader-f16") ? "f16" : "f32";
  const out = {
   reduce: useSubgroups ? "subgroup" : "workgroup",
   rowsPerSubgroup: q6Rows,
@@ -667,6 +1104,7 @@ export function createInklingDenseQuantPipelines(
   q6RowsPerSubgroup: q6Rows,
   q4RowsPerSubgroup: q4Rows,
   q8Load,
+  q4RowsShXMode,
  } as InklingDenseQuantPipelines;
  const lazy = opts.lazy === true;
  const bind = (key: keyof InklingDenseQuantPipelines, create: () => GPUComputePipeline) => {
@@ -698,6 +1136,27 @@ export function createInklingDenseQuantPipelines(
  bind("q4Matvec", () => make(`q4_g64_matvec_r${q4Rows}`, q4MatvecWGSL("none", useSubgroups, q4Rows)));
  bind("q4MatvecAdd", () => make(`q4_g64_matvec_add_r${q4Rows}`, q4MatvecWGSL("add", useSubgroups, q4Rows)));
  bind("q4MatvecSoftcap", () => make(`q4_g64_matvec_softcap_r${q4Rows}`, q4MatvecWGSL("softcap", useSubgroups, q4Rows)));
+ const rowsSoftcap = new Map<number, GPUComputePipeline>();
+ out.q4MatvecRowsSoftcap = (inputs: number) => {
+  let pipe = rowsSoftcap.get(inputs);
+  if (!pipe) {
+   pipe = make(`q4_g64_matvec_rows${inputs}_softcap_r${q4Rows}`, q4MatvecRowsWGSL("softcap", useSubgroups, q4Rows, inputs));
+   rowsSoftcap.set(inputs, pipe);
+  }
+  return pipe;
+ };
+ const rowsShXSoftcap = new Map<number, GPUComputePipeline>();
+ out.q4MatvecRowsShXSoftcap = (inputs: number) => {
+  let pipe = rowsShXSoftcap.get(inputs);
+  if (!pipe) {
+   pipe = make(
+    `q4_g64_matvec_rows${inputs}_shx_${q4RowsShXMode}_softcap`,
+    q4MatvecRowsShXWGSL("softcap", shXUseSubgroups, q4RowsShXMode === "f16", inputs),
+   );
+   rowsShXSoftcap.set(inputs, pipe);
+  }
+  return pipe;
+ };
  return out;
 }
 // 3. Exact Bit-Matching CPU References (Quantize + Dequantize + Row-Sliced MatVec)

@@ -25,9 +25,57 @@ export interface InklingKvStorage {
 	list(): Promise<string[]>;
 	read(name: string, start?: number, end?: number): Promise<Uint8Array | undefined>;
 	write(name: string, chunks: readonly Uint8Array[]): Promise<void>;
+	/**
+	 * Optional bulk writer for brand-new content-addressed block files not yet referenced by any manifest.
+	 * Must clean up partial orphan files it creates on failure; stores fall back to `write()` when omitted.
+	 */
+	writeBlocks?(items: readonly { name: string; chunks: readonly Uint8Array[] }[]): Promise<void>;
 	remove(name: string): Promise<void>;
 	/** Serialize model-level admission across cooperating store instances. */
 	withAdmission?<T>(modelKey: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T>;
+}
+
+export interface InklingKvRemoteResolveEvent {
+	readonly kind: "hit" | "miss" | "error";
+	readonly modelKey: string;
+	readonly entryName: string;
+	readonly tokens: number;
+	readonly bytes?: number;
+	readonly url?: string;
+	readonly error?: string;
+	readonly elapsedMs: number;
+}
+
+export interface InklingKvRemoteResolver {
+	/** Ordered query-free base URLs hosting immutable content-addressed `<40hex>.ikvp` entries for this modelKey. */
+	readonly baseUrls: readonly string[];
+	readonly fetch?: typeof fetch;
+	readonly rangeConcurrency?: number;
+	readonly rangeMinBytes?: number;
+	/** Abort an HTTP request with no progress for this long. Default 30,000 ms. */
+	readonly stallTimeoutMs?: number;
+	/** Timeout for fast existence `HEAD` probes in ms. Default 8,000 ms. */
+	readonly headTimeoutMs?: number;
+	/** Negative-lookup (404) memoization TTL in ms so ad-hoc prompts never spam CDN. Default 300,000 ms (5 min). */
+	readonly missTtlMs?: number;
+	readonly onEvent?: (event: InklingKvRemoteResolveEvent) => void;
+}
+
+export interface InklingKvRestoreOptions {
+	/** Candidate canonical Layer 1 prefix lengths (e.g. `preambleEnd`, `stableCutPos`) to probe remotely on local miss. */
+	readonly candidateLengths?: readonly number[];
+	/** Only replace live GPU KV when a stored or remote prefix strictly exceeds this token count. */
+	readonly minRestoreTokens?: number;
+	/** After a failed import clears the live prefix, allow shorter local saves without lowering the download threshold. */
+	readonly allowShorterAfterReset?: boolean;
+	/** Skip a second wait for incoming transfers when retrying with local backups. */
+	readonly skipIncomingWait?: boolean;
+	/** A rejected streamed upgrade left the entire live prefix usable. */
+	readonly onUnchangedAfterFailure?: (tokens: number) => void;
+	/** Reports whether the restored prefix came from local OPFS or an on-demand remote CDN fetch. */
+	readonly onSource?: (source: "opfs" | "cdn_fetched", meta: { tokens: number; entryName: string; url?: string }) => void;
+	/** Fires when an on-demand CDN prefix download begins (`true`) and settles (`false`). */
+	readonly onRemoteFetchState?: (fetching: boolean) => void;
 }
 
 export interface InklingKvPrefixStoreOptions {
@@ -41,6 +89,8 @@ export interface InklingKvPrefixStoreOptions {
 	minTokens?: number;
 	/** Fixed token block size for chained deduplicated global-KV blocks (multiple of 8; 0 disables v2 blocks). Default 64. */
 	blockTokens?: number;
+	/** Optional first-class on-demand content-addressed CDN resolver probed before cold prefill on local miss. */
+	remoteResolver?: InklingKvRemoteResolver;
 }
 
 interface StateShape {
@@ -226,14 +276,16 @@ const HASH_WORKER = `onmessage = async ({ data }) => {
 		return;
 	}
 	const { buf, lengths } = data;
-	const digests = new Array(lengths.length);
+	const jobs = new Array(lengths.length);
 	let off = 0;
 	for (let i = 0; i < lengths.length; i++) {
 		const len = lengths[i];
-		const digest = await crypto.subtle.digest("SHA-256", buf.subarray(off, off + len)).catch(() => null);
-		if (!digest) { postMessage([null, buf], [buf.buffer]); return; }
-		digests[i] = digest;
+		jobs[i] = crypto.subtle.digest("SHA-256", buf.subarray(off, off + len)).catch(() => null);
 		off += len;
+	}
+	const digests = await Promise.all(jobs);
+	for (let i = 0; i < digests.length; i++) {
+		if (!digests[i]) { postMessage([null, buf], [buf.buffer]); return; }
 	}
 	postMessage([digests, buf], [buf.buffer]);
 }`;
@@ -287,23 +339,56 @@ const inlinePieceHasher: PieceHasher = {
 			if (len > maxLen) maxLen = len;
 		}
 		const scratch = maxLen > 0 ? new Uint8Array(maxLen) : null;
-		const out = new Array<string>(items.length);
+		let allSingle = true;
 		for (let i = 0; i < items.length; i++) {
-			const chunks = items[i]!;
-			const len = sizes[i]!;
-			if (chunks.length === 1) {
-				out[i] = await sha256BufferHex(chunks[0]!);
-			} else if (len === 0 || !scratch) {
-				out[i] = await sha256BufferHex(new Uint8Array(0));
-			} else {
-				let off = 0;
-				for (const c of chunks) {
-					scratch.set(c, off);
-					off += c.byteLength;
-				}
-				out[i] = await sha256BufferHex(scratch.subarray(0, len));
-			}
+			if (items[i]!.length !== 1) { allSingle = false; break; }
 		}
+		if (allSingle) return Promise.all(items.map((chunks) => sha256BufferHex(chunks[0]!)));
+		const out = new Array<string>(items.length);
+		const lanes = maxLen > 0 ? Math.min(4, items.length, Math.max(1, Math.floor((4 << 20) / maxLen))) : 1;
+		if (lanes <= 1 || !scratch) {
+			for (let i = 0; i < items.length; i++) {
+				const chunks = items[i]!;
+				const len = sizes[i]!;
+				if (chunks.length === 1) {
+					out[i] = await sha256BufferHex(chunks[0]!);
+				} else if (len === 0 || !scratch) {
+					out[i] = await sha256BufferHex(new Uint8Array(0));
+				} else {
+					let off = 0;
+					for (const c of chunks) {
+						scratch.set(c, off);
+						off += c.byteLength;
+					}
+					out[i] = await sha256BufferHex(scratch.subarray(0, len));
+				}
+			}
+			return out;
+		}
+		const scratches = [scratch, ...Array.from({ length: lanes - 1 }, () => new Uint8Array(maxLen))];
+		let next = 0;
+		await Promise.all(
+			scratches.map(async (buf) => {
+				for (;;) {
+					const i = next++;
+					if (i >= items.length) return;
+					const chunks = items[i]!;
+					const len = sizes[i]!;
+					if (chunks.length === 1) {
+						out[i] = await sha256BufferHex(chunks[0]!);
+					} else if (len === 0) {
+						out[i] = await sha256BufferHex(new Uint8Array(0));
+					} else {
+						let off = 0;
+						for (const c of chunks) {
+							buf.set(c, off);
+							off += c.byteLength;
+						}
+						out[i] = await sha256BufferHex(buf.subarray(0, len));
+					}
+				}
+			}),
+		);
 		return out;
 	},
 };
@@ -316,54 +401,111 @@ const inlinePieceHasher: PieceHasher = {
 async function withPieceHash<T>(run: (hasher: PieceHasher) => Promise<T>): Promise<T> {
 	let piece = new Uint8Array(HASH_PIECE_BYTES);
 	let worker: Worker | null = null;
-	const url = URL.createObjectURL(new Blob([HASH_WORKER], { type: "text/javascript" }));
+	let url: string | null = null;
+	let closed = false;
+	let workerDead = false;
+	let rejectInFlight: ((err: Error) => void) | null = null;
 	let queue: Promise<void> = Promise.resolve();
 	const serialize = <R>(fn: () => Promise<R>): Promise<R> => {
 		const res = queue.then(fn, fn);
 		queue = res.then(() => {}, () => {});
 		return res;
 	};
-	const disableWorker = () => {
-		if (!worker) return;
-		worker.terminate();
+	const revokeUrl = () => {
+		if (!url) return;
+		const toRevoke = url;
+		url = null;
+		try {
+			URL.revokeObjectURL(toRevoke);
+		} catch {}
+	};
+	const disableWorker = (reallocatePiece = true) => {
+		workerDead = true;
+		const pending = rejectInFlight;
+		rejectInFlight = null;
+		const w = worker;
 		worker = null;
-		piece = new Uint8Array(HASH_PIECE_BYTES);
+		if (w) {
+			w.onmessage = null;
+			w.onerror = null;
+			w.onmessageerror = null;
+			try {
+				w.terminate();
+			} catch {}
+		}
+		if (pending) pending(new Error(closed ? "hash worker closed" : "hash worker failed"));
+		if (reallocatePiece && !closed && piece.buffer.byteLength < HASH_PIECE_BYTES) {
+			piece = new Uint8Array(HASH_PIECE_BYTES);
+		}
 	};
 	const hashPiece = (bytes: number): Promise<string> => {
+		if (closed) return Promise.reject(new Error("hash worker closed"));
 		const w = worker;
 		if (!w) return sha256BufferHex(piece.subarray(0, bytes));
+		if (workerDead) return Promise.reject(new Error("hash worker failed"));
 		return new Promise((resolve, reject) => {
-			w.onmessage = ({ data: [digest, back] }: MessageEvent<[ArrayBuffer | null, Uint8Array<ArrayBuffer>]>) => {
-				piece = new Uint8Array(back.buffer);
-				if (digest) resolve(hex(digest));
-				else reject(new Error("hash worker failed"));
+			rejectInFlight = reject;
+			w.onmessage = ({ data }: MessageEvent<unknown>) => {
+				rejectInFlight = null;
+				w.onmessage = null;
+				if (Array.isArray(data) && data[1] instanceof Uint8Array && data[1].buffer.byteLength >= HASH_PIECE_BYTES) {
+					piece = new Uint8Array(data[1].buffer as ArrayBuffer);
+					if (data[0] instanceof ArrayBuffer) {
+						resolve(hex(data[0]));
+						return;
+					}
+				}
+				reject(new Error("hash worker failed"));
 			};
-			w.onerror = () => reject(new Error("hash worker failed"));
-			w.onmessageerror = () => reject(new Error("hash worker failed"));
-			w.postMessage(piece.subarray(0, bytes), [piece.buffer]);
+			try {
+				w.postMessage(piece.subarray(0, bytes), [piece.buffer]);
+			} catch {
+				rejectInFlight = null;
+				w.onmessage = null;
+				reject(new Error("hash worker failed"));
+			}
 		});
 	};
 	const hashBatchBuf = async (bytes: number, lengths: Uint32Array): Promise<string[]> => {
+		if (closed) throw new Error("hash worker closed");
 		const w = worker;
 		if (!w) {
-			const out = new Array<string>(lengths.length);
+			const jobs = new Array<Promise<string>>(lengths.length);
 			let off = 0;
 			for (let i = 0; i < lengths.length; i++) {
 				const len = lengths[i]!;
-				out[i] = await sha256BufferHex(piece.subarray(off, off + len));
+				jobs[i] = sha256BufferHex(piece.subarray(off, off + len));
 				off += len;
 			}
-			return out;
+			return Promise.all(jobs);
 		}
+		if (workerDead) throw new Error("hash worker failed");
 		return new Promise((resolve, reject) => {
-			w.onmessage = ({ data: [digests, back] }: MessageEvent<[ArrayBuffer[] | null, Uint8Array<ArrayBuffer>]>) => {
-				piece = new Uint8Array(back.buffer);
-				if (digests && digests.length === lengths.length) resolve(digests.map(hex));
-				else reject(new Error("hash worker failed"));
+			rejectInFlight = reject;
+			w.onmessage = ({ data }: MessageEvent<unknown>) => {
+				rejectInFlight = null;
+				w.onmessage = null;
+				if (Array.isArray(data) && data[1] instanceof Uint8Array && data[1].buffer.byteLength >= HASH_PIECE_BYTES) {
+					piece = new Uint8Array(data[1].buffer as ArrayBuffer);
+					const digests = data[0];
+					if (
+						Array.isArray(digests) &&
+						digests.length === lengths.length &&
+						digests.every((d): d is ArrayBuffer => d instanceof ArrayBuffer)
+					) {
+						resolve(digests.map(hex));
+						return;
+					}
+				}
+				reject(new Error("hash worker failed"));
 			};
-			w.onerror = () => reject(new Error("hash worker failed"));
-			w.onmessageerror = () => reject(new Error("hash worker failed"));
-			w.postMessage({ buf: piece.subarray(0, bytes), lengths }, [piece.buffer]);
+			try {
+				w.postMessage({ buf: piece.subarray(0, bytes), lengths }, [piece.buffer]);
+			} catch {
+				rejectInFlight = null;
+				w.onmessage = null;
+				reject(new Error("hash worker failed"));
+			}
 		});
 	};
 	const hashSingleUnlocked: Hash = async (chunks) => {
@@ -371,6 +513,7 @@ async function withPieceHash<T>(run: (hasher: PieceHasher) => Promise<T>): Promi
 		let filled = 0;
 		for (const c of chunks) {
 			for (let off = 0; off < c.byteLength; ) {
+				if (closed) throw new Error("hash worker closed");
 				if (filled === HASH_PIECE_BYTES) {
 					hashes.push(await hashPiece(filled));
 					filled = 0;
@@ -385,18 +528,24 @@ async function withPieceHash<T>(run: (hasher: PieceHasher) => Promise<T>): Promi
 		return hashes.length === 1 ? hashes[0]! : sha256BufferHex(enc.encode(hashes.join("\n")));
 	};
 	const hashUnlocked: Hash = async (chunks) => {
+		if (closed) throw new Error("hash worker closed");
+		if (workerDead && worker) disableWorker();
 		try {
 			return await hashSingleUnlocked(chunks);
 		} catch (err) {
-			if (!worker) throw err;
+			if (closed || !worker) throw err;
 			disableWorker();
 			return hashSingleUnlocked(chunks);
 		}
 	};
 	const hashManyUnlocked = async (items: readonly (readonly Uint8Array[])[]): Promise<string[]> => {
+		if (closed) throw new Error("hash worker closed");
+		if (workerDead && worker) disableWorker();
 		const out = new Array<string>(items.length);
 		let batchStart = 0;
 		while (batchStart < items.length) {
+			if (closed) throw new Error("hash worker closed");
+			if (workerDead && worker) disableWorker();
 			let firstLen = 0;
 			for (const c of items[batchStart]!) firstLen += c.byteLength;
 			if (firstLen > HASH_PIECE_BYTES) {
@@ -423,7 +572,7 @@ async function withPieceHash<T>(run: (hasher: PieceHasher) => Promise<T>): Promi
 			try {
 				digests = await hashBatchBuf(filled, lenArr);
 			} catch (err) {
-				if (!worker) throw err;
+				if (closed || !worker) throw err;
 				disableWorker();
 				// Refill piece after worker loss and hash this batch inline.
 				let off = 0;
@@ -440,10 +589,36 @@ async function withPieceHash<T>(run: (hasher: PieceHasher) => Promise<T>): Promi
 		}
 		return out;
 	};
-	try {
-		if (typeof Worker !== "undefined") worker = new Worker(url);
-	} catch {
-		// Hash it here instead.
+	if (
+		typeof Worker === "function" &&
+		typeof Blob === "function" &&
+		typeof URL !== "undefined" &&
+		typeof URL.createObjectURL === "function"
+	) {
+		try {
+			url = URL.createObjectURL(new Blob([HASH_WORKER], { type: "text/javascript" }));
+			const w = new Worker(url);
+			w.onerror = (ev: Event) => {
+				ev?.preventDefault?.();
+				workerDead = true;
+				const pending = rejectInFlight;
+				rejectInFlight = null;
+				w.onmessage = null;
+				pending?.(new Error("hash worker failed"));
+			};
+			w.onmessageerror = () => {
+				workerDead = true;
+				const pending = rejectInFlight;
+				rejectInFlight = null;
+				w.onmessage = null;
+				pending?.(new Error("hash worker failed"));
+			};
+			worker = w;
+		} catch {
+			revokeUrl();
+			worker = null;
+			// Hash it here instead.
+		}
 	}
 	const hasher: PieceHasher = {
 		hash: (chunks) => serialize(() => hashUnlocked(chunks)),
@@ -452,8 +627,10 @@ async function withPieceHash<T>(run: (hasher: PieceHasher) => Promise<T>): Promi
 	try {
 		return await run(hasher);
 	} finally {
-		(worker as Worker | null)?.terminate();
-		URL.revokeObjectURL(url);
+		closed = true;
+		disableWorker(false);
+		piece = new Uint8Array(0);
+		revokeUrl();
 	}
 }
 
@@ -598,7 +775,17 @@ function rebuild(shape: StateShape, parts: Uint8Array[], cursor: { i: number }):
 }
 
 function totalPartBytes(shape: StateShape): number {
-	return shape.partLengths.reduce((s, n) => s + n, 0) + (shape.children ?? []).reduce((s, c) => s + totalPartBytes(c), 0);
+	let sum = 0;
+	for (const n of shape.partLengths) {
+		if (!Number.isSafeInteger(n) || n < 0 || sum > Number.MAX_SAFE_INTEGER - n) return Number.POSITIVE_INFINITY;
+		sum += n;
+	}
+	for (const c of shape.children ?? []) {
+		const child = totalPartBytes(c);
+		if (!Number.isSafeInteger(child) || sum > Number.MAX_SAFE_INTEGER - child) return Number.POSITIVE_INFINITY;
+		sum += child;
+	}
+	return sum;
 }
 
 function validShape(s: unknown, depth = 0): s is StateShape {
@@ -635,6 +822,7 @@ function validBlockedHeaderCommon(o: EntryHeaderV2 | EntryHeaderV3, modelTag: st
 		typeof o.modelKey !== "string" ||
 		!Number.isSafeInteger(o.tokens) ||
 		o.tokens < 1 ||
+		!Number.isSafeInteger(o.tokens * 4) ||
 		!Number.isSafeInteger(o.blockTokens) ||
 		o.blockTokens < 8 ||
 		o.blockTokens % 8 !== 0 ||
@@ -642,7 +830,9 @@ function validBlockedHeaderCommon(o: EntryHeaderV2 | EntryHeaderV3, modelTag: st
 		o.state.position !== o.tokens ||
 		typeof o.partsSha256 !== "string" ||
 		!HEX64_RE.test(o.partsSha256) ||
-		!Number.isFinite(o.createdAt)
+		!Number.isFinite(o.createdAt) ||
+		(o.chat !== undefined && typeof o.chat !== "boolean") ||
+		(o.optional !== undefined && typeof o.optional !== "boolean")
 	) {
 		return false;
 	}
@@ -681,7 +871,9 @@ function validBlockedHeaderCommon(o: EntryHeaderV2 | EntryHeaderV3, modelTag: st
 	for (const b of o.blocks) {
 		if (!validBlockRef(b, modelTag, refKind) || b.bytes !== expectedBlockBytes) return false;
 	}
-	const expectedTailBytes = totalPartBytes(o.state) - completeBlocks * expectedBlockBytes;
+	const totalBytes = totalPartBytes(o.state);
+	if (!Number.isSafeInteger(totalBytes)) return false;
+	const expectedTailBytes = totalBytes - completeBlocks * expectedBlockBytes;
 	return validBlockRef(o.tail, modelTag, refKind) && o.tail.bytes === expectedTailBytes;
 }
 
@@ -810,30 +1002,6 @@ async function buildV3Plan(
 		blockSizes[b] = bytes;
 	}
 	const blockShas = await hasher.hashMany(blockChunkLists);
-	const chainPrefix = enc.encode(`IKVB0001\n${modelKey}\n${layoutKey}\n`);
-	const tokByteLen = blockTokens * 4;
-	const chainScratch = new Uint8Array(chainPrefix.byteLength + 64 + 1 + tokByteLen + 1 + 64);
-	chainScratch.set(chainPrefix, 0);
-	const blockPlans: BlockWritePlan[] = new Array(completeBlocks);
-	let parentHash = "root";
-	for (let b = 0; b < completeBlocks; b++) {
-		const sha256 = blockShas[b]!;
-		const tokSlice = new Uint8Array(tokensU32.buffer, tokensU32.byteOffset + b * tokByteLen, tokByteLen);
-		let off = chainPrefix.byteLength;
-		for (let i = 0; i < parentHash.length; i++) chainScratch[off++] = parentHash.charCodeAt(i);
-		chainScratch[off++] = 10; // '\n'
-		chainScratch.set(tokSlice, off);
-		off += tokByteLen;
-		chainScratch[off++] = 10; // '\n'
-		for (let i = 0; i < sha256.length; i++) chainScratch[off++] = sha256.charCodeAt(i);
-		const chainHash = await sha256BufferHex(chainScratch.subarray(0, off));
-		parentHash = chainHash;
-		blockPlans[b] = {
-			ref: { name: `${modelTag}-${chainHash.slice(0, 40)}${V3_BLOCK_SUFFIX}`, sha256, bytes: blockSizes[b]! },
-			chunks: blockChunkLists[b]!,
-		};
-	}
-
 	const tailChunks: Uint8Array[] = [];
 	let tailBytes = 0;
 	for (let i = 0; i < globalPartCount; i++) {
@@ -861,7 +1029,38 @@ async function buildV3Plan(
 			}
 		}
 	}
-	const tailSha = await hasher.hash(tailChunks);
+	// Overlap off-main-thread tail SHA-256 with the serial per-block chain hash loop.
+	const tailShaP = hasher.hash(tailChunks).then(
+		(value) => ({ ok: true as const, value }),
+		(error) => ({ ok: false as const, error }),
+	);
+	const chainPrefix = enc.encode(`IKVB0001\n${modelKey}\n${layoutKey}\n`);
+	const tokByteLen = blockTokens * 4;
+	const chainScratch = new Uint8Array(chainPrefix.byteLength + 64 + 1 + tokByteLen + 1 + 64);
+	chainScratch.set(chainPrefix, 0);
+	const blockPlans: BlockWritePlan[] = new Array(completeBlocks);
+	let parentHash = "root";
+	for (let b = 0; b < completeBlocks; b++) {
+		const sha256 = blockShas[b]!;
+		const tokSlice = new Uint8Array(tokensU32.buffer, tokensU32.byteOffset + b * tokByteLen, tokByteLen);
+		let off = chainPrefix.byteLength;
+		for (let i = 0; i < parentHash.length; i++) chainScratch[off++] = parentHash.charCodeAt(i);
+		chainScratch[off++] = 10; // '\n'
+		chainScratch.set(tokSlice, off);
+		off += tokByteLen;
+		chainScratch[off++] = 10; // '\n'
+		for (let i = 0; i < sha256.length; i++) chainScratch[off++] = sha256.charCodeAt(i);
+		const chainHash = await sha256BufferHex(chainScratch.subarray(0, off));
+		parentHash = chainHash;
+		blockPlans[b] = {
+			ref: { name: `${modelTag}-${chainHash.slice(0, 40)}${V3_BLOCK_SUFFIX}`, sha256, bytes: blockSizes[b]! },
+			chunks: blockChunkLists[b]!,
+		};
+	}
+
+	const tailRes = await tailShaP;
+	if (!tailRes.ok) throw tailRes.error;
+	const tailSha = tailRes.value;
 	const tailTokSlice = new Uint8Array(
 		tokensU32.buffer,
 		tokensU32.byteOffset + completeBlocks * blockTokens * 4,
@@ -958,7 +1157,34 @@ async function buildV3DeltaPlan(
 		}
 		newBlockChunkLists[k] = chunks;
 	}
+	const tailChunks: Uint8Array[] = [];
+	let tailBytes = 0;
+	for (let i = 0; i < globalPartCount; i++) {
+		const off = newBlockCount * blockTokens * globalStrides[i]!;
+		const tailSlice = target.parts[i]!.subarray(off);
+		if (tailSlice.byteLength > 0) {
+			tailChunks.push(tailSlice);
+			tailBytes += tailSlice.byteLength;
+		}
+	}
+	const snap = target.parts[globalPartCount]!;
+	tailChunks.push(snap);
+	tailBytes += snap.byteLength;
+	if (dedupChildIndex === 0) {
+		for (let c = 1; c < delta.children!.length; c++) {
+			const child = delta.children![c]!;
+			if ("fullPartLengths" in child) return null;
+			for (const cp of flattenParts(child)) {
+				tailChunks.push(cp);
+				tailBytes += cp.byteLength;
+			}
+		}
+	}
 	const newBlockShas = newBlockCount > 0 ? await hasher.hashMany(newBlockChunkLists) : [];
+	const tailShaP = hasher.hash(tailChunks).then(
+		(value) => ({ ok: true as const, value }),
+		(error) => ({ ok: false as const, error }),
+	);
 	const chainPrefix = enc.encode(`IKVB0001\n${modelKey}\n${layoutKey}\n`);
 	const tokByteLen = blockTokens * 4;
 	const chainScratch = new Uint8Array(chainPrefix.byteLength + 64 + 1 + tokByteLen + 1 + 64);
@@ -984,30 +1210,9 @@ async function buildV3DeltaPlan(
 		};
 	}
 
-	const tailChunks: Uint8Array[] = [];
-	let tailBytes = 0;
-	for (let i = 0; i < globalPartCount; i++) {
-		const off = newBlockCount * blockTokens * globalStrides[i]!;
-		const tailSlice = target.parts[i]!.subarray(off);
-		if (tailSlice.byteLength > 0) {
-			tailChunks.push(tailSlice);
-			tailBytes += tailSlice.byteLength;
-		}
-	}
-	const snap = target.parts[globalPartCount]!;
-	tailChunks.push(snap);
-	tailBytes += snap.byteLength;
-	if (dedupChildIndex === 0) {
-		for (let c = 1; c < delta.children!.length; c++) {
-			const child = delta.children![c]!;
-			if ("fullPartLengths" in child) return null;
-			for (const cp of flattenParts(child)) {
-				tailChunks.push(cp);
-				tailBytes += cp.byteLength;
-			}
-		}
-	}
-	const tailSha = await hasher.hash(tailChunks);
+	const tailRes = await tailShaP;
+	if (!tailRes.ok) throw tailRes.error;
+	const tailSha = tailRes.value;
 	const tailTokSlice = new Uint8Array(
 		tokensU32.buffer,
 		tokensU32.byteOffset + completeBlocks * blockTokens * 4,
@@ -1052,9 +1257,28 @@ function matchesManifestName(candidate: string, name: string): boolean {
 	);
 }
 
+function isManifestFilename(name: string): boolean {
+	return name.endsWith(SUFFIX) || name.endsWith(V2_SUFFIX) || name.endsWith(COMPOSED_SUFFIX) || name.endsWith(V3_SUFFIX);
+}
+
+function extractManifestNames(listed: Iterable<string>): Set<string> {
+	const out = new Set<string>();
+	for (const name of listed) if (isManifestFilename(name)) out.add(name);
+	return out;
+}
+
+function sameNameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+	if (a.size !== b.size) return false;
+	for (const name of a) if (!b.has(name)) return false;
+	return true;
+}
+
 /** Canonical v1 or seed filename, also used to look up v2 manifests. */
 export async function inklingKvEntryName(modelKey: string, tokens: ArrayLike<number>): Promise<string> {
-	const key = await sha256Hex([enc.encode(modelKey + "\n"), new Uint8Array(Uint32Array.from(tokens).buffer)]);
+	const tokenBytes = tokens instanceof Uint32Array
+		? new Uint8Array(tokens.buffer, tokens.byteOffset, tokens.byteLength)
+		: new Uint8Array(Uint32Array.from(tokens).buffer);
+	const key = await sha256Hex([enc.encode(modelKey + "\n"), tokenBytes]);
 	return key.slice(0, 40) + SUFFIX;
 }
 
@@ -1068,18 +1292,68 @@ export class InklingKvPrefixStore {
 	private index: Promise<IndexEntry[]> | null = null;
 	private indexRevision: string | null = null;
 	private indexScannedAt = 0;
+	/**
+	 * Coherent snapshot cached exclusively while holding `withAdmission`. Reused on subsequent admitted writes
+	 * only when both the on-disk `.ikvr` revision file (read directly post-lock) and the exact manifest filename
+	 * set from a single `storage.list()` still match verbatim.
+	 */
+	private admittedIndex: IndexEntry[] | null = null;
+	private admittedRevision: string | null = null;
+	private admittedManifestNames: Set<string> | null = null;
 	private readonly revisionName: Promise<string>;
 	private readonly usesName: Promise<string>;
 	private revisionCheck: Promise<string | null> | null = null;
 	private freshness: Promise<IndexEntry[]> | null = null;
 	private modelTagP: Promise<string> | null = null;
 	private writes: Promise<void> = Promise.resolve();
+	private readonly remoteResolver?: InklingKvRemoteResolver;
 	/** Entries being downloaded and imported, by name: their token count and when the import settles. */
 	private readonly incoming = new Map<string, { tokens: number; settled: Promise<void> }>();
+	/** Negative-lookup TTL cache (`entryName -> expiresAtMs`) so ad-hoc prompts never spam CDN HEAD requests. */
+	private readonly remoteMisses = new Map<string, number>();
+	/** In-flight on-demand CDN fetches deduplicated by canonical entry name. */
+	private readonly activeRemoteFetches = new Map<string, Promise<{ imported: boolean; entryName?: string; tokens?: number; url?: string }>>();
 	/** Strictly increasing creation stamps, so eviction order is exact even for saves within one millisecond. */
 	private lastCreatedAt = 0;
 	/** Content-addressed blocks written or cryptographically verified by this store instance. */
 	private readonly verifiedBlocks = new Map<string, { bytes: number; sha256: string }>();
+	private readonly retainedDeltaBlocks = new Map<string, number>();
+	private readonly deferredDeltaBlockRemovals = new Set<string>();
+
+	retainDeltaBlocks(refs: readonly BlockRef[]): () => void {
+		const names = [...new Set(refs.map((ref) => ref.name))];
+		for (const name of names) this.retainedDeltaBlocks.set(name, (this.retainedDeltaBlocks.get(name) ?? 0) + 1);
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			const deferred: string[] = [];
+			for (const name of names) {
+				const count = this.retainedDeltaBlocks.get(name) ?? 0;
+				if (count <= 1) {
+					this.retainedDeltaBlocks.delete(name);
+					if (this.deferredDeltaBlockRemovals.has(name)) deferred.push(name);
+				} else {
+					this.retainedDeltaBlocks.set(name, count - 1);
+				}
+			}
+			if (deferred.length === 0) return;
+			const cleanup = () => this.admit(async () => {
+				const snapshot = await this.writableSnapshot(true);
+				if (!snapshot) return;
+				const live = collectReferencedBlocks(snapshot.list);
+				for (const name of deferred) {
+					if (this.retainedDeltaBlocks.has(name)) continue;
+					if (!live.has(name) && snapshot.listed.has(name)) {
+						this.verifiedBlocks.delete(name);
+						await this.storage.remove(name);
+					}
+					this.deferredDeltaBlockRemovals.delete(name);
+				}
+			});
+			this.writes = this.writes.then(cleanup, cleanup).catch(() => {});
+		};
+	}
 
 	private rememberVerifiedBlock(ref: BlockRef): void {
 		if (this.verifiedBlocks.size >= MAX_VERIFIED_BLOCKS && !this.verifiedBlocks.has(ref.name)) {
@@ -1098,8 +1372,18 @@ export class InklingKvPrefixStore {
 		this.maxEntries = opts.maxEntries ?? 8;
 		this.minTokens = opts.minTokens ?? 256;
 		this.blockTokens = opts.blockTokens ?? DEFAULT_BLOCK_TOKENS;
+		this.remoteResolver = opts.remoteResolver;
 		if (!this.modelKey) throw new RangeError("InklingKvPrefixStore needs a modelKey");
-		if (!Number.isInteger(this.blockTokens) || this.blockTokens < 0 || (this.blockTokens > 0 && this.blockTokens % 8 !== 0)) {
+		if (!Number.isSafeInteger(this.maxBytes) || this.maxBytes < 0) {
+			throw new RangeError("InklingKvPrefixStore maxBytes must be a non-negative safe integer");
+		}
+		if (!Number.isSafeInteger(this.maxEntries) || this.maxEntries < 0) {
+			throw new RangeError("InklingKvPrefixStore maxEntries must be a non-negative safe integer");
+		}
+		if (!Number.isSafeInteger(this.minTokens) || this.minTokens < 0) {
+			throw new RangeError("InklingKvPrefixStore minTokens must be a non-negative safe integer");
+		}
+		if (!Number.isSafeInteger(this.blockTokens) || this.blockTokens < 0 || (this.blockTokens > 0 && this.blockTokens % 8 !== 0)) {
 			throw new RangeError("InklingKvPrefixStore blockTokens must be 0 or a positive multiple of 8");
 		}
 		this.revisionName = sha256BufferHex(enc.encode(`revision\n${this.modelKey}`)).then((hash) => hash + REVISION_SUFFIX);
@@ -1142,7 +1426,11 @@ export class InklingKvPrefixStore {
 	async hasRoomForImport(bytes: number, createdAt: number): Promise<boolean> {
 		await this.writes;
 		const check = async (admitted: boolean) => {
-			const list = await this.writableEntries(admitted);
+			if (admitted) {
+				const snap = await this.writableSnapshot(true);
+				return snap !== null && this.roomForImport(snap.list, bytes, createdAt, await this.readUses(snap.listed));
+			}
+			const list = await this.writableEntries(false);
 			return list !== null && this.roomForImport(list, bytes, createdAt, await this.readUses());
 		};
 		return this.storage.withAdmission
@@ -1159,9 +1447,48 @@ export class InklingKvPrefixStore {
 		return list.filter((e) => !e.header.chat).length + count <= this.maxEntries && physicalBytesOf(list) + bytes <= this.maxBytes;
 	}
 
-	private roomForImport(list: readonly IndexEntry[], bytes: number, createdAt: number, uses: ReadonlyMap<string, number>): boolean {
-		const newer = list.filter((e) => !(lastUse(e, uses) < createdAt));
-		return newer.filter((e) => !e.header.chat).length + 1 <= this.maxEntries && physicalBytesOf(newer) + bytes <= this.maxBytes;
+	private roomForImport(
+		list: readonly IndexEntry[],
+		bytes: number,
+		createdAt: number,
+		uses: ReadonlyMap<string, number>,
+		chat = false,
+		tokens?: Uint32Array,
+	): boolean {
+		if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.maxBytes || !Number.isFinite(createdAt)) return false;
+		const isOlder = (e: IndexEntry) => lastUse(e, uses) < createdAt;
+		if (!chat) {
+			const newer = list.filter((e) => !isOlder(e));
+			return newer.filter((e) => !e.header.chat).length + 1 <= this.maxEntries && physicalBytesOf(newer) + bytes <= this.maxBytes;
+		}
+		const continues = (e: IndexEntry) =>
+			e.header.chat === true &&
+			tokens !== undefined &&
+			e.tokens.every((id, i) => id === tokens[i]);
+		if (list.some((e) => continues(e) && !isOlder(e))) return false;
+		const keep = list
+			.filter((e) => !continues(e))
+			.sort((a, b) => lastUse(b, uses) - lastUse(a, uses) || b.header.createdAt - a.header.createdAt);
+		const sameKind = (e: IndexEntry) => e.header.chat === true;
+		const optional = (e: IndexEntry) => !e.header.chat && e.header.optional === true;
+		if (physicalBytesOf(keep.filter((e) => !e.header.chat && !optional(e))) + bytes > this.maxBytes) return false;
+		if (tokens && tokens.length > MAX_CHAT_TOKENS && (
+			keep.filter(sameKind).length >= MAX_STORED_CHATS ||
+			physicalBytesOf(keep.filter((e) => !optional(e))) + bytes > this.maxBytes
+		)) return false;
+		const evict = (allowed: (e: IndexEntry) => boolean) => {
+			const idx = keep.findLastIndex(allowed);
+			return idx >= 0 ? keep.splice(idx, 1)[0] : undefined;
+		};
+		while (keep.length && physicalBytesOf(keep) + bytes > this.maxBytes) {
+			const victim = evict(keep.some(optional) ? optional : sameKind);
+			if (!victim || !isOlder(victim)) return false;
+		}
+		while (keep.some(sameKind) && keep.filter(sameKind).length + 1 > MAX_STORED_CHATS) {
+			const victim = evict(sameKind);
+			if (!victim || !isOlder(victim)) return false;
+		}
+		return true;
 	}
 
 	/** Record that entry `name`, `tokens` long, is queued or being downloaded and imported until `job` settles. */
@@ -1179,6 +1506,7 @@ export class InklingKvPrefixStore {
 	 */
 	async awaitIncoming(prompt: readonly number[], maxMs: number, signal?: AbortSignal, localTokens = 0): Promise<boolean> {
 		signal?.throwIfAborted();
+		if (!Number.isFinite(maxMs) || maxMs <= 0) return false;
 		for (const [name, entry] of [...this.incoming]) {
 			if (entry.tokens <= localTokens || entry.tokens >= prompt.length) continue;
 			if ((await inklingKvEntryName(this.modelKey, prompt.slice(0, entry.tokens))) !== name) continue;
@@ -1196,11 +1524,253 @@ export class InklingKvPrefixStore {
 				clearTimeout(timer);
 				if (onAbort) signal?.removeEventListener("abort", onAbort);
 			}
+			signal?.throwIfAborted();
 			// A download that outlasted one full wait may be stalled: later requests read the prompt instead of waiting again.
 			if (timedOut && this.incoming.get(name) === entry) this.incoming.delete(name);
 			return true;
 		}
 		return false;
+	}
+
+	/**
+	 * On-demand, fail-closed content-addressed CDN prefix resolver.
+	 * Probes immutable `<baseUrl>/<40hex>.ikvp` entries for canonical candidate prefix lengths strictly longer
+	 * than `localTokens`, downloads and verifies the longest available match, and imports it into storage before
+	 * cold prefill runs. Negative 404s memoize for `missTtlMs` so ad-hoc prompts add at most one fast `HEAD`.
+	 */
+	async resolveRemotePrefix(
+		prompt: readonly number[],
+		candidateLengths: readonly number[],
+		signal?: AbortSignal,
+		localTokens = 0,
+		onRemoteFetchState?: (fetching: boolean) => void,
+	): Promise<{ imported: boolean; entryName?: string; tokens?: number; url?: string }> {
+		signal?.throwIfAborted();
+		const resolver = this.remoteResolver;
+		if (!resolver || resolver.baseUrls.length === 0 || candidateLengths.length === 0) {
+			return { imported: false };
+		}
+		const uniqueCuts = [...new Set(candidateLengths)]
+			.filter((cut) => Number.isSafeInteger(cut) && cut >= this.minTokens && cut < prompt.length && cut > localTokens)
+			.sort((a, b) => b - a);
+		if (uniqueCuts.length === 0) return { imported: false };
+
+		const doFetch = resolver.fetch ?? fetch;
+		const rangeConcurrency = resolver.rangeConcurrency ?? SEED_RANGE_CONCURRENCY;
+		const rangeMinBytes = resolver.rangeMinBytes ?? SEED_RANGE_MIN_BYTES;
+		const stallMs = resolver.stallTimeoutMs ?? SEED_STALL_TIMEOUT_MS;
+		const headTimeoutMs = resolver.headTimeoutMs ?? 8_000;
+		const missTtlMs = resolver.missTtlMs ?? 300_000;
+
+		const rememberMiss = (entryName: string) => {
+			if (missTtlMs <= 0) return;
+			if (this.remoteMisses.size >= 256 && !this.remoteMisses.has(entryName)) {
+				const oldest = this.remoteMisses.keys().next().value;
+				if (oldest !== undefined) this.remoteMisses.delete(oldest);
+			}
+			this.remoteMisses.set(entryName, Date.now() + missTtlMs);
+		};
+
+		const ENTRY_NAME_RE = /^[0-9a-f]{40}\.ikvp$/;
+		const PREFIX_PATH_RE = /^\/(?:mirror\/models\/)?prefixes\/[0-9a-f]{16,64}$/;
+		const LEGACY_KV_PATH_RE = /^\/(?:mirror\/models\/)?[a-z0-9-]+\/[a-z0-9-]+\/kv-prefix$/;
+		const isAllowedRemoteBase = (rawBase: string): string | null => {
+			const trimmed = rawBase.trim().replace(/\/+$/, "");
+			if (!trimmed || trimmed.includes("?") || trimmed.includes("#")) return null;
+			try {
+				const u = new URL(trimmed);
+				const host = u.hostname.toLowerCase();
+				const isPinnedCdn = u.protocol === "https:" && host === "models.uncommons-sandbox.dev";
+				const isLoopback =
+					(u.protocol === "http:" || u.protocol === "https:") &&
+					(host === "127.0.0.1" || host === "localhost" || host === "[::1]");
+				const isSameHostHttps =
+					u.protocol === "https:" &&
+					(host === "uncommons.dev" || host === "uncommons-sandbox.dev" || host.endsWith(".uncommons-sandbox.dev"));
+				if (!isPinnedCdn && !isLoopback && !isSameHostHttps) return null;
+				if (!PREFIX_PATH_RE.test(u.pathname) && !LEGACY_KV_PATH_RE.test(u.pathname)) return null;
+				return trimmed;
+			} catch {
+				return null;
+			}
+		};
+
+		for (const cut of uniqueCuts) {
+			signal?.throwIfAborted();
+			const prefixTokens = prompt.slice(0, cut);
+			const entryName = await inklingKvEntryName(this.modelKey, prefixTokens);
+			if (!ENTRY_NAME_RE.test(entryName)) continue;
+			signal?.throwIfAborted();
+			if (await this.hasEntryName(entryName)) {
+				return { imported: false };
+			}
+			const existing = this.activeRemoteFetches.get(entryName);
+			if (existing) {
+				const joined = signal ? await awaitWithAbortSignal(existing, signal) : await existing;
+				if (joined.imported) return joined;
+				continue;
+			}
+			const missUntil = this.remoteMisses.get(entryName);
+			if (missUntil !== undefined) {
+				if (missUntil > Date.now()) continue;
+				this.remoteMisses.delete(entryName);
+			}
+
+			const runFetch = async (): Promise<{ imported: boolean; entryName?: string; tokens?: number; url?: string }> => {
+				const startedAt = Date.now();
+				let sawNotFound = false;
+				let sawTransientError = false;
+				let sawInvalidRemote = false;
+
+				for (const rawBase of resolver.baseUrls) {
+					signal?.throwIfAborted();
+					const base = isAllowedRemoteBase(rawBase);
+					if (!base) continue;
+					const url = `${base}/${entryName}`;
+					let expectedBytes: number | null = null;
+					try {
+						const headRes = await fetchSeedResponse(
+							doFetch,
+							url,
+							{ method: "HEAD", signal },
+							headTimeoutMs,
+							async (res, readSignal) => {
+								void res.body?.cancel().catch(() => {});
+								readSignal.throwIfAborted();
+								return {
+									status: res.status,
+									ok: res.ok,
+									contentLength: parseStrictContentLength(res.headers.get("content-length")),
+								};
+							},
+						);
+						if (headRes.status === 404 || headRes.status === 410) {
+							sawNotFound = true;
+							continue;
+						}
+						if (!headRes.ok) {
+							sawTransientError = true;
+							continue;
+						}
+						if (
+							headRes.contentLength === null ||
+							headRes.contentLength === "invalid" ||
+							headRes.contentLength <= 0 ||
+							headRes.contentLength > this.maxBytes
+						) {
+							sawInvalidRemote = true;
+							resolver.onEvent?.({
+								kind: "error",
+								modelKey: this.modelKey,
+								entryName,
+								tokens: cut,
+								url,
+								error: `Invalid or oversized Content-Length (${String(headRes.contentLength)})`,
+								elapsedMs: Date.now() - startedAt,
+							});
+							continue;
+						}
+						expectedBytes = headRes.contentLength;
+					} catch (err) {
+						if (signal?.aborted) throw err;
+						sawTransientError = true;
+						continue;
+					}
+
+					onRemoteFetchState?.(true);
+					try {
+						const file = await fetchSeedFile(
+							doFetch,
+							url,
+							expectedBytes,
+							signal,
+							rangeMinBytes,
+							rangeConcurrency,
+							stallMs,
+						);
+						signal?.throwIfAborted();
+						if (!file || file.byteLength !== expectedBytes) {
+							sawInvalidRemote = true;
+							resolver.onEvent?.({
+								kind: "error",
+								modelKey: this.modelKey,
+								entryName,
+								tokens: cut,
+								url,
+								error: `Downloaded byte length mismatch (got ${file?.byteLength ?? 0}, expected ${expectedBytes})`,
+								elapsedMs: Date.now() - startedAt,
+							});
+							continue;
+						}
+						const written = await this.importEntry(file, entryName, signal, { onDemand: true });
+						if (written || (await this.hasEntryName(entryName))) {
+							this.invalidateIndex();
+							resolver.onEvent?.({
+								kind: "hit",
+								modelKey: this.modelKey,
+								entryName,
+								tokens: cut,
+								bytes: expectedBytes,
+								url,
+								elapsedMs: Date.now() - startedAt,
+							});
+							return { imported: true, entryName, tokens: cut, url };
+						}
+						sawInvalidRemote = true;
+						resolver.onEvent?.({
+							kind: "error",
+							modelKey: this.modelKey,
+							entryName,
+							tokens: cut,
+							url,
+							error: "Remote prefix entry rejected (modelKey mismatch or storage admission refused)",
+							elapsedMs: Date.now() - startedAt,
+						});
+					} catch (err) {
+						if (signal?.aborted) throw err;
+						sawInvalidRemote = true;
+						resolver.onEvent?.({
+							kind: "error",
+							modelKey: this.modelKey,
+							entryName,
+							tokens: cut,
+							url,
+							error: err instanceof Error ? err.message : String(err),
+							elapsedMs: Date.now() - startedAt,
+						});
+					} finally {
+						onRemoteFetchState?.(false);
+					}
+				}
+
+				if ((sawNotFound || sawInvalidRemote) && !sawTransientError) {
+					rememberMiss(entryName);
+					if (!sawInvalidRemote) {
+						resolver.onEvent?.({
+							kind: "miss",
+							modelKey: this.modelKey,
+							entryName,
+							tokens: cut,
+							elapsedMs: Date.now() - startedAt,
+						});
+					}
+				}
+				return { imported: false };
+			};
+
+			const job = runFetch();
+			this.activeRemoteFetches.set(entryName, job);
+			this.trackImport(entryName, cut, job);
+			try {
+				const res = await job;
+				if (res.imported) return res;
+			} finally {
+				if (this.activeRemoteFetches.get(entryName) === job) {
+					this.activeRemoteFetches.delete(entryName);
+				}
+			}
+		}
+		return { imported: false };
 	}
 
 	/** Whether an entry file with this name is stored for this model. */
@@ -1226,18 +1796,21 @@ export class InklingKvPrefixStore {
 	saveV3(tokens: readonly number[], state: InklingExportedState, chat = false, noEviction = false): Promise<InklingKvV3Commit | null> {
 		const run = async (): Promise<InklingKvV3Commit | null> => {
 			if (state.position !== tokens.length) throw new RangeError("Exported state position must equal the token count");
-			const name = await inklingKvEntryName(this.modelKey, tokens);
-			const list = await this.writableEntries(true);
-			if (!list) return null;
+			const tokensU32 = Uint32Array.from(tokens);
+			const [name, snap] = await Promise.all([
+				inklingKvEntryName(this.modelKey, tokensU32),
+				this.writableSnapshot(true),
+			]);
+			if (!snap) return null;
+			const { list, listed } = snap;
 			const existing = list.find((e) => matchesManifestName(e.name, name));
 			if (existing) {
-				await this.publishRevision(list, true);
+				await this.publishRevision(list, true, listed);
 				return existing.header.version === 3 ? v3CommitFromHeader(existing.header) : null;
 			}
 			const parts = flattenParts(state);
 			for (const e of list) this.lastCreatedAt = Math.max(this.lastCreatedAt, e.header.createdAt);
 			this.lastCreatedAt = Math.max(Date.now(), this.lastCreatedAt + 1);
-			const tokensU32 = Uint32Array.from(tokens);
 			const tokenBytes = new Uint8Array(tokensU32.buffer);
 			const modelTag = await this.getModelTag();
 			const totalPayloadBytes = parts.reduce((s, p) => s + p.byteLength, 0);
@@ -1280,6 +1853,7 @@ export class InklingKvPrefixStore {
 					[...dedup.blockPlans, dedup.tailPlan],
 					undefined,
 					noEviction,
+					listed,
 				);
 				return published ? v3CommitFromHeader(header) : null;
 			}
@@ -1305,6 +1879,7 @@ export class InklingKvPrefixStore {
 				undefined,
 				undefined,
 				noEviction,
+				listed,
 			);
 			return null;
 		};
@@ -1341,19 +1916,69 @@ export class InklingKvPrefixStore {
 		chat = false,
 		noEviction = false,
 	): Promise<InklingKvDeltaSaveResult> {
+		return this.enqueueDelta(tokens, delta, () => ({ reusedBlocks, startParentHash }), chat, noEviction);
+	}
+
+	/**
+	 * Like `saveDelta`, but resolves `reusedBlocks` and `startParentHash` after earlier queued writes finish.
+	 * Returns `{ status: "needs_full_export" }` without acquiring admission when `resolveBase()` returns `null`.
+	 */
+	saveDeferredDelta(
+		tokens: readonly number[],
+		delta: InklingDeltaExportedState,
+		resolveBase: () => Promise<{ reusedBlocks: readonly BlockRef[]; startParentHash: string } | null>,
+		chat = false,
+		noEviction = false,
+	): Promise<InklingKvDeltaSaveResult> {
+		return this.enqueueDelta(tokens, delta, resolveBase, chat, noEviction);
+	}
+
+	private enqueueDelta(
+		tokens: readonly number[],
+		delta: InklingDeltaExportedState,
+		resolveBase: () =>
+			| { reusedBlocks: readonly BlockRef[]; startParentHash: string }
+			| Promise<{ reusedBlocks: readonly BlockRef[]; startParentHash: string } | null>,
+		chat: boolean,
+		noEviction: boolean,
+	): Promise<InklingKvDeltaSaveResult> {
+		let reusedBlocks: readonly BlockRef[] = [];
+		let startParentHash = "";
 		const run = async (): Promise<InklingKvDeltaSaveResult> => {
 			if (delta.position !== tokens.length) throw new RangeError("Delta state position must equal the token count");
-			const name = await inklingKvEntryName(this.modelKey, tokens);
-			const list = await this.writableEntries(true);
-			if (!list) return { status: "skipped" };
+			const tokensU32 = Uint32Array.from(tokens);
+			const tokenBytes = new Uint8Array(tokensU32.buffer);
+			const modelTag = await this.getModelTag();
+			const deltaPayloadBytes =
+				delta.parts.reduce((s, p) => s + p.byteLength, 0) +
+				(delta.children ?? []).reduce((s, c) => s + c.parts.reduce((acc, p) => acc + p.byteLength, 0), 0);
+			const buildPlan = (hasher: PieceHasher) =>
+				buildV3DeltaPlan(this.modelKey, modelTag, tokensU32, delta, this.blockTokens, reusedBlocks, startParentHash, hasher);
+			// For inline-sized deltas (<=16 MiB, zero worker spawn), overlap pure WebCrypto block/tail hashing
+			// with the single OPFS directory listing + revision read inside writableSnapshot(true).
+			type DeltaPlanOutcome =
+				| { ok: true; value: Awaited<ReturnType<typeof buildV3DeltaPlan>> }
+				| { ok: false; error: unknown };
+			const overlappedPlanP: Promise<DeltaPlanOutcome> | null =
+				deltaPayloadBytes <= HASH_PIECE_BYTES
+					? buildPlan(inlinePieceHasher).then(
+							(value) => ({ ok: true as const, value }),
+							(error) => ({ ok: false as const, error }),
+						)
+					: null;
+			const [name, snap] = await Promise.all([
+				inklingKvEntryName(this.modelKey, tokensU32),
+				this.writableSnapshot(true),
+			]);
+			if (!snap) return { status: "skipped" };
+			const { list, listed } = snap;
 			const existing = list.find((e) => matchesManifestName(e.name, name));
 			if (existing) {
-				await this.publishRevision(list, true);
+				await this.publishRevision(list, true, listed);
 				return existing.header.version === 3
 					? { status: "saved", commit: v3CommitFromHeader(existing.header) }
 					: { status: "skipped" };
 			}
-			const listed = new Set(await this.storage.list());
 			const liveRefs = collectReferencedBlocks(list);
 			const unverified: BlockRef[] = [];
 			for (const ref of reusedBlocks) {
@@ -1378,17 +2003,14 @@ export class InklingKvPrefixStore {
 			}
 			for (const e of list) this.lastCreatedAt = Math.max(this.lastCreatedAt, e.header.createdAt);
 			this.lastCreatedAt = Math.max(Date.now(), this.lastCreatedAt + 1);
-			const tokensU32 = Uint32Array.from(tokens);
-			const tokenBytes = new Uint8Array(tokensU32.buffer);
-			const modelTag = await this.getModelTag();
-			const deltaPayloadBytes =
-				delta.parts.reduce((s, p) => s + p.byteLength, 0) +
-				(delta.children ?? []).reduce((s, c) => s + c.parts.reduce((acc, p) => acc + p.byteLength, 0), 0);
-			const buildPlan = (hasher: PieceHasher) =>
-				buildV3DeltaPlan(this.modelKey, modelTag, tokensU32, delta, this.blockTokens, reusedBlocks, startParentHash, hasher);
-			const plan = deltaPayloadBytes > HASH_PIECE_BYTES
-				? await withPieceHash(buildPlan)
-				: await buildPlan(inlinePieceHasher);
+			let plan: Awaited<ReturnType<typeof buildV3DeltaPlan>>;
+			if (overlappedPlanP) {
+				const outcome = await overlappedPlanP;
+				if (!outcome.ok) throw outcome.error;
+				plan = outcome.value;
+			} else {
+				plan = await withPieceHash(buildPlan);
+			}
 			if (!plan) return { status: "needs_full_export" };
 			const header: EntryHeaderV3 = {
 				version: 3,
@@ -1420,10 +2042,17 @@ export class InklingKvPrefixStore {
 				[...plan.newBlockPlans, plan.tailPlan],
 				undefined,
 				noEviction,
+				listed,
 			);
 			return published ? { status: "saved", commit: v3CommitFromHeader(header) } : { status: "skipped" };
 		};
-		const admit = () => this.admit(run);
+		const admit = async (): Promise<InklingKvDeltaSaveResult> => {
+			const base = await resolveBase();
+			if (!base) return { status: "needs_full_export" };
+			reusedBlocks = base.reusedBlocks;
+			startParentHash = base.startParentHash;
+			return this.admit(run);
+		};
 		const p = this.writes.then(admit, admit);
 		this.writes = p.then(() => {}, () => {});
 		return p;
@@ -1440,7 +2069,7 @@ export class InklingKvPrefixStore {
 	 * after the checksum, up to the start of any eviction. Once eviction has begun the replacement is finished, so an
 	 * abort after that point still writes the entry (`seedKvPrefixStore` then reports the abort to its caller).
 	 */
-	importEntry(file: Uint8Array, expectedName?: string, signal?: AbortSignal): Promise<boolean> {
+	importEntry(file: Uint8Array, expectedName?: string, signal?: AbortSignal, opts?: { onDemand?: boolean }): Promise<boolean> {
 		const run = async (): Promise<boolean> => {
 			signal?.throwIfAborted();
 			const info = parseKvEntryHeader(file);
@@ -1456,22 +2085,25 @@ export class InklingKvPrefixStore {
 			const digest = await sha256BufferHex(payload);
 			if (digest !== info.header.partsSha256) throw new Error("KV entry checksum mismatch");
 			signal?.throwIfAborted();
-			const list = await this.writableEntries(true);
-			if (!list) return false;
+			const snap = await this.writableSnapshot(true);
+			if (!snap) return false;
+			const { list, listed } = snap;
 			if (list.some((e) => matchesManifestName(e.name, name))) {
-				await this.publishRevision(list, true);
+				await this.publishRevision(list, true, listed);
 				return false;
 			}
-			if (!this.roomForImport(list, info.bytes, info.header.createdAt, await this.readUses())) return false;
+			const admissionAt = opts?.onDemand ? Math.max(info.header.createdAt, Date.now()) : info.header.createdAt;
+			if (!this.roomForImport(list, info.bytes, admissionAt, await this.readUses(listed), info.header.chat === true, tokens)) return false;
 			signal?.throwIfAborted();
-			await this.commit(
+			return await this.commit(
 				list,
 				{ name, header: info.header, tokens, bytes: info.bytes, manifestBytes: info.bytes },
 				[file],
 				undefined,
 				signal,
+				false,
+				listed,
 			);
-			return true;
 		};
 		let started = false;
 		const admit = () => {
@@ -1507,6 +2139,10 @@ export class InklingKvPrefixStore {
 		const seen = new Set<string>();
 		for (const ref of entryBlockRefs(victim.header)) {
 			if (live.has(ref.name) || seen.has(ref.name)) continue;
+			if (this.retainedDeltaBlocks.has(ref.name)) {
+				this.deferredDeltaBlockRemovals.add(ref.name);
+				continue;
+			}
 			seen.add(ref.name);
 			toRemove.push(ref.name);
 		}
@@ -1528,7 +2164,9 @@ export class InklingKvPrefixStore {
 				!name.startsWith(prefix) ||
 				(!name.endsWith(BLOCK_SUFFIX) && !name.endsWith(COMPOSED_BLOCK_SUFFIX) && !name.endsWith(V3_BLOCK_SUFFIX))
 			) continue;
-			if (!live.has(name)) orphans.push(name);
+			if (live.has(name)) continue;
+			if (this.retainedDeltaBlocks.has(name)) this.deferredDeltaBlockRemovals.add(name);
+			else orphans.push(name);
 		}
 		await runPool(orphans, BLOCK_IO_CONCURRENCY, async (name) => {
 			this.verifiedBlocks.delete(name);
@@ -1545,6 +2183,7 @@ export class InklingKvPrefixStore {
 		blockPlans?: readonly BlockWritePlan[],
 		signal?: AbortSignal,
 		noEviction = false,
+		initialListed?: Set<string>,
 	): Promise<boolean> {
 		if (physicalBytesOf([entry]) > this.maxBytes) return false;
 		signal?.throwIfAborted();
@@ -1555,7 +2194,7 @@ export class InklingKvPrefixStore {
 		)) return false;
 		const continues = (e: IndexEntry) => chat && e.header.chat === true && e.tokens.every((id, i) => id === entry.tokens[i]);
 		const deferredVictims = list.filter(continues);
-		const listed = (blockPlans || this.storage.withAdmission) ? new Set(await this.storage.list()) : undefined;
+		const listed = initialListed ?? ((blockPlans || this.storage.withAdmission) ? new Set(await this.storage.list()) : undefined);
 		const uses = await this.readUses(listed);
 		const keep = list.filter((e) => !continues(e))
 			.sort((a, b) => lastUse(b, uses) - lastUse(a, uses) || b.header.createdAt - a.header.createdAt);
@@ -1593,11 +2232,18 @@ export class InklingKvPrefixStore {
 				const seen = new Set<string>();
 				const smallPlans: BlockWritePlan[] = [];
 				const largePlans: BlockWritePlan[] = [];
+				const newBulkPlans: BlockWritePlan[] = [];
+				const useBulkWriter = typeof this.storage.writeBlocks === "function" && listed !== undefined;
 				for (const plan of blockPlans) {
 					if (seen.has(plan.ref.name)) continue;
 					seen.add(plan.ref.name);
-					if (plan.ref.bytes > LARGE_BLOCK_WRITE_BYTES) largePlans.push(plan);
-					else smallPlans.push(plan);
+					if (useBulkWriter && !listed.has(plan.ref.name)) {
+						newBulkPlans.push(plan);
+					} else if (plan.ref.bytes > LARGE_BLOCK_WRITE_BYTES) {
+						largePlans.push(plan);
+					} else {
+						smallPlans.push(plan);
+					}
 				}
 				const writeOrVerify = async (plan: BlockWritePlan): Promise<void> => {
 					const exists = listed ? listed.has(plan.ref.name) : true;
@@ -1618,8 +2264,28 @@ export class InklingKvPrefixStore {
 					this.rememberVerifiedBlock(plan.ref);
 					listed?.add(plan.ref.name);
 				};
-				await runPool(smallPlans, BLOCK_IO_CONCURRENCY, writeOrVerify);
-				for (const plan of largePlans) await writeOrVerify(plan);
+				const writeExisting = async (): Promise<void> => {
+					await runPool(smallPlans, BLOCK_IO_CONCURRENCY, writeOrVerify);
+					for (const plan of largePlans) await writeOrVerify(plan);
+				};
+				if (newBulkPlans.length > 0 && this.storage.writeBlocks) {
+					const writeNewBulk = async (): Promise<void> => {
+						for (const plan of newBulkPlans) this.verifiedBlocks.delete(plan.ref.name);
+						await this.storage.writeBlocks!(
+							newBulkPlans.map((plan) => ({ name: plan.ref.name, chunks: plan.chunks })),
+						);
+						for (const plan of newBulkPlans) {
+							this.rememberVerifiedBlock(plan.ref);
+							listed?.add(plan.ref.name);
+						}
+					};
+					const settled = await Promise.allSettled([writeExisting(), writeNewBulk()]);
+					for (const res of settled) {
+						if (res.status === "rejected") throw res.reason;
+					}
+				} else {
+					await writeExisting();
+				}
 			}
 			await this.storage.write(entry.name, chunks);
 			listed?.add(entry.name);
@@ -1638,22 +2304,35 @@ export class InklingKvPrefixStore {
 				await this.sweepOrphanBlocks([...keep, ...deferredVictims]).catch(() => {});
 			}
 			this.verifiedBlocks.clear();
+			this.clearAdmittedCache();
 			this.index = null;
 			this.indexRevision = null;
 			throw err;
 		}
-		await this.publishRevision(nextKeep);
+		try {
+			await this.publishRevision(nextKeep, false, listed);
+		} catch (err) {
+			this.clearAdmittedCache();
+			this.indexRevision = null;
+			throw err;
+		}
 		return true;
 	}
 
-	private async publishRevision(entries: readonly IndexEntry[], checkExisting = false): Promise<void> {
+	private async publishRevision(entries: readonly IndexEntry[], checkExisting = false, listed?: ReadonlySet<string>): Promise<void> {
 		const revision = await sha256Hex([enc.encode(entries.map((e) => JSON.stringify([e.name, e.header.createdAt, e.header.partsSha256])).sort().join("\n"))]);
-		if (!checkExisting || (await this.readRevision()) !== revision) {
+		if (!checkExisting || (await this.readRevisionDirect()) !== revision) {
 			await this.storage.write(await this.revisionName, [enc.encode(revision)]);
 		}
-		this.index = Promise.resolve([...entries]);
+		const snapshot = [...entries];
+		this.index = Promise.resolve(snapshot);
 		this.indexRevision = revision;
 		this.indexScannedAt = Date.now();
+		if (this.storage.withAdmission && listed) {
+			this.admittedIndex = snapshot;
+			this.admittedRevision = revision;
+			this.admittedManifestNames = extractManifestNames(listed);
+		}
 	}
 
 	/**
@@ -1663,6 +2342,7 @@ export class InklingKvPrefixStore {
 	 * Call `recordRestore()` after the engine successfully imports the entry.
 	 */
 	async findLongestPrefix(prompt: readonly number[]): Promise<{
+		readonly name: string;
 		tokens: number;
 		chat: boolean;
 		v3Commit?: InklingKvV3Commit;
@@ -1686,6 +2366,7 @@ export class InklingKvPrefixStore {
 		if (!best) return null;
 		const entry = best;
 		return {
+			name: entry.name,
 			tokens: entry.tokens.length,
 			chat: entry.header.chat === true,
 			...(entry.header.version === 3 ? { v3Commit: v3CommitFromHeader(entry.header) } : {}),
@@ -1768,28 +2449,78 @@ export class InklingKvPrefixStore {
 	/**
 	 * Whether a chat entry for `tokens` could fit, before accounting for its JSON header. Chats never push out shared prompts (optional ones excepted), so its
 	 * state (`stateBytes(n)` bytes at `n` tokens) has to fit beside them, less the blocks it would share with them.
+	 * If `unlessStored` is supplied, also reject an existing entry in that same index read.
 	 * An estimate only: actual block content and the admitted storage revision can differ.
 	 */
-	async chatFits(tokens: readonly number[], stateBytes: (position: number) => number): Promise<boolean> {
+	async chatFits(tokens: readonly number[], stateBytes: (position: number) => number, unlessStored?: string): Promise<boolean> {
 		// Both entry formats store a 12-byte prefix and one uint32 per token. The JSON header is extra.
 		const bytes = stateBytes(tokens.length) + 12 + tokens.length * 4;
 		if (bytes > this.maxBytes) return false;
+		const entries = await this.entries();
+		if (unlessStored && entries.some((e) => matchesManifestName(e.name, unlessStored))) return false;
 		// Optional prompt-end entries only borrow free room (commit() may push them out), so they don't count here.
-		const shared = (await this.entries()).filter((e) => !e.header.chat && e.header.optional !== true);
+		const shared = entries.filter((e) => !e.header.chat && e.header.optional !== true);
 		let reusedBlocks = 0;
-		for (const e of shared) {
-			if (e.header.version !== 3 || e.header.blockTokens !== this.blockTokens) continue;
-			const n = Math.min(e.tokens.length, tokens.length);
-			let i = 0;
-			while (i < n && e.tokens[i] === tokens[i]) i++;
-			reusedBlocks = Math.max(reusedBlocks, Math.min(Math.floor(i / this.blockTokens), e.header.blocks.length));
+		if (this.blockTokens > 0) {
+			for (const e of shared) {
+				if (e.header.version !== 3 || e.header.blockTokens !== this.blockTokens) continue;
+				const n = Math.min(e.tokens.length, tokens.length);
+				let i = 0;
+				while (i < n && e.tokens[i] === tokens[i]) i++;
+				reusedBlocks = Math.max(reusedBlocks, Math.min(Math.floor(i / this.blockTokens), e.header.blocks.length));
+			}
 		}
-		const reused = reusedBlocks > 0 ? stateBytes(reusedBlocks * this.blockTokens) - stateBytes(0) : 0;
+		const reused = reusedBlocks > 0 ? Math.max(0, stateBytes(reusedBlocks * this.blockTokens) - stateBytes(0)) : 0;
 		return physicalBytesOf(shared) + bytes - reused <= this.maxBytes;
+	}
+
+	/**
+	 * Whether shared entries for `prefixes` fit in free room, less the blocks each would share with a stored entry
+	 * or with a shorter planned entry in `prefixes`. Prefixes already stored (or repeated in `prefixes`) need no new
+	 * entry or bytes. `stateBytes(n)` estimates the state at `n` tokens. An estimate only: commit() still checks exact
+	 * bytes before a save that may not evict.
+	 */
+	async prefixesFitFreeRoom(prefixes: readonly (readonly number[])[], stateBytes: (position: number) => number): Promise<boolean> {
+		const list = await this.entries();
+		const sorted = [...prefixes].sort((a, b) => a.length - b.length);
+		const planned: (readonly number[])[] = [];
+		let newShared = 0;
+		let need = 0;
+		for (const tokens of sorted) {
+			const sameTokens = (other: readonly number[] | Uint32Array) => {
+				if (other.length !== tokens.length) return false;
+				for (let i = 0; i < tokens.length; i++) if (other[i] !== tokens[i]) return false;
+				return true;
+			};
+			if (list.some((e) => sameTokens(e.tokens)) || planned.some(sameTokens)) continue;
+			newShared++;
+			let reusedBlocks = 0;
+			if (this.blockTokens > 0) {
+				for (const prev of planned) {
+					const n = Math.min(prev.length, tokens.length);
+					let i = 0;
+					while (i < n && prev[i] === tokens[i]) i++;
+					reusedBlocks = Math.max(reusedBlocks, Math.floor(i / this.blockTokens));
+				}
+				for (const e of list) {
+					if (e.header.version !== 3 || e.header.blockTokens !== this.blockTokens) continue;
+					const n = Math.min(e.tokens.length, tokens.length);
+					let i = 0;
+					while (i < n && e.tokens[i] === tokens[i]) i++;
+					reusedBlocks = Math.max(reusedBlocks, Math.min(Math.floor(i / this.blockTokens), e.header.blocks.length));
+				}
+			}
+			const reused = reusedBlocks > 0 ? Math.max(0, stateBytes(reusedBlocks * this.blockTokens) - stateBytes(0)) : 0;
+			need += Math.max(0, stateBytes(tokens.length) - reused) + 12 + tokens.length * 4;
+			planned.push(tokens);
+		}
+		if (list.filter((e) => !e.header.chat).length + newShared > this.maxEntries) return false;
+		return Number.isFinite(need) && physicalBytesOf(list) + need <= this.maxBytes;
 	}
 
 	/** Forget the in-memory index, verified-block cache, and last observed storage revision. */
 	invalidateIndex(): void {
+		this.clearAdmittedCache();
 		this.index = null;
 		this.indexRevision = null;
 		this.verifiedBlocks.clear();
@@ -1811,7 +2542,7 @@ export class InklingKvPrefixStore {
 		}
 		if (!validHeaderV2(header, modelTag) || header.modelKey !== this.modelKey) return { valid: false };
 		const tokenEnd = 12 + headerBytes + header.tokens * 4;
-		if (tokenEnd !== current.byteLength) return { valid: false };
+		if (!Number.isSafeInteger(tokenEnd) || tokenEnd !== current.byteLength) return { valid: false };
 		const tokens = new Uint32Array(current.slice(12 + headerBytes, tokenEnd).buffer);
 		// Let operational digest rejections propagate so caller aborts best-effort cleanup without deleting.
 		const canonical = await inklingKvEntryName(this.modelKey, tokens);
@@ -1846,7 +2577,7 @@ export class InklingKvPrefixStore {
 		}
 		if (!validHeaderV3(header, modelTag) || header.modelKey !== this.modelKey) return { valid: false };
 		const tokenEnd = 12 + headerBytes + header.tokens * 4;
-		if (tokenEnd !== current.byteLength) return { valid: false };
+		if (!Number.isSafeInteger(tokenEnd) || tokenEnd !== current.byteLength) return { valid: false };
 		const tokens = new Uint32Array(current.slice(12 + headerBytes, tokenEnd).buffer);
 		const canonical = await inklingKvEntryName(this.modelKey, tokens);
 		if (name !== v3ManifestName(canonical)) return { valid: false };
@@ -1871,6 +2602,7 @@ export class InklingKvPrefixStore {
 		combinedChecksumMismatch = false,
 	): Promise<never> {
 		this.verifiedBlocks.clear();
+		this.clearAdmittedCache();
 		// Missing or stale reads do not prove that the current file is corrupt.
 		if (all) {
 			await this.admit(async () => {
@@ -1906,6 +2638,7 @@ export class InklingKvPrefixStore {
 				if (!valid) await this.storage.remove(entry.name);
 			}).catch(() => {});
 		}
+		this.clearAdmittedCache();
 		this.index = null;
 		throw new CorruptEntryError(`KV prefix entry ${entry.name} rejected: ${why}`, combinedChecksumMismatch);
 	}
@@ -1937,8 +2670,8 @@ export class InklingKvPrefixStore {
 	}
 
 	/**
-	 * Stream a v3 entry directly into `target` in bounded 8-block batches (peak JS heap ~= max(tail, 8*block)
-	 * instead of the entire 64K state), verifying every block & tail off-main-thread via SHA-256.
+	 * Stream a v3 entry directly into `target` in adaptive bounded waves (up to 16 blocks / <= 4 MiB,
+	 * peak JS heap ~= max(tail, 2*wave) instead of the entire 64K state), verifying every block & tail off-main-thread via SHA-256.
 	 */
 	private async restoreEntryInto(
 		entry: IndexEntry,
@@ -1968,79 +2701,136 @@ export class InklingKvPrefixStore {
 		const targetShape = hdr.dedupChildIndex === 0 ? hdr.state.children![0]! : hdr.state;
 		const totalPayloadBytes = totalPartBytes(hdr.state);
 
-		const readAndVerifyTail = async (hasher: PieceHasher): Promise<Uint8Array> => {
+		const maxBlockBytes = completeBlocks > 0 ? hdr.blocks.reduce((m, b) => Math.max(m, b.bytes), 0) : 0;
+		const waveSize =
+			maxBlockBytes > 0 && maxBlockBytes <= 512 * 1024
+				? Math.min(16, Math.max(BLOCK_IO_CONCURRENCY, Math.floor((4 << 20) / maxBlockBytes)))
+				: BLOCK_IO_CONCURRENCY;
+
+		type WaveReadResult = { ok: true; bufs: (Uint8Array | undefined)[] } | { ok: false; err: unknown };
+		const startWaveRead = (start: number): Promise<WaveReadResult> => {
+			const end = Math.min(completeBlocks, start + waveSize);
+			const refs = hdr.blocks.slice(start, end);
+			return Promise.all(refs.map((ref) => this.storage.read(ref.name))).then(
+				(bufs): WaveReadResult => ({ ok: true, bufs }),
+				(err): WaveReadResult => ({ ok: false, err }),
+			);
+		};
+
+		type TailResult = { ok: true; tail: Uint8Array } | { ok: false; err: unknown };
+		const readAndVerifyTail = async (hasher: PieceHasher, isCancelled?: () => boolean): Promise<Uint8Array> => {
 			signal?.throwIfAborted();
 			const tail = await this.storage.read(hdr.tail.name);
 			signal?.throwIfAborted();
+			if (isCancelled?.()) return new Uint8Array(0);
 			if (!tail || tail.byteLength !== hdr.tail.bytes) {
 				throw new CorruptEntryError(`missing or truncated tail ${hdr.tail.name}`);
 			}
 			const digest = await hasher.hash([tail]);
 			signal?.throwIfAborted();
+			if (isCancelled?.()) return new Uint8Array(0);
 			if (digest !== hdr.tail.sha256) {
 				throw new CorruptEntryError(`tail checksum mismatch ${hdr.tail.name}`);
 			}
 			return tail;
 		};
+		const startTailVerify = (hasher: PieceHasher, isCancelled: () => boolean): Promise<TailResult> =>
+			readAndVerifyTail(hasher, isCancelled).then(
+				(tail): TailResult => ({ ok: true, tail }),
+				(err): TailResult => ({ ok: false, err }),
+			);
 
 		const streamBlocksAndTargetTail = async (
 			hasher: PieceHasher,
 			writer: InklingStateStreamWriter,
-			preVerifiedTail?: Uint8Array,
+			opts?: { preVerifiedTail?: Uint8Array; prefetchedWave0?: Promise<WaveReadResult> | null },
 		): Promise<void> => {
-			for (let start = 0; start < completeBlocks; start += BLOCK_IO_CONCURRENCY) {
-				signal?.throwIfAborted();
-				const end = Math.min(completeBlocks, start + BLOCK_IO_CONCURRENCY);
-				const refs = hdr.blocks.slice(start, end);
-				const bufs = await Promise.all(refs.map((ref) => this.storage.read(ref.name)));
-				signal?.throwIfAborted();
-				const items: Uint8Array[][] = new Array(refs.length);
-				for (let k = 0; k < refs.length; k++) {
-					const blk = bufs[k];
-					const ref = refs[k]!;
-					if (!blk || blk.byteLength !== ref.bytes) {
-						throw new CorruptEntryError(`missing or truncated block ${ref.name}`);
-					}
-					items[k] = [blk];
-				}
-				const digests = await hasher.hashMany(items);
-				signal?.throwIfAborted();
-				for (let k = 0; k < refs.length; k++) {
-					const ref = refs[k]!;
-					if (digests[k] !== ref.sha256) {
-						throw new CorruptEntryError(`block checksum mismatch ${ref.name}`);
-					}
-				}
-				for (let k = 0; k < refs.length; k++) {
+			let cancelled = false;
+			const isCancelled = () => cancelled;
+			// Start reading + hashing the tail concurrently with block waves so neither stalls the other.
+			const tailJob: Promise<TailResult> | null = opts?.preVerifiedTail ? null : startTailVerify(hasher, isCancelled);
+			let curReadsP: Promise<WaveReadResult> | null =
+				completeBlocks > 0 ? (opts?.prefetchedWave0 ?? startWaveRead(0)) : null;
+			let nextReadsP: Promise<WaveReadResult> | null = null;
+			try {
+				for (let start = 0; start < completeBlocks; start += waveSize) {
 					signal?.throwIfAborted();
-					const blk = bufs[k]!;
-					const blockIdx = start + k;
-					let bOff = 0;
-					for (let i = 0; i < globalParts; i++) {
-						const sliceLen = hdr.blockTokens * hdr.globalStrides[i]!;
-						await writer.writeGlobalSlice(i, blockIdx * sliceLen, blk.subarray(bOff, bOff + sliceLen));
-						bOff += sliceLen;
+					const end = Math.min(completeBlocks, start + waveSize);
+					const refs = hdr.blocks.slice(start, end);
+					const readRes = await curReadsP!;
+					curReadsP = null;
+					signal?.throwIfAborted();
+					if (!readRes.ok) throw readRes.err;
+					const bufs = readRes.bufs;
+					// Prefetch next wave from OPFS while hashing & streaming the current wave.
+					if (end < completeBlocks) nextReadsP = startWaveRead(end);
+					const items: Uint8Array[][] = new Array(refs.length);
+					for (let k = 0; k < refs.length; k++) {
+						const blk = bufs[k];
+						const ref = refs[k]!;
+						if (!blk || blk.byteLength !== ref.bytes) {
+							throw new CorruptEntryError(`missing or truncated block ${ref.name}`);
+						}
+						items[k] = [blk];
 					}
-					if (bOff !== blk.byteLength) throw new CorruptEntryError("block slice lengths do not add up");
+					const digests = await hasher.hashMany(items);
+					signal?.throwIfAborted();
+					for (let k = 0; k < refs.length; k++) {
+						const ref = refs[k]!;
+						if (digests[k] !== ref.sha256) {
+							throw new CorruptEntryError(`block checksum mismatch ${ref.name}`);
+						}
+					}
+					for (let k = 0; k < refs.length; k++) {
+						signal?.throwIfAborted();
+						const blk = bufs[k]!;
+						const blockIdx = start + k;
+						// Only interrupt a block if the next boundary would abort. A composed import
+						// with a preverified tail finishes both models once its last block starts.
+						const blockSignal = opts?.preVerifiedTail && blockIdx + 1 === completeBlocks ? undefined : signal;
+						let bOff = 0;
+						for (let i = 0; i < globalParts; i++) {
+							const sliceLen = hdr.blockTokens * hdr.globalStrides[i]!;
+							await writer.writeGlobalSlice(i, blockIdx * sliceLen, blk.subarray(bOff, bOff + sliceLen), blockSignal);
+							bOff += sliceLen;
+						}
+						if (bOff !== blk.byteLength) throw new CorruptEntryError("block slice lengths do not add up");
+					}
+					curReadsP = nextReadsP;
+					nextReadsP = null;
 				}
-			}
-			const tail = preVerifiedTail ?? (await readAndVerifyTail(hasher));
-			let tOff = 0;
-			for (let i = 0; i < globalParts; i++) {
-				const base = completeBlocks * hdr.blockTokens * hdr.globalStrides[i]!;
-				const rem = targetShape.partLengths[i]! - base;
-				if (rem > 0) {
-					if (tOff + rem > tail.byteLength) throw new CorruptEntryError("tail part lengths do not add up");
-					await writer.writeGlobalSlice(i, base, tail.subarray(tOff, tOff + rem));
-					tOff += rem;
+				let tail: Uint8Array;
+				if (opts?.preVerifiedTail) {
+					tail = opts.preVerifiedTail;
+				} else {
+					const tailRes = await tailJob!;
+					signal?.throwIfAborted();
+					if (!tailRes.ok) throw tailRes.err;
+					tail = tailRes.tail;
 				}
+				let tOff = 0;
+				for (let i = 0; i < globalParts; i++) {
+					const base = completeBlocks * hdr.blockTokens * hdr.globalStrides[i]!;
+					const rem = targetShape.partLengths[i]! - base;
+					if (rem > 0) {
+						if (tOff + rem > tail.byteLength) throw new CorruptEntryError("tail part lengths do not add up");
+						await writer.writeGlobalSlice(i, base, tail.subarray(tOff, tOff + rem));
+						tOff += rem;
+					}
+				}
+				const snapLen = targetShape.partLengths[globalParts]!;
+				if (tOff + snapLen > tail.byteLength) throw new CorruptEntryError("tail snapshot length mismatch");
+				if (hdr.dedupChildIndex !== 0 && tOff + snapLen !== tail.byteLength) {
+					throw new CorruptEntryError("tail part lengths do not add up");
+				}
+				await writer.writeSnapshot(tail.subarray(tOff, tOff + snapLen));
+			} finally {
+				cancelled = true;
+				// In-flight prefetch jobs wrap rejections into tagged results; touch them so nothing stays unobserved.
+				if (curReadsP) void curReadsP.catch(() => {});
+				if (nextReadsP) void nextReadsP.catch(() => {});
+				if (tailJob) void tailJob.catch(() => {});
 			}
-			const snapLen = targetShape.partLengths[globalParts]!;
-			if (tOff + snapLen > tail.byteLength) throw new CorruptEntryError("tail snapshot length mismatch");
-			if (hdr.dedupChildIndex !== 0 && tOff + snapLen !== tail.byteLength) {
-				throw new CorruptEntryError("tail part lengths do not add up");
-			}
-			await writer.writeSnapshot(tail.subarray(tOff, tOff + snapLen));
 		};
 
 		const runStream = async (hasher: PieceHasher): Promise<void> => {
@@ -2048,7 +2838,15 @@ export class InklingKvPrefixStore {
 				if (!target.importComposedStateStream || (targetShape.children?.length ?? 0) > 0) {
 					throw new Error("composed streaming restore unsupported by target");
 				}
-				const tail = await readAndVerifyTail(hasher);
+				// Overlap wave 0 OPFS reads with tail read & verification; target GPU KV stays untouched until validateChildren passes.
+				const wave0P = completeBlocks > 0 ? startWaveRead(0) : null;
+				let tail: Uint8Array;
+				try {
+					tail = await readAndVerifyTail(hasher);
+				} catch (err) {
+					if (wave0P) void wave0P.catch(() => {});
+					throw err;
+				}
 				let tOff = 0;
 				for (let i = 0; i < globalParts; i++) {
 					const base = completeBlocks * hdr.blockTokens * hdr.globalStrides[i]!;
@@ -2066,23 +2864,36 @@ export class InklingKvPrefixStore {
 					walk(childShape);
 					const childParts: Uint8Array[] = [];
 					for (const len of lengths) {
-						if (tOff + len > tail.byteLength) throw new CorruptEntryError("tail child part lengths do not add up");
+						if (tOff + len > tail.byteLength) {
+							if (wave0P) void wave0P.catch(() => {});
+							throw new CorruptEntryError("tail child part lengths do not add up");
+						}
 						childParts.push(tail.subarray(tOff, tOff + len));
 						tOff += len;
 					}
 					extraChildren.push(rebuild(childShape, childParts, { i: 0 }));
 				}
-				if (tOff !== tail.byteLength) throw new CorruptEntryError("tail part lengths do not add up");
-				await target.importComposedStateStream(
-					hdr.state,
-					async (ctx) => {
-						ctx.validateChildren(extraChildren);
-						await ctx.streamChild0((writer) => streamBlocksAndTargetTail(hasher, writer, tail));
-						await ctx.finishChildren();
-					},
-					prefixTokens,
-					preserveSnapshotsThrough,
-				);
+				if (tOff !== tail.byteLength) {
+					if (wave0P) void wave0P.catch(() => {});
+					throw new CorruptEntryError("tail part lengths do not add up");
+				}
+				try {
+					await target.importComposedStateStream(
+						hdr.state,
+						async (ctx) => {
+							ctx.validateChildren(extraChildren);
+							await ctx.streamChild0((writer) =>
+								streamBlocksAndTargetTail(hasher, writer, { preVerifiedTail: tail, prefetchedWave0: wave0P }),
+							);
+							await ctx.finishChildren();
+						},
+						prefixTokens,
+						preserveSnapshotsThrough,
+					);
+				} catch (err) {
+					if (wave0P) void wave0P.catch(() => {});
+					throw err;
+				}
 				return;
 			}
 			if (!target.importStateStream) throw new Error("streaming restore unsupported by target");
@@ -2273,6 +3084,12 @@ export class InklingKvPrefixStore {
 
 	private readonly partialIndexes = new WeakSet<IndexEntry[]>();
 
+	private clearAdmittedCache(): void {
+		this.admittedIndex = null;
+		this.admittedRevision = null;
+		this.admittedManifestNames = null;
+	}
+
 	private async writableEntries(admitted = false): Promise<IndexEntry[] | null> {
 		for (let attempt = 0; attempt < 2; attempt++) {
 			const index = this.entries(admitted);
@@ -2285,18 +3102,74 @@ export class InklingKvPrefixStore {
 		return null;
 	}
 
-	private readRevision(): Promise<string | null> {
-		return (this.revisionCheck ??= (async () => {
+	/**
+	 * Fetch a coherent admitted `(list, listed)` pair using a single `storage.list()` call.
+	 * When holding `withAdmission`, reuses the cached `admittedIndex` iff both the direct post-lock
+	 * revision read and the exact manifest filename set in `listed` match verbatim; otherwise rescans
+	 * from `listed` without listing storage a second time.
+	 */
+	private async writableSnapshot(admitted: boolean): Promise<{ list: IndexEntry[]; listed: Set<string> } | null> {
+		for (let attempt = 0; attempt < 2; attempt++) {
+			let names: string[];
+			let revision: string | null = null;
+			const canReuseAdmitted =
+				admitted &&
+				Boolean(this.storage.withAdmission) &&
+				this.admittedIndex !== null &&
+				this.admittedRevision !== null &&
+				this.admittedManifestNames !== null;
 			try {
-				const bytes = await this.storage.read(await this.revisionName, 0, 64);
-				const revision = bytes ? dec.decode(bytes) : "";
-				return HEX64_RE.test(revision) ? revision : "";
+				if (canReuseAdmitted) {
+					const [listRes, revRes] = await Promise.all([this.storage.list(), this.readRevisionDirect()]);
+					names = listRes;
+					revision = revRes;
+				} else {
+					names = await this.storage.list();
+				}
 			} catch {
-				return null;
-			} finally {
-				this.revisionCheck = null;
+				this.clearAdmittedCache();
+				continue;
 			}
-		})());
+			const listed = new Set(names);
+			if (
+				canReuseAdmitted &&
+				this.admittedIndex !== null &&
+				this.admittedRevision !== null &&
+				this.admittedManifestNames !== null &&
+				revision !== null &&
+				revision === this.admittedRevision &&
+				sameNameSet(extractManifestNames(listed), this.admittedManifestNames)
+			) {
+				return { list: [...this.admittedIndex], listed };
+			}
+			if (admitted) this.clearAdmittedCache();
+			let scanned: IndexEntry[];
+			try {
+				scanned = await this.scan(admitted, listed);
+			} catch {
+				continue;
+			}
+			if (!this.partialIndexes.has(scanned)) {
+				return { list: scanned, listed };
+			}
+		}
+		return null;
+	}
+
+	private async readRevisionDirect(): Promise<string | null> {
+		try {
+			const bytes = await this.storage.read(await this.revisionName, 0, 64);
+			const revision = bytes ? dec.decode(bytes) : "";
+			return HEX64_RE.test(revision) ? revision : "";
+		} catch {
+			return null;
+		}
+	}
+
+	private readRevision(): Promise<string | null> {
+		return (this.revisionCheck ??= this.readRevisionDirect().finally(() => {
+			this.revisionCheck = null;
+		}));
 	}
 
 	private entries(admitted = false): Promise<IndexEntry[]> {
@@ -2349,10 +3222,20 @@ export class InklingKvPrefixStore {
 		let header: EntryHeader;
 		try { header = JSON.parse(dec.decode(hb)) as EntryHeader; }
 		catch { return "malformed"; }
-		if (!header || typeof header !== "object" || typeof header.modelKey !== "string") return "malformed";
+		if (!header || typeof header !== "object" || Array.isArray(header) || typeof header.modelKey !== "string") return "malformed";
 		if (header.modelKey !== this.modelKey) return undefined;
 		if (magic === MAGIC) {
-			if (header.version !== 1 || !Number.isSafeInteger(header.tokens) || header.tokens < 1 || !validShape(header.state)) return "malformed";
+			if (
+				header.version !== 1 ||
+				!Number.isSafeInteger(header.tokens) ||
+				header.tokens < 1 ||
+				!validShape(header.state) ||
+				typeof header.partsSha256 !== "string" ||
+				!HEX64_RE.test(header.partsSha256) ||
+				!Number.isFinite(header.createdAt) ||
+				(header.chat !== undefined && typeof header.chat !== "boolean") ||
+				(header.optional !== undefined && typeof header.optional !== "boolean")
+			) return "malformed";
 		} else if (magic === MAGIC_V3) {
 			const modelTag = await this.getModelTag();
 			if (!validHeaderV3(header, modelTag)) return "malformed";
@@ -2361,7 +3244,9 @@ export class InklingKvPrefixStore {
 			if (!validHeaderV2(header, modelTag)) return "malformed";
 		}
 		const tokenStart = 12 + headerBytes;
-		const tokenEnd = tokenStart + header.tokens * 4;
+		const tokenBytes = header.tokens * 4;
+		const tokenEnd = tokenStart + tokenBytes;
+		if (!Number.isSafeInteger(tokenBytes) || !Number.isSafeInteger(tokenEnd)) return "malformed";
 		const tb = wholeManifest && (tokenEnd <= wholeManifest.byteLength || wholeManifest.byteLength < V2_SCAN_PREFETCH_BYTES)
 			? (tokenEnd <= wholeManifest.byteLength ? wholeManifest.subarray(tokenStart, tokenEnd) : wholeManifest.subarray(tokenStart))
 			: await this.storage.read(name, tokenStart, tokenEnd);
@@ -2376,17 +3261,18 @@ export class InklingKvPrefixStore {
 				: name === canonical || (header.version === 2 && name === v2ManifestName(canonical));
 		if (!nameMatches || header.state.position !== header.tokens) return "malformed";
 		const manifestBytes = tokenEnd;
+		const payloadBytes = totalPartBytes(header.state);
+		const bytes = manifestBytes + payloadBytes;
+		if (!Number.isSafeInteger(payloadBytes) || !Number.isSafeInteger(bytes)) return "malformed";
 		if (header.version === 2 || header.version === 3) {
-			return { name, header, tokens, bytes: manifestBytes + totalPartBytes(header.state), manifestBytes };
+			return { name, header, tokens, bytes, manifestBytes };
 		}
-		const bytes = manifestBytes + totalPartBytes(header.state);
 		return { name, header, tokens, bytes, manifestBytes: bytes };
 	}
 
-	private async scan(admitted: boolean): Promise<IndexEntry[]> {
-		const names = (await this.storage.list()).filter(
-			(name) => name.endsWith(SUFFIX) || name.endsWith(V2_SUFFIX) || name.endsWith(COMPOSED_SUFFIX) || name.endsWith(V3_SUFFIX),
-		);
+	private async scan(admitted: boolean, prelisted?: Set<string>): Promise<IndexEntry[]> {
+		const rawNames = prelisted ? [...prelisted] : await this.storage.list();
+		const names = rawNames.filter(isManifestFilename);
 		const results = new Array<IndexEntry | undefined>(names.length);
 		let partial = false;
 		await runPool(names, BLOCK_IO_CONCURRENCY, async (name, idx) => {
@@ -2399,6 +3285,7 @@ export class InklingKvPrefixStore {
 						if (current !== "malformed") return current;
 						if (!mayRemove) throw new Error("cleanup requires admission");
 						await this.storage.remove(name);
+						prelisted?.delete(name);
 						return undefined;
 					};
 					entry = !admitted && this.storage.withAdmission
@@ -2423,15 +3310,32 @@ export function parseKvEntryHeader(file: Uint8Array): { header: EntryHeaderV1; t
 	const headerBytes = new DataView(file.buffer, file.byteOffset, 12).getUint32(8, true);
 	if (headerBytes > 1 << 20 || 12 + headerBytes > file.byteLength) throw new Error("bad KV entry header length");
 	const header = JSON.parse(dec.decode(file.subarray(12, 12 + headerBytes))) as EntryHeader;
-	if (!header || typeof header !== "object" || Array.isArray(header) || header.version !== 1 || typeof header.modelKey !== "string" || !Number.isSafeInteger(header.tokens) || header.tokens < 1 || !validShape(header.state)) {
+	if (
+		!header ||
+		typeof header !== "object" ||
+		Array.isArray(header) ||
+		header.version !== 1 ||
+		typeof header.modelKey !== "string" ||
+		!Number.isSafeInteger(header.tokens) ||
+		header.tokens < 1 ||
+		!validShape(header.state) ||
+		!Number.isFinite(header.createdAt) ||
+		(header.chat !== undefined && typeof header.chat !== "boolean") ||
+		(header.optional !== undefined && typeof header.optional !== "boolean")
+	) {
 		throw new Error("bad KV entry header");
 	}
 	if (header.state.position !== header.tokens) throw new Error("KV entry position mismatch");
 	if (typeof header.partsSha256 !== "string" || !/^[0-9a-f]{64}$/.test(header.partsSha256)) throw new Error("bad KV entry checksum field");
-	const tokenEnd = 12 + headerBytes + header.tokens * 4;
+	const tokenBytes = header.tokens * 4;
+	const tokenEnd = 12 + headerBytes + tokenBytes;
+	if (!Number.isSafeInteger(tokenBytes) || !Number.isSafeInteger(tokenEnd)) throw new Error("bad KV entry size");
 	if (tokenEnd > file.byteLength) throw new Error("short KV entry token list");
+	const payloadBytes = totalPartBytes(header.state);
+	const bytes = tokenEnd + payloadBytes;
+	if (!Number.isSafeInteger(payloadBytes) || !Number.isSafeInteger(bytes)) throw new Error("bad KV entry size");
 	const tokens = new Uint32Array(file.slice(12 + headerBytes, tokenEnd).buffer);
-	return { header, tokens, tokenEnd, bytes: tokenEnd + totalPartBytes(header.state) };
+	return { header, tokens, tokenEnd, bytes };
 }
 
 /** One downloadable seed entry in a `kv-prefix/index.json`. */
@@ -2474,6 +3378,61 @@ const SEED_STALL_TIMEOUT_MS = 30_000;
 
 const RANGE_FALLBACK = Symbol("seed-range-fallback");
 
+function parseStrictContentLength(raw: string | null): number | null | "invalid" {
+	if (raw === null) return null;
+	const trimmed = raw.trim();
+	if (!/^\d+$/.test(trimmed)) return "invalid";
+	const n = Number(trimmed);
+	return Number.isSafeInteger(n) ? n : "invalid";
+}
+
+function seedAbortReason(signal: AbortSignal): unknown {
+	return signal.reason !== undefined ? signal.reason : new DOMException("Aborted", "AbortError");
+}
+
+function awaitWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) {
+		promise.catch(() => {});
+		return Promise.reject(seedAbortReason(signal));
+	}
+	return new Promise<T>((resolve, reject) => {
+		let settled = false;
+		const onAbort = () => {
+			if (settled) return;
+			settled = true;
+			promise.catch(() => {});
+			reject(seedAbortReason(signal));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				if (settled) return;
+				settled = true;
+				signal.removeEventListener("abort", onAbort);
+				if (signal.aborted) reject(seedAbortReason(signal));
+				else resolve(value);
+			},
+			(err) => {
+				if (settled) return;
+				settled = true;
+				signal.removeEventListener("abort", onAbort);
+				reject(signal.aborted ? seedAbortReason(signal) : err);
+			},
+		);
+	});
+}
+
+async function readArrayBufferWithSignal(res: Response, signal: AbortSignal): Promise<ArrayBuffer> {
+	signal.throwIfAborted();
+	let pending: Promise<ArrayBuffer>;
+	try {
+		pending = Promise.resolve(res.arrayBuffer());
+	} catch (err) {
+		return Promise.reject(signal.aborted ? seedAbortReason(signal) : err);
+	}
+	return awaitWithAbortSignal(pending, signal);
+}
+
 /** Bound one request's idle time, including the wait for headers. Active downloads can take longer. */
 async function fetchSeedResponse<T>(
 	doFetch: typeof fetch,
@@ -2482,8 +3441,11 @@ async function fetchSeedResponse<T>(
 	stallMs: number,
 	read: (res: Response, signal: AbortSignal, touch: () => void) => Promise<T>,
 ): Promise<T> {
+	if (init.signal?.aborted) init.signal.throwIfAborted();
 	const idle = new AbortController();
-	const signal = init.signal ? AbortSignal.any([init.signal, idle.signal]) : idle.signal;
+	const onOuterAbort = () => idle.abort(init.signal ? seedAbortReason(init.signal) : undefined);
+	init.signal?.addEventListener("abort", onOuterAbort, { once: true });
+	const signal = idle.signal;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const touch = () => {
 		clearTimeout(timer);
@@ -2491,15 +3453,44 @@ async function fetchSeedResponse<T>(
 		timer = setTimeout(() => idle.abort(new Error("Prompt seed download stalled")), stallMs);
 	};
 	touch();
+	let res: Response | null = null;
+	let adoptedRes = false;
+	let readStarted = false;
 	try {
-		const res = await doFetch(url, { ...init, signal });
+		const fetchP = Promise.resolve().then(() => doFetch(url, { ...init, signal }));
+		fetchP.then(
+			(lateRes) => {
+				if (!adoptedRes && signal.aborted && lateRes?.body && !lateRes.body.locked) {
+					void lateRes.body.cancel(seedAbortReason(signal)).catch(() => {});
+				}
+			},
+			() => {},
+		);
+		res = await awaitWithAbortSignal(fetchP, signal);
+		adoptedRes = true;
+		if (signal.aborted) {
+			if (res.body && !res.body.locked) {
+				void res.body.cancel(seedAbortReason(signal)).catch(() => {});
+			}
+			signal.throwIfAborted();
+		}
 		touch();
+		readStarted = true;
 		return await read(res, signal, touch);
+	} catch (err) {
+		if (!readStarted && res?.body && !res.body.locked) {
+			void res.body.cancel(signal.aborted ? seedAbortReason(signal) : undefined).catch(() => {});
+		}
+		if (init.signal?.aborted) init.signal.throwIfAborted();
+		if (signal.aborted) signal.throwIfAborted();
+		throw err;
 	} finally {
 		clearTimeout(timer);
+		init.signal?.removeEventListener("abort", onOuterAbort);
 	}
 }
 
+// Seed response cleanup requests cancellation without waiting for the underlying source to finish.
 /**
  * Stream a bounded response body directly into `dst` starting at `offset`, returning the exact number of bytes read
  * or `null` if the body exceeds `limit`.
@@ -2513,44 +3504,55 @@ async function readBodyInto(
 	touch: () => void,
 ): Promise<number | null> {
 	if (signal.aborted) {
-		await res.body?.cancel(signal.reason).catch(() => {});
+		void res.body?.cancel(seedAbortReason(signal)).catch(() => {});
 		signal.throwIfAborted();
 	}
-	const declared = Number(res.headers.get("content-length"));
-	if (!res.headers.get("content-encoding") && Number.isFinite(declared) && declared > limit) {
-		await res.body?.cancel().catch(() => {});
+	const declared = parseStrictContentLength(res.headers.get("content-length"));
+	if (!res.headers.get("content-encoding") && (declared === "invalid" || (declared !== null && declared !== limit))) {
+		void res.body?.cancel().catch(() => {});
 		return null;
 	}
 	if (!res.body) {
-		const all = new Uint8Array(await res.arrayBuffer());
+		const all = new Uint8Array(await readArrayBufferWithSignal(res, signal));
 		signal.throwIfAborted();
 		if (all.byteLength > limit) return null;
 		dst.set(all, offset);
 		return all.byteLength;
 	}
 	const reader = res.body.getReader();
-	const abort = () => { void reader.cancel(signal.reason).catch(() => {}); };
-	signal.addEventListener("abort", abort, { once: true });
 	let complete = false;
+	let cancelled = false;
+	const cancelOnce = (reason?: unknown) => {
+		if (cancelled) return;
+		cancelled = true;
+		void reader.cancel(reason).catch(() => {});
+	};
+	const abort = () => cancelOnce(seedAbortReason(signal));
+	signal.addEventListener("abort", abort, { once: true });
 	try {
 		signal.throwIfAborted();
 		let total = 0;
 		for (;;) {
-			const { done, value } = await reader.read();
+			const { done, value } = await awaitWithAbortSignal(reader.read(), signal);
 			signal.throwIfAborted();
 			if (done) {
 				complete = true;
 				return total;
 			}
-			if (value.byteLength) touch();
+			if (!value || value.byteLength === 0) continue;
+			touch();
 			if (value.byteLength > limit - total) return null;
 			dst.set(value, offset + total);
 			total += value.byteLength;
 		}
 	} finally {
 		signal.removeEventListener("abort", abort);
-		if (!complete) await reader.cancel().catch(() => {});
-		reader.releaseLock();
+		if (!complete) cancelOnce(signal.aborted ? seedAbortReason(signal) : undefined);
+		try {
+			reader.releaseLock();
+		} catch {
+			// Ignore pending-read lock errors when abort/stall interrupted a stalled reader.
+		}
 	}
 }
 
@@ -2569,7 +3571,7 @@ async function fetchSeedFile(
 ): Promise<Uint8Array<ArrayBuffer> | null> {
 	const fetchSingle = () => fetchSeedResponse(doFetch, url, { signal }, stallMs, async (res, readSignal, touch) => {
 		if (!res.ok) {
-			await res.body?.cancel().catch(() => {});
+			void res.body?.cancel().catch(() => {});
 			readSignal.throwIfAborted();
 			throw new Error(`HTTP ${res.status}`);
 		}
@@ -2588,15 +3590,26 @@ async function fetchSeedFile(
 	}
 	if (ranges.length <= 1) return fetchSingle();
 
-	const out = new Uint8Array(expectedBytes);
-	const rangeAbort = new AbortController();
-	const onOuterAbort = () => rangeAbort.abort(signal?.reason);
 	if (signal?.aborted) {
 		signal.throwIfAborted();
 	}
+	const out = new Uint8Array(expectedBytes);
+	const rangeAbort = new AbortController();
+	const onOuterAbort = () => rangeAbort.abort(signal?.reason);
 	signal?.addEventListener("abort", onOuterAbort, { once: true });
+	const rangeFetch: typeof fetch = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+		try {
+			return Promise.resolve(doFetch(input, init)).catch((err) => {
+				if (!signal?.aborted) rangeAbort.abort(err);
+				throw err;
+			});
+		} catch (err) {
+			if (!signal?.aborted) rangeAbort.abort(err);
+			return Promise.reject(err);
+		}
+	}) as typeof fetch;
 	const jobs = ranges.map(({ start, end }) => fetchSeedResponse(
-		doFetch,
+		rangeFetch,
 		url,
 		{
 			signal: rangeAbort.signal,
@@ -2604,33 +3617,45 @@ async function fetchSeedFile(
 		},
 		stallMs,
 		async (res, readSignal, touch) => {
+			if (readSignal.aborted) {
+				void res.body?.cancel(readSignal.reason).catch(() => {});
+				readSignal.throwIfAborted();
+			}
 			if (res.status === 200 || res.status === 416 || res.status === 501) {
-				await res.body?.cancel().catch(() => {});
 				rangeAbort.abort(RANGE_FALLBACK);
+				void res.body?.cancel().catch(() => {});
 				throw RANGE_FALLBACK;
 			}
 			if (res.status !== 206) {
-				await res.body?.cancel().catch(() => {});
-				readSignal.throwIfAborted();
 				const err = new Error(`HTTP ${res.status}`);
 				rangeAbort.abort(err);
+				void res.body?.cancel().catch(() => {});
 				throw err;
 			}
 			const cr = res.headers.get("content-range");
 			if (!cr || cr.trim() !== `bytes ${start}-${end}/${expectedBytes}`) {
-				await res.body?.cancel().catch(() => {});
 				rangeAbort.abort(RANGE_FALLBACK);
+				void res.body?.cancel().catch(() => {});
 				throw RANGE_FALLBACK;
 			}
 			const wantLen = end - start + 1;
-			const read = await readBodyInto(res, out, start, wantLen, readSignal, touch);
+			let read: number | null;
+			try {
+				read = await readBodyInto(res, out, start, wantLen, readSignal, touch);
+			} catch (err) {
+				if (!signal?.aborted) rangeAbort.abort(err);
+				throw err;
+			}
 			if (read !== wantLen) {
 				const err = new Error("seed range length mismatch");
 				rangeAbort.abort(err);
 				throw err;
 			}
 		},
-	));
+	).catch((err) => {
+		if (err !== RANGE_FALLBACK && !signal?.aborted) rangeAbort.abort(err);
+		throw err;
+	}));
 	try {
 		await Promise.all(jobs);
 		signal?.throwIfAborted();
@@ -2639,11 +3664,11 @@ async function fetchSeedFile(
 		// Abort and settle all sibling range requests before falling back or rethrowing so none keep writing into `out`.
 		rangeAbort.abort(signal?.aborted ? signal.reason : err);
 		await Promise.allSettled(jobs);
-		if (signal?.aborted) throw err;
-		if (err === RANGE_FALLBACK || rangeAbort.signal.reason === RANGE_FALLBACK) {
+		signal?.throwIfAborted();
+		if (rangeAbort.signal.reason === RANGE_FALLBACK) {
 			return fetchSingle();
 		}
-		throw err;
+		throw err === RANGE_FALLBACK ? rangeAbort.signal.reason : err;
 	} finally {
 		signal?.removeEventListener("abort", onOuterAbort);
 	}
@@ -2660,44 +3685,55 @@ async function readBodyBounded(
 	touch: () => void,
 ): Promise<Uint8Array<ArrayBuffer> | null> {
 	if (signal.aborted) {
-		await res.body?.cancel(signal.reason).catch(() => {});
+		void res.body?.cancel(seedAbortReason(signal)).catch(() => {});
 		signal.throwIfAborted();
 	}
 	// Fetch exposes decoded bytes, while Content-Length can describe the compressed body.
-	const declared = Number(res.headers.get("content-length"));
-	if (!res.headers.get("content-encoding") && Number.isFinite(declared) && declared > limit) {
-		await res.body?.cancel().catch(() => {});
+	const declared = parseStrictContentLength(res.headers.get("content-length"));
+	if (!res.headers.get("content-encoding") && (declared === "invalid" || (declared !== null && declared > limit))) {
+		void res.body?.cancel().catch(() => {});
 		return null;
 	}
 	if (!res.body) {
-		const all = new Uint8Array(await res.arrayBuffer());
+		const all = new Uint8Array(await readArrayBufferWithSignal(res, signal));
 		signal.throwIfAborted();
 		return all.byteLength > limit ? null : all;
 	}
 	const reader = res.body.getReader();
-	const abort = () => { void reader.cancel(signal.reason).catch(() => {}); };
-	signal.addEventListener("abort", abort, { once: true });
 	let complete = false;
+	let cancelled = false;
+	const cancelOnce = (reason?: unknown) => {
+		if (cancelled) return;
+		cancelled = true;
+		void reader.cancel(reason).catch(() => {});
+	};
+	const abort = () => cancelOnce(seedAbortReason(signal));
+	signal.addEventListener("abort", abort, { once: true });
 	try {
 		signal.throwIfAborted();
 		const out = new Uint8Array(limit);
 		let total = 0;
 		for (;;) {
-			const { done, value } = await reader.read();
+			const { done, value } = await awaitWithAbortSignal(reader.read(), signal);
 			signal.throwIfAborted();
 			if (done) {
 				complete = true;
 				return out.subarray(0, total);
 			}
-			if (value.byteLength) touch();
+			if (!value || value.byteLength === 0) continue;
+			touch();
 			if (value.byteLength > limit - total) return null;
 			out.set(value, total);
 			total += value.byteLength;
 		}
 	} finally {
 		signal.removeEventListener("abort", abort);
-		if (!complete) await reader.cancel().catch(() => {});
-		reader.releaseLock();
+		if (!complete) cancelOnce(signal.aborted ? seedAbortReason(signal) : undefined);
+		try {
+			reader.releaseLock();
+		} catch {
+			// Ignore pending-read lock errors when abort/stall interrupted a stalled reader.
+		}
 	}
 }
 
@@ -2723,6 +3759,7 @@ export async function seedKvPrefixStore(
 		stallTimeoutMs?: number;
 	} = {},
 ): Promise<InklingKvSeedResult> {
+	opts.signal?.throwIfAborted();
 	const doFetch = opts.fetch ?? fetch;
 	const rangeConcurrency = opts.rangeConcurrency ?? SEED_RANGE_CONCURRENCY;
 	const rangeMinBytes = opts.rangeMinBytes ?? SEED_RANGE_MIN_BYTES;
@@ -2732,17 +3769,19 @@ export async function seedKvPrefixStore(
 	try {
 		const body = await fetchSeedResponse(doFetch, indexUrl, { signal: opts.signal, cache: "no-cache" }, stallMs, async (res, signal, touch) => {
 			if (res.ok) return readBodyBounded(res, SEED_INDEX_MAX_BYTES, signal, touch);
-			await res.body?.cancel().catch(() => {});
+			void res.body?.cancel().catch(() => {});
 			signal.throwIfAborted();
 			return null;
 		});
 		if (!body) return result;
-		index = JSON.parse(new TextDecoder().decode(body)) as InklingKvSeedIndex;
+		index = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)) as InklingKvSeedIndex;
 	} catch (err) {
-		if (opts.signal?.aborted) throw err;
+		if (opts.signal?.aborted) opts.signal.throwIfAborted();
 		return result;
 	}
 	if (!index || index.version !== 1 || !Array.isArray(index.entries)) return result;
+	const rawMaxEntries = opts.maxEntries ?? store.maxEntries;
+	const maxEntries = Number.isFinite(rawMaxEntries) ? Math.max(0, Math.floor(rawMaxEntries)) : 0;
 	const wanted = index.entries
 		.filter((e) =>
 			e && typeof e.name === "string" && /^[0-9a-f]{40}\.ikvp$/.test(e.name) && e.modelKey === store.modelKey &&
@@ -2751,13 +3790,17 @@ export async function seedKvPrefixStore(
 			Number.isSafeInteger(e.bytes) && e.bytes > 0 && e.bytes <= store.maxBytes &&
 			typeof e.sha256 === "string" && HEX64_RE.test(e.sha256))
 		.sort((a, b) => b.tokens - a.tokens)
-		.slice(0, opts.maxEntries ?? store.maxEntries);
+		.slice(0, maxEntries);
 	if (wanted.length) store.invalidateIndex();
 	// A request whose prompt starts with one of these entries waits for its turn below rather than reading the prompt
 	// fresh, even while an earlier entry downloads. Each is released when its turn ends, or all at once on abort.
 	const turns = new Map<string, () => void>();
+	const remainingTurns = new Map<string, number>();
 	for (const e of wanted) {
+		if (opts.signal?.aborted) break;
+		remainingTurns.set(e.name, (remainingTurns.get(e.name) ?? 0) + 1);
 		if (turns.has(e.name) || (await store.hasEntryName(e.name).catch(() => false))) continue;
+		if (opts.signal?.aborted) break;
 		store.trackImport?.(e.name, e.tokens, new Promise<void>((resolve) => turns.set(e.name, resolve)));
 	}
 	const releaseAll = () => { for (const release of turns.values()) release(); };
@@ -2790,10 +3833,12 @@ export async function seedKvPrefixStore(
 				if (await job) result.imported++;
 				else result.skipped++;
 			} catch (err) {
-				if (opts.signal?.aborted) throw err;
+				if (opts.signal?.aborted) opts.signal.throwIfAborted();
 				result.failed++;
 			} finally {
-				turns.get(e.name)?.();
+				const left = (remainingTurns.get(e.name) ?? 1) - 1;
+				remainingTurns.set(e.name, left);
+				if (left <= 0) turns.get(e.name)?.();
 			}
 		}
 	} finally {
@@ -2841,13 +3886,290 @@ function isOpfsLockError(error: unknown): boolean {
 	return error !== null && typeof error === "object" && (error as { name?: unknown }).name === "NoModificationAllowedError";
 }
 
+const OPFS_SAH_BATCH_BYTES = 4 << 20;
+const OPFS_SAH_MAX_WORKERS = 4;
+const OPFS_WRITE_WORKER = `let dirHandle = null;
+let largeSah = null;
+let largeName = "";
+let largeExisted = true;
+function errFields(err) {
+	return {
+		errName: err && typeof err.name === "string" ? err.name : "",
+		message: err && typeof err.message === "string" ? err.message : String(err),
+	};
+}
+function closeLargeQuiet() {
+	if (largeSah) {
+		try { largeSah.close(); } catch {}
+		largeSah = null;
+	}
+}
+async function openFileTrackExisted(name) {
+	let existed = true;
+	let handle;
+	try {
+		handle = await dirHandle.getFileHandle(name);
+	} catch (err) {
+		if (!err || err.name !== "NotFoundError") throw err;
+		existed = false;
+		handle = await dirHandle.getFileHandle(name, { create: true });
+	}
+	return { handle, existed };
+}
+async function createSah(handle) {
+	if (typeof handle.createSyncAccessHandle !== "function") {
+		const err = new Error("SyncAccessHandle is not supported");
+		err.name = "NotSupportedError";
+		throw err;
+	}
+	return await handle.createSyncAccessHandle();
+}
+onmessage = async ({ data }) => {
+	const id = data.id;
+	try {
+		if (data.op === "init") {
+			dirHandle = data.dir;
+			const supported =
+				typeof FileSystemFileHandle !== "undefined" &&
+				typeof FileSystemFileHandle.prototype?.createSyncAccessHandle === "function";
+			postMessage({ id, ok: true, supported });
+			return;
+		}
+		if (data.op === "writeBatch") {
+			const { names, buf, offsets, lengths } = data;
+			const created = [];
+			for (let i = 0; i < names.length; i++) {
+				const name = names[i];
+				const len = lengths[i];
+				let sah = null;
+				let existed = true;
+				let trackedNew = false;
+				try {
+					const opened = await openFileTrackExisted(name);
+					existed = opened.existed;
+					if (!existed) {
+						created.push(name);
+						trackedNew = true;
+						postMessage({ id, creating: name });
+					}
+					sah = await createSah(opened.handle);
+					sah.truncate(0);
+					let written = 0;
+					const view = new Uint8Array(buf, offsets[i], len);
+					while (written < len) {
+						const n = sah.write(view.subarray(written), { at: written });
+						if (n <= 0) throw new Error("Short SyncAccessHandle write");
+						written += n;
+					}
+					const closing = sah;
+					sah = null;
+					closing.close();
+				} catch (err) {
+					if (sah) { try { sah.close(); } catch {} }
+					const f = errFields(err);
+					if (!existed && f.errName !== "NoModificationAllowedError") {
+						await dirHandle.removeEntry(name).catch(() => {});
+					}
+					if (trackedNew && created[created.length - 1] === name) created.pop();
+					postMessage({ id, ok: false, failedIndex: i, failedExisted: existed, errName: f.errName, message: f.message, created, buf }, [buf]);
+					return;
+				}
+			}
+			postMessage({ id, ok: true, created, buf }, [buf]);
+			return;
+		}
+		if (data.op === "openLarge") {
+			closeLargeQuiet();
+			largeName = data.name;
+			largeExisted = true;
+			try {
+				const opened = await openFileTrackExisted(largeName);
+				largeExisted = opened.existed;
+				if (!largeExisted) postMessage({ id, creating: largeName });
+				largeSah = await createSah(opened.handle);
+				largeSah.truncate(0);
+				postMessage({ id, ok: true, existed: largeExisted });
+			} catch (err) {
+				closeLargeQuiet();
+				const f = errFields(err);
+				const rm = largeName;
+				const existed = largeExisted;
+				largeName = "";
+				largeExisted = true;
+				if (rm && !existed && f.errName !== "NoModificationAllowedError") {
+					await dirHandle.removeEntry(rm).catch(() => {});
+				}
+				postMessage({ id, ok: false, existed, errName: f.errName, message: f.message });
+			}
+			return;
+		}
+		if (data.op === "writeLargeChunk") {
+			const { buf, length, at } = data;
+			try {
+				if (!largeSah) throw new Error("SyncAccessHandle not open");
+				const view = new Uint8Array(buf, 0, length);
+				let written = 0;
+				while (written < length) {
+					const n = largeSah.write(view.subarray(written), { at: at + written });
+					if (n <= 0) throw new Error("Short SyncAccessHandle write");
+					written += n;
+				}
+				postMessage({ id, ok: true, buf }, [buf]);
+			} catch (err) {
+				closeLargeQuiet();
+				const f = errFields(err);
+				const rm = largeName;
+				const existed = largeExisted;
+				largeName = "";
+				largeExisted = true;
+				if (rm && !existed && f.errName !== "NoModificationAllowedError") {
+					await dirHandle.removeEntry(rm).catch(() => {});
+				}
+				postMessage({ id, ok: false, errName: f.errName, message: f.message, buf }, [buf]);
+			}
+			return;
+		}
+		if (data.op === "closeLarge") {
+			const sah = largeSah;
+			const rm = largeName;
+			const existed = largeExisted;
+			largeSah = null;
+			largeName = "";
+			largeExisted = true;
+			try {
+				if (sah) sah.close();
+				postMessage({ id, ok: true });
+			} catch (err) {
+				const f = errFields(err);
+				if (rm && !existed && f.errName !== "NoModificationAllowedError") {
+					await dirHandle.removeEntry(rm).catch(() => {});
+				}
+				postMessage({ id, ok: false, errName: f.errName, message: f.message });
+			}
+			return;
+		}
+		if (data.op === "abortLarge") {
+			closeLargeQuiet();
+			const rm = largeName;
+			const existed = largeExisted;
+			largeName = "";
+			largeExisted = true;
+			if (rm && !existed) await dirHandle.removeEntry(rm).catch(() => {});
+			postMessage({ id, ok: true });
+			return;
+		}
+	} catch (err) {
+		const f = errFields(err);
+		postMessage({ id, ok: false, errName: f.errName, message: f.message });
+	}
+};`;
+
+function isSahCapabilityErrorName(name: string): boolean {
+	return name === "NotSupportedError" || name === "SecurityError";
+}
+
+function reconstructWorkerError(errName: string, message: string): Error {
+	if (
+		errName === "QuotaExceededError" ||
+		errName === "NoModificationAllowedError" ||
+		errName === "NotSupportedError" ||
+		errName === "SecurityError" ||
+		errName === "AbortError" ||
+		errName === "NotFoundError"
+	) {
+		return new DOMException(message, errName);
+	}
+	if (errName === "TypeError") return new TypeError(message);
+	const err = new Error(message);
+	if (errName) err.name = errName;
+	return err;
+}
+
 /** OPFS-backed storage in one directory (browser main thread or worker). */
 export function createOpfsKvStorage(getDir: () => Promise<FileSystemDirectoryHandle>): InklingKvStorage {
 	let dirP: Promise<FileSystemDirectoryHandle> | null = null;
+	let sahSupported: boolean | null = null;
 	const dir = () => (dirP ??= getDir().catch((error) => {
 		dirP = null;
 		throw error;
 	}));
+	const writeOneTracked = async (
+		name: string,
+		chunks: readonly Uint8Array[],
+		createdNames?: Set<string>,
+		assumeNew = false,
+	): Promise<void> => {
+		const d = await dir();
+		let existed = !assumeNew;
+		let handle: FileSystemFileHandle;
+		try {
+			handle = await d.getFileHandle(name);
+		} catch (err) {
+			if (!isOpfsNotFoundError(err)) throw err;
+			existed = false;
+			handle = await d.getFileHandle(name, { create: true });
+		}
+		let w: FileSystemWritableFileStream | null = null;
+		try {
+			w = await handle.createWritable();
+			let smallTotal = 0;
+			let nonEmpty = 0;
+			let only: Uint8Array | undefined;
+			for (const c of chunks) {
+				if (c.byteLength === 0) continue;
+				if (c.byteLength < OPFS_WRITE_COALESCE_BYTES) smallTotal += c.byteLength;
+				nonEmpty++;
+				only = c;
+			}
+			if (nonEmpty === 1 && only) {
+				const buf = only.buffer instanceof ArrayBuffer ? only as Uint8Array<ArrayBuffer> : only.slice();
+				await w.write(buf);
+			} else if (nonEmpty > 1) {
+				let scratch: Uint8Array<ArrayBuffer> | null = null;
+				let filled = 0;
+				const flush = async () => {
+					if (filled === 0 || !scratch) return;
+					await w!.write(scratch.subarray(0, filled));
+					filled = 0;
+				};
+				for (const c of chunks) {
+					if (c.byteLength === 0) continue;
+					if (c.byteLength >= OPFS_WRITE_COALESCE_BYTES) {
+						await flush();
+						const buf = c.buffer instanceof ArrayBuffer ? c as Uint8Array<ArrayBuffer> : c.slice();
+						await w.write(buf);
+						continue;
+					}
+					if (!scratch) scratch = new Uint8Array(Math.min(smallTotal, OPFS_WRITE_COALESCE_BYTES));
+					if (filled + c.byteLength > scratch.byteLength) await flush();
+					scratch.set(c, filled);
+					filled += c.byteLength;
+				}
+				await flush();
+			}
+			await w.close();
+			if (!existed) createdNames?.add(name);
+		} catch (err) {
+			if (w) await w.abort().catch(() => {});
+			if (!existed && !isOpfsLockError(err)) await d.removeEntry(name).catch(() => {});
+			throw err;
+		}
+	};
+	const writeOne = (name: string, chunks: readonly Uint8Array[]): Promise<void> => writeOneTracked(name, chunks);
+	const writeFallback = async (
+		items: readonly { name: string; chunks: readonly Uint8Array[] }[],
+		createdNames?: Set<string>,
+	): Promise<void> => {
+		const small: { name: string; chunks: readonly Uint8Array[] }[] = [];
+		const large: { name: string; chunks: readonly Uint8Array[] }[] = [];
+		for (const item of items) {
+			const len = item.chunks.reduce((s, c) => s + c.byteLength, 0);
+			if (len > LARGE_BLOCK_WRITE_BYTES) large.push(item);
+			else small.push(item);
+		}
+		await runPool(small, BLOCK_IO_CONCURRENCY, (item) => writeOneTracked(item.name, item.chunks, createdNames));
+		for (const item of large) await writeOneTracked(item.name, item.chunks, createdNames);
+	};
 	return {
 		...(typeof navigator !== "undefined" && navigator.locks ? {
 			async withAdmission<T>(key: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -2870,60 +4192,419 @@ export function createOpfsKvStorage(getDir: () => Promise<FileSystemDirectoryHan
 				return undefined;
 			}
 		},
-		async write(name, chunks) {
-			const d = await dir();
-			let existed = true;
-			let handle: FileSystemFileHandle;
-			try {
-				handle = await d.getFileHandle(name);
-			} catch (err) {
-				if (!isOpfsNotFoundError(err)) throw err;
-				existed = false;
-				handle = await d.getFileHandle(name, { create: true });
+		write: writeOne,
+		async writeBlocks(items) {
+			if (items.length === 0) return;
+			const createdNames = new Set<string>();
+			const cleanupCreated = async (): Promise<void> => {
+				if (createdNames.size === 0) return;
+				const d = await dir().catch(() => null);
+				if (!d) return;
+				await Promise.allSettled([...createdNames].map((name) => d.removeEntry(name).catch(() => {})));
+				createdNames.clear();
+			};
+			if (
+				sahSupported === false ||
+				typeof Worker !== "function" ||
+				typeof Blob !== "function" ||
+				typeof URL === "undefined" ||
+				typeof URL.createObjectURL !== "function"
+			) {
+				try {
+					await writeFallback(items, createdNames);
+				} catch (err) {
+					await cleanupCreated();
+					throw err;
+				}
+				return;
 			}
-			let w: FileSystemWritableFileStream | null = null;
-			try {
-				w = await handle.createWritable();
-				let smallTotal = 0;
-				let nonEmpty = 0;
-				let only: Uint8Array | undefined;
-				for (const c of chunks) {
-					if (c.byteLength === 0) continue;
-					if (c.byteLength < OPFS_WRITE_COALESCE_BYTES) smallTotal += c.byteLength;
-					nonEmpty++;
-					only = c;
+			const d = await dir();
+			const sized = items.map((item) => ({
+				item,
+				len: item.chunks.reduce((s, c) => s + c.byteLength, 0),
+			}));
+			const largeEntries = sized.filter((e) => e.len > OPFS_SAH_BATCH_BYTES);
+			const smallEntries = sized.filter((e) => e.len <= OPFS_SAH_BATCH_BYTES);
+			const hw =
+				typeof navigator !== "undefined" &&
+				typeof navigator.hardwareConcurrency === "number" &&
+				Number.isFinite(navigator.hardwareConcurrency)
+					? Math.floor(navigator.hardwareConcurrency)
+					: OPFS_SAH_MAX_WORKERS;
+			const maxW = Math.max(1, Math.min(OPFS_SAH_MAX_WORKERS, hw));
+			const targetWorkers =
+				items.length <= 2
+					? Math.min(maxW, items.length)
+					: items.length <= 24
+						? Math.min(maxW, 2)
+						: items.length <= 64
+							? Math.min(maxW, 3)
+							: maxW;
+
+			type BulkTask =
+				| { kind: "large"; item: { name: string; chunks: readonly Uint8Array[] }; len: number }
+				| { kind: "batch"; entries: { item: { name: string; chunks: readonly Uint8Array[] }; len: number }[]; totalBytes: number };
+
+			const tasks: BulkTask[] = [];
+			// Schedule large tails first so one worker streams the tail while sibling workers write small block batches.
+			for (const e of largeEntries) tasks.push({ kind: "large", item: e.item, len: e.len });
+			const maxBatchFiles = Math.min(24, Math.max(4, Math.ceil(smallEntries.length / Math.max(1, targetWorkers * 4))));
+			let si = 0;
+			while (si < smallEntries.length) {
+				const batch: typeof smallEntries = [];
+				let totalBytes = 0;
+				while (si < smallEntries.length && batch.length < maxBatchFiles) {
+					const next = smallEntries[si]!;
+					if (batch.length > 0 && totalBytes + next.len > OPFS_SAH_BATCH_BYTES) break;
+					batch.push(next);
+					totalBytes += next.len;
+					si++;
 				}
-				if (nonEmpty === 1 && only) {
-					const buf = only.buffer instanceof ArrayBuffer ? only as Uint8Array<ArrayBuffer> : only.slice();
-					await w.write(buf);
-				} else if (nonEmpty > 1) {
-					let scratch: Uint8Array<ArrayBuffer> | null = null;
-					let filled = 0;
-					const flush = async () => {
-						if (filled === 0 || !scratch) return;
-						await w!.write(scratch.subarray(0, filled));
-						filled = 0;
-					};
-					for (const c of chunks) {
-						if (c.byteLength === 0) continue;
-						if (c.byteLength >= OPFS_WRITE_COALESCE_BYTES) {
-							await flush();
-							const buf = c.buffer instanceof ArrayBuffer ? c as Uint8Array<ArrayBuffer> : c.slice();
-							await w.write(buf);
-							continue;
+				tasks.push({ kind: "batch", entries: batch, totalBytes });
+			}
+			const workerCount = Math.min(targetWorkers, tasks.length);
+
+			let url = "";
+			const workers: Worker[] = [];
+			const completed = new Set<string>();
+			let fallbackToWritable = false;
+
+			interface WorkerReply {
+				id: number;
+				ok?: boolean;
+				creating?: string;
+				supported?: boolean;
+				existed?: boolean;
+				created?: string[];
+				failedIndex?: number;
+				failedExisted?: boolean;
+				errName?: string;
+				message?: string;
+				buf?: ArrayBuffer;
+			}
+			const makeRpc = (w: Worker, onCreating: (name: string) => void) => {
+				let nextId = 1;
+				let fatalError: Error | null = null;
+				let inFlight: {
+					id: number;
+					resolve: (reply: WorkerReply) => void;
+					reject: (err: unknown) => void;
+				} | null = null;
+				const failWorker = (err: Error) => {
+					if (!fatalError) fatalError = err;
+					const pending = inFlight;
+					inFlight = null;
+					pending?.reject(fatalError);
+				};
+				const onMessage = (ev: MessageEvent<WorkerReply>) => {
+					const pending = inFlight;
+					const raw = ev.data as unknown;
+					if (!pending || raw === null || typeof raw !== "object" || Array.isArray(raw)) return;
+					const msg = raw as WorkerReply;
+					if (msg.id !== pending.id) return;
+					if (msg.creating !== undefined) {
+						if (typeof msg.creating === "string" && msg.creating.length > 0) {
+							onCreating(msg.creating);
 						}
-						if (!scratch) scratch = new Uint8Array(Math.min(smallTotal, OPFS_WRITE_COALESCE_BYTES));
-						if (filled + c.byteLength > scratch.byteLength) await flush();
-						scratch.set(c, filled);
-						filled += c.byteLength;
+						return;
 					}
-					await flush();
+					if (typeof msg.ok !== "boolean") {
+						failWorker(new Error("Malformed OPFS write worker reply"));
+						return;
+					}
+					inFlight = null;
+					pending.resolve(msg);
+				};
+				const onError = (ev: ErrorEvent) => {
+					ev?.preventDefault?.();
+					failWorker(new Error(ev?.message || "OPFS write worker error"));
+				};
+				const onMsgErr = () => {
+					failWorker(new Error("OPFS write worker message deserialization error"));
+				};
+				w.addEventListener("message", onMessage);
+				w.addEventListener("error", onError);
+				w.addEventListener("messageerror", onMsgErr);
+				const dispose = () => {
+					try { w.removeEventListener("message", onMessage); } catch {}
+					try { w.removeEventListener("error", onError); } catch {}
+					try { w.removeEventListener("messageerror", onMsgErr); } catch {}
+					failWorker(new Error("OPFS write worker terminated"));
+				};
+				const rpc = (msg: Record<string, unknown>, transfer?: Transferable[]): Promise<WorkerReply> => {
+					if (fatalError) return Promise.reject(fatalError);
+					return new Promise<WorkerReply>((resolve, reject) => {
+						const id = nextId++;
+						inFlight = { id, resolve, reject };
+						try {
+							w.postMessage({ ...msg, id }, transfer ?? []);
+						} catch (err) {
+							if (inFlight?.id === id) inFlight = null;
+							reject(err);
+						}
+					});
+				};
+				return { rpc, dispose };
+			};
+
+			type RpcHandle = ReturnType<typeof makeRpc>;
+			const handles: RpcHandle[] = [];
+			let terminalError: unknown = null;
+			try {
+				let spawnFailed = false;
+				try {
+					url = URL.createObjectURL(new Blob([OPFS_WRITE_WORKER], { type: "text/javascript" }));
+					for (let i = 0; i < workerCount; i++) {
+						const w = new Worker(url);
+						workers.push(w);
+						handles.push(makeRpc(w, (name) => createdNames.add(name)));
+					}
+				} catch (err) {
+					spawnFailed = true;
+					const name = err instanceof Error ? err.name : "";
+					if (sahSupported === null || isSahCapabilityErrorName(name)) sahSupported = false;
+					fallbackToWritable = true;
 				}
-				await w.close();
+				if (!spawnFailed) {
+				const rpcs = handles.map((h) => h.rpc);
+				const inits = await Promise.allSettled(rpcs.map((rpc) => rpc({ op: "init", dir: d })));
+				const unsupported = inits.some((res) => res.status === "fulfilled" &&
+					((res.value.ok && res.value.supported === false) ||
+					 (!res.value.ok && isSahCapabilityErrorName(res.value.errName ?? ""))));
+				const allRejected = inits.every((res) => res.status === "rejected");
+				const ready = inits.every((res) => res.status === "fulfilled" && res.value.ok && res.value.supported);
+				if (!ready) {
+					if (unsupported || (sahSupported === null && allRejected)) sahSupported = false;
+					fallbackToWritable = true;
+				} else {
+					sahSupported = true;
+					let cursor = 0;
+					let hardError: unknown = null;
+					const hasHardError = () => hardError !== null || fallbackToWritable;
+
+					const runWorker = async (rpc: RpcHandle["rpc"]): Promise<void> => {
+						let buf: ArrayBuffer | null = null;
+						const ensureBuf = (minBytes: number): ArrayBuffer => {
+							const want = Math.max(1, minBytes);
+							if (!buf || buf.byteLength < want) buf = new ArrayBuffer(want);
+							return buf;
+						};
+						const runBatchEntries = async (
+							entries: { item: { name: string; chunks: readonly Uint8Array[] }; len: number }[],
+						): Promise<void> => {
+							let startIdx = 0;
+							while (startIdx < entries.length && !hasHardError()) {
+								const slice = entries.slice(startIdx);
+								const totalBytes = slice.reduce((s, e) => s + e.len, 0);
+								const ab = ensureBuf(totalBytes);
+								const u8 = new Uint8Array(ab);
+								const names = new Array<string>(slice.length);
+								const offsets = new Uint32Array(slice.length);
+								const lengths = new Uint32Array(slice.length);
+								let pos = 0;
+								for (let i = 0; i < slice.length; i++) {
+									const entry = slice[i]!;
+									names[i] = entry.item.name;
+									offsets[i] = pos;
+									lengths[i] = entry.len;
+									for (const c of entry.item.chunks) {
+										if (c.byteLength === 0) continue;
+										u8.set(c, pos);
+										pos += c.byteLength;
+									}
+								}
+								buf = null;
+								const reply = await rpc({ op: "writeBatch", names, buf: ab, offsets, lengths }, [ab]);
+								if (reply.buf instanceof ArrayBuffer) buf = reply.buf;
+								if (Array.isArray(reply.created)) {
+									for (const name of reply.created) {
+										if (typeof name === "string" && name.length > 0) createdNames.add(name);
+									}
+								}
+								if (reply.ok) {
+									for (const entry of slice) completed.add(entry.item.name);
+									return;
+								}
+								const rawFailedAt = reply.failedIndex;
+								const hasValidFailedIndex =
+									typeof rawFailedAt === "number" &&
+									Number.isInteger(rawFailedAt) &&
+									rawFailedAt >= 0 &&
+									rawFailedAt < slice.length;
+								const failedAt = hasValidFailedIndex ? rawFailedAt : 0;
+								for (let i = 0; i < failedAt; i++) completed.add(slice[i]!.item.name);
+								const errName = typeof reply.errName === "string" ? reply.errName : "";
+								const message = typeof reply.message === "string" && reply.message ? reply.message : "OPFS SyncAccessHandle write failed";
+								if (hasValidFailedIndex && reply.failedExisted === false) {
+									createdNames.delete(slice[failedAt]!.item.name);
+								}
+								if (isSahCapabilityErrorName(errName)) {
+									sahSupported = false;
+									fallbackToWritable = true;
+									return;
+								}
+								if (!hasValidFailedIndex) {
+									throw new Error(`Malformed OPFS write worker failedIndex: ${String(rawFailedAt)}`);
+								}
+								if (errName === "NoModificationAllowedError") {
+									const failedEntry = slice[failedAt]!;
+									const assumeNew = reply.failedExisted === false;
+									await writeOneTracked(failedEntry.item.name, failedEntry.item.chunks, createdNames, assumeNew);
+									completed.add(failedEntry.item.name);
+									startIdx += failedAt + 1;
+									continue;
+								}
+								throw reconstructWorkerError(errName, message);
+							}
+						};
+
+						const runLargeEntry = async (item: { name: string; chunks: readonly Uint8Array[] }): Promise<void> => {
+							const openReply = await rpc({ op: "openLarge", name: item.name });
+							if (!openReply.ok) {
+								const errName = typeof openReply.errName === "string" ? openReply.errName : "";
+								const message = typeof openReply.message === "string" && openReply.message ? openReply.message : "OPFS SyncAccessHandle open failed";
+								if (openReply.existed === false) createdNames.delete(item.name);
+								if (isSahCapabilityErrorName(errName)) {
+									sahSupported = false;
+									fallbackToWritable = true;
+									return;
+								}
+								if (errName === "NoModificationAllowedError") {
+									const assumeNew = openReply.existed === false;
+									await writeOneTracked(item.name, item.chunks, createdNames, assumeNew);
+									completed.add(item.name);
+									return;
+								}
+								throw reconstructWorkerError(errName, message);
+							}
+							if (openReply.existed === false) createdNames.add(item.name);
+							let writtenAt = 0;
+							let filled = 0;
+							const flushLarge = async (): Promise<boolean> => {
+								if (filled === 0) return true;
+								const ab = buf!;
+								buf = null;
+								const reply = await rpc({ op: "writeLargeChunk", buf: ab, length: filled, at: writtenAt }, [ab]);
+								if (reply.buf instanceof ArrayBuffer) buf = reply.buf;
+								if (!reply.ok) {
+									const errName = typeof reply.errName === "string" ? reply.errName : "";
+									const message = typeof reply.message === "string" && reply.message ? reply.message : "OPFS SyncAccessHandle write failed";
+									if (isSahCapabilityErrorName(errName)) {
+										sahSupported = false;
+										fallbackToWritable = true;
+										return false;
+									}
+									throw reconstructWorkerError(errName, message);
+								}
+								writtenAt += filled;
+								filled = 0;
+								return true;
+							};
+							for (const c of item.chunks) {
+								let cOff = 0;
+								while (cOff < c.byteLength) {
+									if (hasHardError()) {
+										await rpc({ op: "abortLarge" }).catch(() => {});
+										return;
+									}
+									const ab = ensureBuf(OPFS_SAH_BATCH_BYTES);
+									const u8 = new Uint8Array(ab);
+									const take = Math.min(c.byteLength - cOff, ab.byteLength - filled);
+									u8.set(c.subarray(cOff, cOff + take), filled);
+									filled += take;
+									cOff += take;
+									if (filled >= OPFS_SAH_BATCH_BYTES) {
+										if (!(await flushLarge())) return;
+									}
+								}
+							}
+							if (hasHardError()) {
+								await rpc({ op: "abortLarge" }).catch(() => {});
+								return;
+							}
+							if (!(await flushLarge())) return;
+							if (hasHardError()) {
+								await rpc({ op: "abortLarge" }).catch(() => {});
+								return;
+							}
+							const closeReply = await rpc({ op: "closeLarge" });
+							if (!closeReply.ok) {
+								const errName = typeof closeReply.errName === "string" ? closeReply.errName : "";
+								const message = typeof closeReply.message === "string" && closeReply.message ? closeReply.message : "OPFS SyncAccessHandle close failed";
+								if (isSahCapabilityErrorName(errName)) {
+									sahSupported = false;
+									fallbackToWritable = true;
+									return;
+								}
+								throw reconstructWorkerError(errName, message);
+							}
+							completed.add(item.name);
+						};
+
+						while (!hasHardError()) {
+							const idx = cursor++;
+							if (idx >= tasks.length) return;
+							const task = tasks[idx]!;
+							try {
+								if (task.kind === "large") await runLargeEntry(task.item);
+								else await runBatchEntries(task.entries);
+							} catch (err) {
+								if (hardError === null) hardError = err;
+								return;
+							}
+						}
+					};
+
+					const settled = await Promise.allSettled(rpcs.map((rpc) => runWorker(rpc)));
+					if (hardError !== null) throw hardError;
+					for (const res of settled) {
+						if (res.status === "rejected") {
+							const err = res.reason;
+							const name = err instanceof Error ? err.name : "";
+							if (isSahCapabilityErrorName(name)) {
+								sahSupported = false;
+								fallbackToWritable = true;
+								break;
+							}
+							throw err;
+						}
+					}
+				}
+				}
 			} catch (err) {
-				if (w) await w.abort().catch(() => {});
-				if (!existed && !isOpfsLockError(err)) await d.removeEntry(name).catch(() => {});
-				throw err;
+				const name = err instanceof Error ? err.name : "";
+				if (isSahCapabilityErrorName(name)) {
+					sahSupported = false;
+					fallbackToWritable = true;
+				} else {
+					terminalError = err;
+				}
+			} finally {
+				for (const h of handles) {
+					try { h.dispose(); } catch {}
+				}
+				for (const w of workers) {
+					try { w.terminate(); } catch {}
+				}
+				if (url) {
+					try { URL.revokeObjectURL(url); } catch {}
+				}
+			}
+
+			if (terminalError !== null) {
+				await cleanupCreated();
+				throw terminalError;
+			}
+			if (fallbackToWritable) {
+				const remaining = items.filter((item) => !completed.has(item.name));
+				if (remaining.length > 0) {
+					try {
+						await writeFallback(remaining, createdNames);
+					} catch (err) {
+						await cleanupCreated();
+						throw err;
+					}
+				}
 			}
 		},
 		async remove(name) {
@@ -2977,13 +4658,44 @@ interface PersistedV3Anchor {
 	commit: InklingKvV3Commit;
 }
 
+interface InFlightV3Anchor {
+	mark: InklingStatePrefixMark;
+	tokens: Uint32Array;
+	blockTokens: number;
+	baseBlocks: number;
+	/** Settles to the committed v3 receipt once this entry's initial queued store write finishes (or null). */
+	initialDone: Promise<InklingKvV3Commit | null>;
+}
+
+interface CommittedDeltaExport {
+	anchor: PersistedV3Anchor;
+	delta: InklingDeltaExportedState;
+	reusedBlocks: readonly BlockRef[];
+	startParentHash: string;
+	releaseBlocks?: () => void;
+}
+
+interface DeferredDeltaExport {
+	parent: InFlightV3Anchor;
+	reusableBlocks: number;
+	delta: InklingDeltaExportedState;
+	releaseBlocks?: Promise<() => void>;
+}
+
+type BaselineExport =
+	| { kind: "full"; state: InklingExportedState }
+	| { kind: "committedDelta"; committedDelta: CommittedDeltaExport; snapshot: InklingStateSnapshot; maxStateBytes: number }
+	| { kind: "deferredDelta"; deferredDelta: DeferredDeltaExport; snapshot: InklingStateSnapshot; maxStateBytes: number };
+
 /** Least gain over the last kept entry worth saving a first prompt's end for (as the handler's branch points). */
 const PROMPT_END_SAVE_GAP = 256;
 
 /**
  * Persistence policy over a backend's KV checkpoints: after a turn, store the shared-prefix checkpoints of the
  * current session (branch points inside its first prompt, the last periodic checkpoint at least 256 tokens
- * before that prompt's end, and with saveChats the prompt's end itself when it is 256+ tokens past them and fits in free room),
+ * before that prompt's end — or a nearer one still stored after this turn's saves, otherwise that same periodic,
+ * copied before this call returns —
+ * and with saveChats the prompt's end itself when it is 256+ tokens past them and fits in free room),
  * and optionally the latest prompt of a chat that has grown well past it; on a cold start, load the longest stored
  * prefix of the new prompt.
  */
@@ -3001,6 +4713,8 @@ export class InklingKvPersistence {
 	private sessionStart = true;
 	private savingChat = false;
 	private persistedAnchor: PersistedV3Anchor | null = null;
+	private readonly inFlightAnchors = new Set<InFlightV3Anchor>();
+	private activeBaselines = 0;
 
 	constructor(
 		private readonly target: InklingPersistable,
@@ -3028,6 +4742,7 @@ export class InklingKvPersistence {
 		this.firstPromptEnd = 0;
 		this.sessionStart = true;
 		this.persistedAnchor = null;
+		this.inFlightAnchors.clear();
 	}
 
 	/** Call after a rewind to `position`: rewinding into the first prompt means a new session shares its prefix. */
@@ -3054,6 +4769,18 @@ export class InklingKvPersistence {
 				};
 			}
 		}
+		for (const entry of [...this.inFlightAnchors]) {
+			const keptBlocks = Math.min(
+				entry.baseBlocks,
+				Math.floor(Math.max(0, position) / entry.blockTokens),
+			);
+			if (keptBlocks < 1) {
+				this.inFlightAnchors.delete(entry);
+			} else if (keptBlocks < entry.baseBlocks) {
+				entry.baseBlocks = keptBlocks;
+				entry.tokens = entry.tokens.slice(0, keptBlocks * entry.blockTokens);
+			}
+		}
 	}
 
 	/** Call after loading a whole chat: nothing that follows it is a shared prompt. */
@@ -3061,6 +4788,7 @@ export class InklingKvPersistence {
 		this.firstPromptEnd = 0;
 		this.sessionStart = false;
 		this.persistedAnchor = null;
+		this.inFlightAnchors.clear();
 	}
 
 	/** Call after each completed prefill. */
@@ -3088,26 +4816,77 @@ export class InklingKvPersistence {
 		};
 	}
 
+	private resetTargetAndState(preservePrimaryError: boolean, alreadyCleared = false): void {
+		let firstErr: unknown;
+		let hasErr = false;
+		try {
+			this.checkpoints.clear();
+		} catch (err) {
+			firstErr = err;
+			hasErr = true;
+		}
+		try {
+			if (!alreadyCleared) this.target.reset();
+		} catch (err) {
+			if (!hasErr) {
+				firstErr = err;
+				hasErr = true;
+			}
+		}
+		this.onReset();
+		if (hasErr && !preservePrimaryError) throw firstErr;
+	}
+
 	/**
 	 * Load the longest readable, verified prefix of `prompt` and record it as a checkpoint; returns its length,
 	 * or 0. If an entry fails to import, reset before trying the next shorter prefix. When `activeTokens` describes
 	 * the live KV state, valid GPU checkpoints inside the shared leading prefix are preserved across the import.
 	 */
-	async restorePrefix(prompt: readonly number[], signal?: AbortSignal, activeTokens?: readonly number[]): Promise<number> {
+	async restorePrefix(
+		prompt: readonly number[],
+		signal?: AbortSignal,
+		activeTokens?: readonly number[],
+		opts?: InklingKvRestoreOptions,
+	): Promise<number> {
 		signal?.throwIfAborted();
 		let lookup = [...prompt];
 		let liveTokens: readonly number[] | undefined = activeTokens;
 		let refreshed = false;
 		let waitedForSeed = false;
+		let triedRemote = false;
+		let remoteHitEntryName: string | undefined;
+		let remoteHitUrl: string | undefined;
+		const minRestoreTokens = opts?.minRestoreTokens ?? 0;
 		for (;;) {
 			const hit = await this.store.findLongestPrefix(lookup);
 			signal?.throwIfAborted();
-			if (!waitedForSeed) {
-				waitedForSeed = await this.store.awaitIncoming?.(lookup, INCOMING_WAIT_MS, signal, hit?.tokens ?? 0) ?? false;
+			if (!waitedForSeed && !opts?.skipIncomingWait) {
+				waitedForSeed = await this.store.awaitIncoming?.(lookup, INCOMING_WAIT_MS, signal, Math.max(hit?.tokens ?? 0, minRestoreTokens)) ?? false;
 				signal?.throwIfAborted();
 				if (waitedForSeed) continue;
 			}
-			if (!hit) return 0;
+			if (!triedRemote && opts?.candidateLengths && opts.candidateLengths.length > 0) {
+				const floorTokens = Math.max(hit?.tokens ?? 0, minRestoreTokens);
+				const hasLongerCandidate = opts.candidateLengths.some((cut) => cut > floorTokens && cut < lookup.length);
+				if (hasLongerCandidate) {
+					triedRemote = true;
+					const remote = await this.store.resolveRemotePrefix(
+						lookup,
+						opts.candidateLengths,
+						signal,
+						floorTokens,
+						opts.onRemoteFetchState,
+					);
+					signal?.throwIfAborted();
+					if (remote.imported) {
+						remoteHitEntryName = remote.entryName;
+						remoteHitUrl = remote.url;
+						continue;
+					}
+				}
+			}
+			const lostLivePrefix = opts?.allowShorterAfterReset && activeTokens?.length && !liveTokens;
+			if (!hit || (hit.tokens <= minRestoreTokens && !lostLivePrefix)) return 0;
 			const prefixTokens = lookup.slice(0, hit.tokens);
 			let keepPrefix = 0;
 			if (liveTokens && liveTokens.length > 0 && liveTokens.length === this.target.currentPosition) {
@@ -3131,18 +4910,29 @@ export class InklingKvPersistence {
 					// A mid-stream abort or corrupt block can fire after importStateStream/importComposedStateStream
 					// already invalidated snapshots and rolled back GPU KV; reset persistence state when touched so
 					// neither checkpoints nor firstPromptEnd/persistedAnchor stay stale on an empty engine.
-					const touchedTarget =
-						this.target.currentPosition !== beforePos ||
-						(beforeMark !== undefined &&
-							this.target.isPrefixIntact !== undefined &&
-							!this.target.isPrefixIntact(beforeMark, beforePos));
+					const moved = this.target.currentPosition !== beforePos;
+					const intact = !moved && beforeMark !== undefined
+						? this.target.isPrefixIntact?.(beforeMark, beforePos)
+						: undefined;
+					const touchedTarget = moved || intact === false;
 					if (touchedTarget) {
 						liveTokens = undefined;
-						this.checkpoints.clear();
-						this.target.reset();
-						this.onReset();
+						// Only a confirmed rollback of this flat import can replace a second full clear.
+						// Composed targets still need their draft cache and history reset together.
+						let alreadyCleared = false;
+						if (beforeMark && hit.v3Commit?.child0Layout === undefined && this.target.currentPosition === 0) {
+							try {
+								const from = this.target.getPrefixMark?.()?.rolledBackFrom;
+								alreadyCleared = from !== undefined && from === beforeMark.generation;
+							} catch {
+								// If the failed target cannot report its state, reset it normally.
+							}
+						}
+						this.resetTargetAndState(Boolean(signal?.aborted), alreadyCleared);
 					}
 					if (signal?.aborted) throw err;
+					const keptLive = intact && beforePos > 0 && keepPrefix === beforePos;
+					if (keptLive) opts?.onUnchangedAfterFailure?.(hit.tokens);
 					if (err instanceof CorruptEntryError) {
 						if (!refreshed) {
 							refreshed = true;
@@ -3152,12 +4942,10 @@ export class InklingKvPersistence {
 						lookup = lookup.slice(0, hit.tokens);
 						continue;
 					}
-					// Non-corrupt GPU/layout/drafter error: reset cleanly and keep entry for compatible runtimes.
-					if (!touchedTarget) {
+					// A rejected read can leave the entire live prefix intact. Require proof beyond the cursor.
+					if (!touchedTarget && !keptLive) {
 						liveTokens = undefined;
-						this.checkpoints.clear();
-						this.target.reset();
-						this.onReset();
+						this.resetTargetAndState(false);
 					}
 					lookup = lookup.slice(0, hit.tokens);
 					continue;
@@ -3186,9 +4974,7 @@ export class InklingKvPersistence {
 					// A rejected import can have queued writes without advancing currentPosition.
 					// Reset before reusing the engine, but keep the entry for other compatible runtimes.
 					liveTokens = undefined;
-					this.checkpoints.clear();
-					this.target.reset();
-					this.onReset();
+					this.resetTargetAndState(false);
 					lookup = lookup.slice(0, hit.tokens);
 					continue;
 				}
@@ -3196,16 +4982,23 @@ export class InklingKvPersistence {
 			}
 			if (keepPrefix > 0) this.checkpoints.clearAbove(keepPrefix, hit.tokens);
 			else this.checkpoints.clear();
-			this.checkpoints.save("branch");
 			this.firstPromptEnd = 0;
 			// Nothing that follows a whole chat is a shared prompt.
 			this.sessionStart = !hit.chat;
 			this.persistedAnchor = null;
+			this.inFlightAnchors.clear();
 			if (restoredCommit) {
 				const mark = this.target.getPrefixMark?.();
 				this.recordAnchor(mark, prefixTokens, restoredCommit);
 			}
+			this.checkpoints.save("branch");
 			void hit.recordRestore();
+			const restoreSource = remoteHitEntryName && hit.name === remoteHitEntryName ? "cdn_fetched" : "opfs";
+			opts?.onSource?.(restoreSource, {
+				tokens: this.target.currentPosition,
+				entryName: hit.name,
+				...(restoreSource === "cdn_fetched" && remoteHitUrl ? { url: remoteHitUrl } : {}),
+			});
 			return this.target.currentPosition;
 		}
 	}
@@ -3218,6 +5011,104 @@ export class InklingKvPersistence {
 	/** Length of the stored prefix of `prompt` that `restorePrefix` tries first (0 when none), without loading it. */
 	async storedPrefixLength(prompt: readonly number[]): Promise<number> {
 		return (await this.store.findLongestPrefix(prompt))?.tokens ?? 0;
+	}
+
+	/**
+	 * If a nearer checkpoint is absent once this turn's saves have finished, store the baseline periodic.
+	 * `exported` was copied (as a delta when a committed/in-flight anchor was intact, else full) before `persist`
+	 * returned, while the caller still held the GPU slot. A delta's reused blocks stay retained until its save settles,
+	 * so evicting the old anchor manifest cannot force a denied late readback. With no delta anchor, the full copy
+	 * preserves the baseline even when a later `runFallbackExport` would be denied for a queued turn.
+	 * The check waits for this turn's saves: the nearer entry is optional, so an evicting save may push it out,
+	 * and a save still queued ahead of it can make the no-eviction commit refuse.
+	 */
+	private keepBaselineIfNearestMissed(
+		nearestSettled: Promise<unknown>,
+		turnSettled: Promise<void>,
+		turnSaves: readonly Promise<unknown>[],
+		nearestName: string,
+		fallbackName: string,
+		prefix: readonly number[],
+		exported: BaselineExport,
+		mark: InklingStatePrefixMark | undefined,
+		opts?: InklingKvPersistOptions,
+	): void {
+		this.activeBaselines++;
+		const retainedBlocks = exported.kind === "full"
+			? undefined
+			: Promise.resolve(exported.kind === "committedDelta" ? exported.committedDelta.releaseBlocks : exported.deferredDelta.releaseBlocks);
+		void nearestSettled
+			.catch(() => undefined)
+			.then(() => turnSettled)
+			.then(async () => {
+				await Promise.all(turnSaves.map((p) => p.catch(() => undefined)));
+				for (;;) {
+					const existing = this.pendingExports.get(fallbackName);
+					if (existing) {
+						await existing.catch(() => undefined);
+						continue;
+					}
+					this.store.invalidateIndex();
+					if (nearestName && await this.store.hasEntryName(nearestName)) return;
+					if (await this.store.hasEntryName(fallbackName)) return;
+					if (!this.pendingExports.has(fallbackName)) break;
+				}
+				let complete!: () => void;
+				this.pendingExports.set(fallbackName, new Promise<void>((resolve) => { complete = resolve; }));
+				try {
+					if (exported.kind === "full") {
+						const commit = await this.store.saveV3(prefix, exported.state, false, false);
+						this.recordAnchor(mark, prefix, commit);
+						return;
+					}
+					const committedAnchor = exported.kind === "committedDelta" ? exported.committedDelta.anchor : null;
+					const res = exported.kind === "committedDelta"
+						? await this.store.saveDelta(
+								prefix,
+								exported.committedDelta.delta,
+								exported.committedDelta.reusedBlocks,
+								exported.committedDelta.startParentHash,
+								false,
+								false,
+							)
+						: await this.store.saveDeferredDelta(
+								prefix,
+								exported.deferredDelta.delta,
+								async () => {
+									const parentCommit = await exported.deferredDelta.parent.initialDone;
+									return parentCommit ? this.resolveDeltaBase(parentCommit, prefix, exported.deferredDelta.reusableBlocks) : null;
+								},
+								false,
+								false,
+							);
+					if (res.status === "saved") {
+						this.recordAnchor(mark, prefix, res.commit);
+					} else if (res.status === "needs_full_export") {
+						if (committedAnchor && this.persistedAnchor === committedAnchor) this.persistedAnchor = null;
+						if (exported.snapshot.valid) {
+							const exportFull = async () => {
+								if (!exported.snapshot.valid) return undefined;
+								return await this.target.exportState(exported.snapshot, exported.maxStateBytes);
+							};
+							const full = opts?.runFallbackExport
+								? await opts.runFallbackExport(exportFull)
+								: await exportFull();
+							if (full) {
+								const commit = await this.store.saveV3(prefix, full, false, false).catch(() => null);
+								this.recordAnchor(mark, prefix, commit);
+							}
+						}
+					}
+				} finally {
+					this.pendingExports.delete(fallbackName);
+					complete();
+				}
+			})
+			.catch(() => undefined)
+			.finally(() => {
+				if (retainedBlocks) void retainedBlocks.then((release) => release?.());
+				this.activeBaselines--;
+			});
 	}
 
 	/**
@@ -3236,6 +5127,8 @@ export class InklingKvPersistence {
 			? list.filter((c) => c.position === end)
 			: list.filter((c) => c.kind === "branch");
 		let optionalPromptEnd: (typeof list)[number] | undefined;
+		let optionalNearest: (typeof list)[number] | undefined;
+		let fallbackPeriodic: (typeof list)[number] | undefined;
 		if (!retainedCheckpoint) {
 			const periodic = list.filter((c) => c.kind === "periodic" && c.position <= end - 256).pop();
 			if (periodic) picks.push(periodic);
@@ -3251,32 +5144,226 @@ export class InklingKvPersistence {
 					? (c: (typeof list)[number]) => this.target.exportBytes!(c.position)
 					: undefined;
 			if (promptEnd && end - kept >= PROMPT_END_SAVE_GAP && bytesOf) {
-				const adds = [...picks, promptEnd];
-				const bytes = adds.map(bytesOf);
-				const need = adds.reduce((sum, c, i) => sum + (bytes[i] ?? Infinity) + 12 + c.position * 4, 0);
-				if (Number.isFinite(need) && await this.store.fitsFreeRoom(need, adds.length)) {
+				// Saved state grows linearly with position on top of fixed state: two captured checkpoints give the line, so
+				// blocks already stored are not charged again. Without two, every entry is charged in full.
+				const sized = list.map((c) => ({ position: c.position, bytes: bytesOf(c) }))
+					.filter((x): x is { position: number; bytes: number } => x.bytes !== undefined && Number.isFinite(x.bytes));
+				const lo = sized.reduce<(typeof sized)[number] | undefined>((m, x) => (!m || x.position < m.position ? x : m), undefined);
+				const hi = sized.reduce<(typeof sized)[number] | undefined>((m, x) => (!m || x.position > m.position ? x : m), undefined);
+				const perToken = lo && hi && hi.position > lo.position ? (hi.bytes - lo.bytes) / (hi.position - lo.position) : undefined;
+				const fits = async (adds: (typeof list)[number][]) => {
+					if (perToken !== undefined && perToken >= 0 && lo) {
+						const fixed = Math.max(0, lo.bytes - perToken * lo.position);
+						return this.store.prefixesFitFreeRoom(adds.map((c) => tokens.slice(0, c.position)), (n) => fixed + perToken * n);
+					}
+					const bytes = adds.map(bytesOf);
+					const need = adds.reduce((sum, c, i) => sum + (bytes[i] ?? Infinity) + 12 + c.position * 4, 0);
+					return Number.isFinite(need) && await this.store.fitsFreeRoom(need, adds.length);
+				};
+				if (await fits([...picks, promptEnd])) {
 					optionalPromptEnd = promptEnd;
 					picks.push(promptEnd);
+				} else {
+					// The prompt end did not fit. A nearer periodic is useful only when it commits without
+					// evicting; if that save is refused, the baseline periodic is stored afterwards.
+					const nearest = list.filter((c) => c.kind === "periodic").pop();
+					if (nearest && nearest !== periodic && await fits([...picks.filter((c) => c !== periodic), nearest])) {
+						if (periodic) {
+							const at = picks.indexOf(periodic);
+							if (at >= 0) picks.splice(at, 1);
+							fallbackPeriodic = periodic;
+						}
+						optionalNearest = nearest;
+						picks.push(nearest);
+					}
 				}
 			}
 		}
 		const chat = retainedCheckpoint || !this.saveChats ? undefined : usable.filter((c) => c.kind === "turn").pop();
-		const chatSave = chat ? await this.chatSaveMode(tokens, chat.position, end, chat.snapshot) : null;
+		// A chat can displace the optional nearest checkpoint. Only that choice needs an early fit check.
+		const checkFitEarly = optionalNearest !== undefined;
+		const chatSave = chat ? await this.chatSaveMode(tokens, chat.position, end, chat.snapshot, checkFitEarly) : null;
 		if (chat && chatSave) picks.push(chat);
-		for (const c of picks) {
+		if (chat && chatSave && optionalNearest) {
+			picks.splice(picks.indexOf(optionalNearest), 1);
+			if (fallbackPeriodic) picks.push(fallbackPeriodic);
+			optionalNearest = undefined;
+			fallbackPeriodic = undefined;
+		}
+		if (picks.length > 1) picks.sort((a, b) => a.position - b.position);
+		const blockTokens = this.store.blockTokens;
+		let markTurnSettled!: () => void;
+		const turnSettled = new Promise<void>((resolve) => { markTurnSettled = resolve; });
+		const turnSaves: Promise<unknown>[] = [];
+		const tryExportDelta = async (
+			snapshot: InklingStateSnapshot,
+			position: number,
+			prefix: readonly number[],
+			maxStateBytes: number | undefined,
+			allowInFlight: boolean,
+			retainBaselineBlocks = false,
+		): Promise<{ committedDelta: CommittedDeltaExport | null; deferredDelta: DeferredDeltaExport | null }> => {
+			let committedDelta: CommittedDeltaExport | null = null;
+			let deferredDelta: DeferredDeltaExport | null = null;
+			if (blockTokens > 0 && this.target.exportStateDelta && this.target.isPrefixIntact) {
+				let bestCommitted: { anchor: PersistedV3Anchor; reusableBlocks: number; basePos: number } | null = null;
+				const anchor = this.persistedAnchor;
+				if (anchor && anchor.commit.blockTokens === blockTokens) {
+					const maxCommon = Math.min(anchor.tokens.length, prefix.length);
+					let shared = 0;
+					while (shared < maxCommon && anchor.tokens[shared] === prefix[shared]) shared++;
+					const reusableBlocks = Math.min(anchor.commit.blocks.length, Math.floor(shared / blockTokens));
+					const basePos = reusableBlocks * blockTokens;
+					if (reusableBlocks >= 1 && basePos <= position && this.target.isPrefixIntact(anchor.mark, basePos)) {
+						bestCommitted = { anchor, reusableBlocks, basePos };
+					}
+				}
+				let bestInFlight: { anchor: InFlightV3Anchor; reusableBlocks: number; basePos: number } | null = null;
+				if (allowInFlight) {
+					for (const inflight of this.inFlightAnchors) {
+						if (inflight.blockTokens !== blockTokens) continue;
+						const maxCommon = Math.min(inflight.tokens.length, prefix.length);
+						let shared = 0;
+						while (shared < maxCommon && inflight.tokens[shared] === prefix[shared]) shared++;
+						const reusableBlocks = Math.min(inflight.baseBlocks, Math.floor(shared / blockTokens));
+						const basePos = reusableBlocks * blockTokens;
+						if (
+							reusableBlocks >= 1 &&
+							basePos <= position &&
+							reusableBlocks > (bestCommitted?.reusableBlocks ?? 0) &&
+							reusableBlocks > (bestInFlight?.reusableBlocks ?? 0) &&
+							this.target.isPrefixIntact(inflight.mark, basePos)
+						) {
+							bestInFlight = { anchor: inflight, reusableBlocks, basePos };
+						}
+					}
+				}
+				if (bestInFlight) {
+					const delta = await this.target.exportStateDelta(snapshot, bestInFlight.basePos, maxStateBytes);
+					if (this.target.isPrefixIntact(bestInFlight.anchor.mark, bestInFlight.basePos)) {
+						deferredDelta = { parent: bestInFlight.anchor, reusableBlocks: bestInFlight.reusableBlocks, delta };
+					}
+				} else if (bestCommitted) {
+					// No storage listing here: this runs while the GPU slot is held. saveDelta re-verifies the reused blocks
+					// under admission and answers needs_full_export, and the background fallback below exports in full.
+					const releaseBlocks = retainBaselineBlocks
+						? this.store.retainDeltaBlocks(bestCommitted.anchor.commit.blocks.slice(0, bestCommitted.reusableBlocks))
+						: undefined;
+					try {
+						const delta = await this.target.exportStateDelta(snapshot, bestCommitted.basePos, maxStateBytes);
+						if (this.target.isPrefixIntact(bestCommitted.anchor.mark, bestCommitted.basePos)) {
+							const base = await this.resolveDeltaBase(bestCommitted.anchor.commit, prefix, bestCommitted.reusableBlocks);
+							if (base) {
+								committedDelta = {
+									anchor: bestCommitted.anchor,
+									delta,
+									reusedBlocks: base.reusedBlocks,
+									startParentHash: base.startParentHash,
+									releaseBlocks,
+								};
+							}
+						}
+					} catch (error) {
+						releaseBlocks?.();
+						throw error;
+					}
+					if (!committedDelta) releaseBlocks?.();
+				}
+			}
+			return { committedDelta, deferredDelta };
+		};
+		const hasEvictingWork = (pickIdx: number, ownOptionalName?: string): boolean => {
+			if (this.activeBaselines > 0) return true;
+			for (const k of this.pendingExports.keys()) {
+				if (k !== ownOptionalName) return true;
+			}
+			for (let j = pickIdx + 1; j < picks.length; j++) {
+				if (picks[j] !== optionalNearest) return true;
+			}
+			return false;
+		};
+		let baselineScheduled = false;
+		const scheduleBaseline = async (
+			nearestDone: Promise<unknown>,
+			nearestName: string,
+			pickIdx: number,
+			ownOptionalName?: string,
+		) => {
+			if (baselineScheduled || !fallbackPeriodic) return;
+			baselineScheduled = true;
+			const prefix = tokens.slice(0, fallbackPeriodic.position);
+			if (prefix.length < this.store.minTokens) return;
+			try {
+				const fallbackName = await inklingKvEntryName(this.store.modelKey, Uint32Array.from(prefix));
+				if (
+					!hasEvictingWork(pickIdx, ownOptionalName) &&
+					await this.store.hasEntryName(fallbackName) &&
+					!hasEvictingWork(pickIdx, ownOptionalName)
+				) {
+					return;
+				}
+				await fallbackPeriodic.snapshot.ready;
+				if (!fallbackPeriodic.snapshot.valid) return;
+				const maxStateBytes = this.store.maxBytes - prefix.length * 4 - 12;
+				const mark = this.target.getPrefixMark?.();
+				const { committedDelta, deferredDelta } = await tryExportDelta(
+					fallbackPeriodic.snapshot,
+					fallbackPeriodic.position,
+					prefix,
+					maxStateBytes,
+					true,
+					true,
+				);
+				if (deferredDelta) {
+					const parent = deferredDelta.parent;
+					deferredDelta.releaseBlocks = parent.initialDone.then(async (parentCommit) => {
+						if (!parentCommit) return () => {};
+						const base = await this.resolveDeltaBase(parentCommit, prefix, deferredDelta.reusableBlocks);
+						return base ? this.store.retainDeltaBlocks(base.reusedBlocks) : () => {};
+					});
+				}
+				const exported: BaselineExport = committedDelta
+					? { kind: "committedDelta", committedDelta, snapshot: fallbackPeriodic.snapshot, maxStateBytes }
+					: deferredDelta
+						? { kind: "deferredDelta", deferredDelta, snapshot: fallbackPeriodic.snapshot, maxStateBytes }
+						: { kind: "full", state: await this.target.exportState(fallbackPeriodic.snapshot, maxStateBytes) };
+				this.keepBaselineIfNearestMissed(
+					nearestDone,
+					turnSettled,
+					turnSaves,
+					nearestName,
+					fallbackName,
+					prefix,
+					exported,
+					mark,
+					opts,
+				);
+			} catch {
+				// The copy did not finish while the slot was held. A later export can be denied, so skip it.
+			}
+		};
+		try {
+		for (let pickIdx = 0; pickIdx < picks.length; pickIdx++) {
+			const c = picks[pickIdx]!;
 			const prefix = tokens.slice(0, c.position);
-			if (prefix.length < this.store.minTokens) continue;
+			if (prefix.length < this.store.minTokens) {
+				if (c === optionalNearest) await scheduleBaseline(Promise.resolve(), "", pickIdx);
+				continue;
+			}
 			const name = await inklingKvEntryName(this.store.modelKey, Uint32Array.from(prefix));
 			let pending = this.pendingExports.get(name);
 			while (pending && retainedCheckpoint) {
 				await pending;
 				pending = this.pendingExports.get(name);
 			}
-			if (pending) continue;
+			if (pending) {
+				if (c === optionalNearest) await scheduleBaseline(pending, name, pickIdx);
+				continue;
+			}
 			let complete!: () => void;
 			this.pendingExports.set(name, new Promise<void>((resolve) => { complete = resolve; }));
 			const isChat = chatSave !== null && c === chat;
-			const noEviction = c === optionalPromptEnd && !isChat;
+			const noEviction = (c === optionalPromptEnd || c === optionalNearest) && !isChat;
 			if (isChat) this.savingChat = true;
 			const finish = () => {
 				if (isChat) this.savingChat = false;
@@ -3285,80 +5372,91 @@ export class InklingKvPersistence {
 			};
 			let handedOff = false;
 			try {
-				if (await this.store.hasEntryName(name)) continue;
+				const skip = isChat && !checkFitEarly
+					? !(await this.canSaveChat(prefix, c.snapshot, name))
+					: await this.store.hasEntryName(name);
+				if (skip) {
+					if (c === optionalNearest && hasEvictingWork(pickIdx, name)) {
+						await scheduleBaseline(Promise.resolve(), name, pickIdx, name);
+					}
+					continue;
+				}
 				await c.snapshot.ready;
-				if (!c.snapshot.valid) continue;
+				if (!c.snapshot.valid) {
+					if (c === optionalNearest) await scheduleBaseline(Promise.resolve(), name, pickIdx, name);
+					continue;
+				}
 				// Every entry holds its token IDs and the 12-byte envelope, before JSON or KV data.
 				const maxStateBytes = isChat ? undefined : this.store.maxBytes - prefix.length * 4 - 12;
 				const saveMark = this.target.getPrefixMark?.();
 
-				// Try fail-closed incremental delta export when we have a live intact v3 anchor on OPFS.
-				let deltaAttempt: {
-					delta: InklingDeltaExportedState;
-					reusedBlocks: readonly BlockRef[];
-					startParentHash: string;
-				} | null = null;
 				// Past maxChatTokens a chat is saved only as a delta, never exported in full (see longChatFits).
 				const longChat = isChat && c.position > this.maxChatTokens;
 				const deltaOnly = longChat || (isChat && chatSave === "early-delta");
 				if (longChat && !this.longChatFits(c.position, this.deltaBase(prefix))) continue;
-				const anchor = this.persistedAnchor;
-				if (
-					anchor &&
-					this.store.blockTokens > 0 &&
-					anchor.commit.blockTokens === this.store.blockTokens &&
-					this.target.exportStateDelta &&
-					this.target.isPrefixIntact
-				) {
-					const maxCommon = Math.min(anchor.tokens.length, prefix.length);
-					let shared = 0;
-					while (shared < maxCommon && anchor.tokens[shared] === prefix[shared]) shared++;
-					const reusableBlocks = Math.min(anchor.commit.blocks.length, Math.floor(shared / this.store.blockTokens));
-					const basePos = reusableBlocks * this.store.blockTokens;
-					if (reusableBlocks >= 1 && basePos <= c.position && this.target.isPrefixIntact(anchor.mark, basePos)) {
-						const reusedBlocks = anchor.commit.blocks.slice(0, reusableBlocks);
-						// No storage listing here: this runs while the GPU slot is held. saveDelta re-verifies the reused blocks
-						// under admission and answers needs_full_export, and the background fallback below exports in full.
-						const delta = await this.target.exportStateDelta(c.snapshot, basePos, maxStateBytes);
-						if (this.target.isPrefixIntact(anchor.mark, basePos)) {
-							let startParentHash =
-								reusableBlocks === anchor.commit.blocks.length && HEX64_RE.test(anchor.commit.lastBlockChainHash)
-									? anchor.commit.lastBlockChainHash
-									: "";
-							if (!startParentHash) {
-								const layoutKey =
-									anchor.commit.child0Layout !== undefined
-										? `${anchor.commit.layout}\nchild0:${anchor.commit.child0Layout}`
-										: anchor.commit.layout;
-								startParentHash = await recomputeChainHash(
-									this.store.modelKey,
-									layoutKey,
-									Uint32Array.from(prefix.slice(0, basePos)),
-									this.store.blockTokens,
-									reusedBlocks,
-								);
-							}
-							deltaAttempt = { delta, reusedBlocks, startParentHash };
-						}
-					}
-				}
-				if (deltaOnly && !deltaAttempt) continue;
 
-				if (deltaAttempt) {
-					const saving = this.store.saveDelta(
-						prefix,
-						deltaAttempt.delta,
-						deltaAttempt.reusedBlocks,
-						deltaAttempt.startParentHash,
-						isChat,
-						noEviction,
-					);
+				// Try fail-closed incremental delta export from either a live committed v3 anchor on OPFS or
+				// a longer non-optional in-flight save already queued ahead of this entry on `store.writes`.
+				// Keep deltaOnly fail-closed on committed anchors and keep retainedCheckpoint free of in-flight chains.
+				const { committedDelta, deferredDelta } = await tryExportDelta(
+					c.snapshot,
+					c.position,
+					prefix,
+					maxStateBytes,
+					!retainedCheckpoint && !deltaOnly,
+				);
+				if (deltaOnly && !committedDelta) continue;
+
+				const registerInFlight = (initialDone: Promise<InklingKvV3Commit | null>): InFlightV3Anchor | null => {
+					if (
+						noEviction ||
+						!saveMark ||
+						blockTokens <= 0 ||
+						!this.target.exportStateDelta ||
+						!this.target.isPrefixIntact
+					) {
+						return null;
+					}
+					const baseBlocks = Math.floor(prefix.length / blockTokens);
+					if (baseBlocks < 1) return null;
+					const entry: InFlightV3Anchor = {
+						mark: saveMark,
+						tokens: Uint32Array.from(prefix.slice(0, baseBlocks * blockTokens)),
+						blockTokens,
+						baseBlocks,
+						initialDone,
+					};
+					this.inFlightAnchors.add(entry);
+					return entry;
+				};
+
+				if (committedDelta || deferredDelta) {
+					const committedAnchor = committedDelta?.anchor ?? null;
+					const saving = committedDelta
+						? this.store.saveDelta(
+								prefix,
+								committedDelta.delta,
+								committedDelta.reusedBlocks,
+								committedDelta.startParentHash,
+								isChat,
+								noEviction,
+							)
+						: this.store.saveDeferredDelta(
+								prefix,
+								deferredDelta!.delta,
+								async () => {
+									const parentCommit = await deferredDelta!.parent.initialDone;
+									return parentCommit ? this.resolveDeltaBase(parentCommit, prefix, deferredDelta!.reusableBlocks) : null;
+								},
+								isChat,
+								noEviction,
+							);
 					if (retainedCheckpoint) {
 						const res = await saving.catch(() => ({ status: "skipped" as const }));
 						if (res.status === "saved") {
 							this.recordAnchor(saveMark, prefix, res.commit);
 						} else if (res.status === "needs_full_export") {
-							if (this.persistedAnchor === anchor) this.persistedAnchor = null;
+							if (committedAnchor && this.persistedAnchor === committedAnchor) this.persistedAnchor = null;
 							if (c.snapshot.valid) {
 								const full = await this.target.exportState(c.snapshot, maxStateBytes);
 								const commit = await this.store.saveV3(prefix, full, isChat, noEviction).catch(() => null);
@@ -3367,29 +5465,43 @@ export class InklingKvPersistence {
 						}
 						finish();
 					} else {
-						void saving
+						let resolveInitial!: (commit: InklingKvV3Commit | null) => void;
+						const initialDone = new Promise<InklingKvV3Commit | null>((resolve) => { resolveInitial = resolve; });
+						const inFlightEntry = registerInFlight(initialDone);
+						const settled = saving
 							.then(async (res) => {
 								if (res.status === "saved") {
 									this.recordAnchor(saveMark, prefix, res.commit);
-								} else if (res.status === "needs_full_export") {
-									if (this.persistedAnchor === anchor) this.persistedAnchor = null;
-									if (c.snapshot.valid && !deltaOnly) {
-										const exportFull = async () => {
-											if (!c.snapshot.valid) return undefined;
-											return await this.target.exportState(c.snapshot, maxStateBytes);
-										};
-										const full = opts?.runFallbackExport
-											? await opts.runFallbackExport(exportFull)
-											: await exportFull();
-										if (full) {
-											const commit = await this.store.saveV3(prefix, full, isChat, noEviction).catch(() => null);
-											this.recordAnchor(saveMark, prefix, commit);
+									resolveInitial(res.commit);
+									if (inFlightEntry) this.inFlightAnchors.delete(inFlightEntry);
+								} else {
+									resolveInitial(null);
+									if (inFlightEntry) this.inFlightAnchors.delete(inFlightEntry);
+									if (res.status === "needs_full_export") {
+										if (committedAnchor && this.persistedAnchor === committedAnchor) this.persistedAnchor = null;
+										if (c.snapshot.valid && !deltaOnly) {
+											const exportFull = async () => {
+												if (!c.snapshot.valid) return undefined;
+												return await this.target.exportState(c.snapshot, maxStateBytes);
+											};
+											const full = opts?.runFallbackExport
+												? await opts.runFallbackExport(exportFull)
+												: await exportFull();
+											if (full) {
+												const commit = await this.store.saveV3(prefix, full, isChat, noEviction).catch(() => null);
+												this.recordAnchor(saveMark, prefix, commit);
+											}
 										}
 									}
 								}
 							})
-							.catch(() => {})
+							.catch(() => {
+								resolveInitial(null);
+								if (inFlightEntry) this.inFlightAnchors.delete(inFlightEntry);
+							})
 							.finally(finish);
+						turnSaves.push(settled);
+						if (c === optionalNearest) await scheduleBaseline(settled, name, pickIdx, name);
 					}
 					handedOff = true;
 				} else {
@@ -3400,30 +5512,80 @@ export class InklingKvPersistence {
 						this.recordAnchor(saveMark, prefix, commit);
 						finish();
 					} else {
-						void saving
-							.then((commit) => this.recordAnchor(saveMark, prefix, commit), () => {})
-							.finally(finish);
+						let resolveInitial!: (commit: InklingKvV3Commit | null) => void;
+						const initialDone = new Promise<InklingKvV3Commit | null>((resolve) => { resolveInitial = resolve; });
+						const inFlightEntry = registerInFlight(initialDone);
+						const settled = saving
+							.then(
+								(commit) => {
+									this.recordAnchor(saveMark, prefix, commit);
+									resolveInitial(commit);
+								},
+								() => {
+									resolveInitial(null);
+								},
+							)
+							.finally(() => {
+								if (inFlightEntry) this.inFlightAnchors.delete(inFlightEntry);
+								finish();
+							});
+						turnSaves.push(settled);
+						if (c === optionalNearest) await scheduleBaseline(settled, name, pickIdx, name);
 					}
 					handedOff = true;
 				}
 			} catch {
+				if (c === optionalNearest) await scheduleBaseline(Promise.resolve(), name, pickIdx, name);
 				continue;
 			} finally {
 				if (!handedOff) finish();
 			}
 		}
+		} finally {
+			markTurnSettled();
+		}
+	}
+
+	private async resolveDeltaBase(
+		commit: InklingKvV3Commit,
+		prefix: readonly number[],
+		reusableBlocks: number,
+	): Promise<{ reusedBlocks: readonly BlockRef[]; startParentHash: string } | null> {
+		if (commit.blockTokens !== this.store.blockTokens || commit.blocks.length < reusableBlocks || reusableBlocks < 1) {
+			return null;
+		}
+		const basePos = reusableBlocks * this.store.blockTokens;
+		const reusedBlocks = commit.blocks.slice(0, reusableBlocks);
+		let startParentHash =
+			reusableBlocks === commit.blocks.length && HEX64_RE.test(commit.lastBlockChainHash)
+				? commit.lastBlockChainHash
+				: "";
+		if (!startParentHash) {
+			const layoutKey =
+				commit.child0Layout !== undefined
+					? `${commit.layout}\nchild0:${commit.child0Layout}`
+					: commit.layout;
+			startParentHash = await recomputeChainHash(
+				this.store.modelKey,
+				layoutKey,
+				Uint32Array.from(prefix.slice(0, basePos)),
+				this.store.blockTokens,
+				reusedBlocks,
+			);
+		}
+		return { reusedBlocks, startParentHash };
 	}
 
 	/**
-	 * Whether the chat up to `position` is worth saving: well past its first prompt (`end`) and its last save, and (when
-	 * the target knows its export size) small enough for the store to keep. Exporting a chat it would refuse costs a
-	 * full readback, and about twice the state in RAM, for nothing.
+	 * Decide whether the chat has grown enough to save. Check capacity here only if it affects checkpoint selection.
+	 * Otherwise check it alongside the exact name before export, when the store may have changed.
 	 */
 	private async chatSaveMode(
 		tokens: readonly number[],
 		position: number,
 		end: number,
 		snapshot: InklingStateSnapshot,
+		checkFitEarly: boolean,
 	): Promise<"regular" | "early-delta" | null> {
 		if (this.savingChat || position - end < CHAT_SAVE_TOKENS) return null;
 		const prefix = tokens.slice(0, position);
@@ -3433,6 +5595,14 @@ export class InklingKvPersistence {
 		const saved = await this.store.findLongestPrefix(tokens.slice(0, position + 1));
 		const growth = position - (saved?.tokens ?? 0);
 		if (growth < (base > 0 ? this.deltaSaveTokens : CHAT_SAVE_TOKENS)) return null;
+		if (checkFitEarly && !(await this.canSaveChat(prefix, snapshot))) return null;
+		// If a reused block disappears before admission, only regular saves can fall back to a full export.
+		return growth < CHAT_SAVE_TOKENS ? "early-delta" : "regular";
+	}
+
+	/** Avoid a full readback for a chat the store would refuse. */
+	private async canSaveChat(prefix: readonly number[], snapshot: InklingStateSnapshot, unlessStored?: string): Promise<boolean> {
+		const position = prefix.length;
 		const target = this.target;
 		let stateBytes = target.exportBytes ? (n: number) => target.exportBytes!(n) : undefined;
 		if (!stateBytes && target.exportSnapshotBytes) {
@@ -3441,9 +5611,8 @@ export class InklingKvPersistence {
 			const total = target.exportSnapshotBytes(snapshot);
 			if (total !== undefined) stateBytes = (n) => (n >= position ? total : (total * n) / position);
 		}
-		if (stateBytes && !(await this.store.chatFits(prefix, stateBytes))) return null;
-		// If a reused block disappears before admission, only regular saves can fall back to a full export.
-		return growth < CHAT_SAVE_TOKENS ? "early-delta" : "regular";
+		if (stateBytes) return this.store.chatFits(prefix, stateBytes, unlessStored);
+		return !unlessStored || !(await this.store.hasEntryName(unlessStored));
 	}
 
 	/**

@@ -18,10 +18,45 @@ import {
 	type InklingKvCheckpointOptions,
 	type InklingExportedState,
 } from "../runtime/inkling-kv-checkpoints.ts";
-import { InklingKvPersistence, type InklingKvPersistOptions, type InklingKvPrefixStore } from "../runtime/inkling-kv-store.ts";
+import {
+	InklingKvPersistence,
+	type InklingKvPersistOptions,
+	type InklingKvPrefixStore,
+	type InklingKvRestoreOptions,
+} from "../runtime/inkling-kv-store.ts";
 
-// Hosts that load this module for the chat backends also get the persistent prefix store from it.
-export { InklingKvPrefixStore, createOpfsKvStorage, createMemoryKvStorage, seedKvPrefixStore } from "../runtime/inkling-kv-store.ts";
+// Hosts that load this module for the chat backends also get the persistent prefix store and CDN prefix helpers from it.
+export {
+	InklingKvPrefixStore,
+	createOpfsKvStorage,
+	createMemoryKvStorage,
+	seedKvPrefixStore,
+	type InklingKvRemoteResolveEvent,
+	type InklingKvRemoteResolver,
+	type InklingKvRestoreOptions,
+} from "../runtime/inkling-kv-store.ts";
+export {
+	buildInnerManifestPrefixModelKey,
+	canonicalPrefixCdnBaseUrls,
+	computeCanonicalPrefixCuts,
+	prefixModelKeyPathSegment,
+} from "../prefix-registry.ts";
+export {
+	FIXED_EXPERT_SUBSET_SCHEMA,
+	computeFixedExpertSubsetDigest,
+	computeFixedExpertSubsetRunIdentityKey,
+	createFixedExpertSubsetPin,
+	fixedExpertSubsetPinsEqual,
+	formatFixedExpertSubsetCacheTag,
+	matchesResolvedFixedExpertSubsetIdentity,
+	parseFixedExpertSubsetPinSync,
+	verifyFixedExpertSubsetPin,
+	type FixedExpertSubsetGeometry,
+	type FixedExpertSubsetPinInput,
+	type FixedExpertSubsetPinV1,
+	type ResolvedFixedExpertSubsetIdentity,
+	type ResolvedLocalModelRunIdentity,
+} from "../expert-subset.ts";
 import { ByteLevelBpeTokenizer, type HfTokenizerJson } from "./tokenizer.ts";
 
 // ---------------------------------------------------------------------------
@@ -90,6 +125,23 @@ export type InklingReasoningEffort = keyof typeof INKLING_EFFORT_MAP;
  * NOT mistake that for a client-initiated `AbortSignal` cancellation.
  */
 export function isWebGpuBufferOrDeviceError(err: unknown): boolean {
+	if (matchesWebGpuFailure(err)) return true;
+	if (!(err instanceof AggregateError)) return false;
+
+	const seen = new Set<AggregateError>([err]);
+	const pending = [...err.errors];
+	while (pending.length > 0) {
+		const error = pending.pop();
+		if (matchesWebGpuFailure(error)) return true;
+		if (error instanceof AggregateError && !seen.has(error)) {
+			seen.add(error);
+			for (const nested of error.errors) pending.push(nested);
+		}
+	}
+	return false;
+}
+
+function matchesWebGpuFailure(err: unknown): boolean {
 	if (err === null || typeof err !== "object") return false;
 	const tag = Object.prototype.toString.call(err);
 	const name = (err as { name?: unknown }).name;
@@ -99,7 +151,7 @@ export function isWebGpuBufferOrDeviceError(err: unknown): boolean {
 	}
 	const msg = (err as { message?: unknown }).message;
 	if (typeof msg !== "string" || !msg) return false;
-	return /mapAsync|GPUBuffer|GPUDevice|Device was lost|Device is lost|Buffer was unmapped|WebGPU device lost|WebGPU out of memory/i.test(msg);
+	return /mapAsync|GPUBuffer|GPUDevice|Device was lost|Device is lost|Buffer was unmapped|WebGPU device lost|WebGPU out of memory|kIOGPUCommandBuffer|CommandBufferCallbackError|MTLCommandBuffer/i.test(msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -455,14 +507,34 @@ function buildDeclaredToolParamMap(tools?: readonly InklingToolDefinition[]): Ma
 }
 
 /**
+ * Close a scalar value the model left unterminated right before its closing braces (`"start_line":"2100}}`).
+ * Only repair metadata. A missing quote and a missing closer can make a replacement of "}" look
+ * like an empty string. Even a single line of code is ambiguous. Leave payloads as raw text.
+ */
+function closeValueBeforeClosers(raw: string, stringStart: number): string | null {
+	const tail = /[}\]]{1,3}$/.exec(raw)?.[0];
+	if (!tail || stringStart < 0) return null;
+	if (!/"(?:path|file_path|dir|start_line|end_line|offset|limit|query|pattern)"\s*:\s*$/.test(raw.slice(0, stringStart))) return null;
+	try {
+		// Check the decoded value so escaped delimiters and line breaks stay out too.
+		const value = JSON.parse(raw.slice(stringStart, -tail.length) + '"');
+		if (!value || /[{}[\]\r\n\u2028\u2029]/.test(value)) return null;
+		return `${raw.slice(0, -tail.length)}"${tail}`;
+	} catch {
+		return null;
+	}
+}
+
+/**
  * Append up to 3 missing closing JSON delimiters (`}` / `]`) when a model drops a trailing brace
  * on a tool-call payload before `<|end_message|>` (e.g. `{"name":"shell","args":{"action":"run","command":"ls"}`).
  */
-function balanceJsonClosingDelimiters(raw: string): string | null {
+function balanceJsonClosingDelimiters(raw: string, closedByTag: boolean): string | null {
 	if (!raw.startsWith("{")) return null;
 	const stack: string[] = [];
 	let inString = false;
 	let escape = false;
+	let stringStart = -1;
 	for (let i = 0; i < raw.length; i++) {
 		const ch = raw[i]!;
 		if (inString) {
@@ -477,6 +549,7 @@ function balanceJsonClosingDelimiters(raw: string): string | null {
 		}
 		if (ch === '"') {
 			inString = true;
+			stringStart = i;
 		} else if (ch === "{") {
 			stack.push("}");
 		} else if (ch === "[") {
@@ -486,18 +559,20 @@ function balanceJsonClosingDelimiters(raw: string): string | null {
 			stack.pop();
 		}
 	}
-	if (inString || stack.length === 0 || stack.length > 3) return null;
+	// A budget cut is not evidence that the final string ended here.
+	if (inString) return closedByTag ? closeValueBeforeClosers(raw, stringStart) : null;
+	if (stack.length === 0 || stack.length > 3) return null;
 	let suffix = "";
 	for (let i = stack.length - 1; i >= 0; i--) suffix += stack[i]!;
 	return raw + suffix;
 }
 
-function parseToolJsonObject(raw: string, allowBraceRepair = true): Record<string, unknown> | null {
+function parseToolJsonObject(raw: string, allowBraceRepair = true, closedByTag = false): Record<string, unknown> | null {
 	try {
 		const parsed: unknown = JSON.parse(raw);
 		if (isPlainObject(parsed)) return parsed;
 	} catch {
-		const repaired = allowBraceRepair && balanceJsonClosingDelimiters(raw);
+		const repaired = allowBraceRepair && balanceJsonClosingDelimiters(raw, closedByTag);
 		if (repaired) {
 			try {
 				const parsed: unknown = JSON.parse(repaired);
@@ -538,8 +613,9 @@ function tryParseInklingToolCallJson(
 	rawJson: string,
 	declaredToolParams: ReadonlyMap<string, Set<string>> | null,
 	requireDeclaredAndArgsKey = false,
+	closedByTag = false,
 ): { name: string; args: Record<string, unknown> } | null {
-	const parsed = parseToolJsonObject(rawJson);
+	const parsed = parseToolJsonObject(rawJson, true, closedByTag);
 	if (!parsed || typeof parsed.name !== "string" || !parsed.name.trim()) return null;
 	const name = parsed.name.trim();
 	if (requireDeclaredAndArgsKey) {
@@ -665,6 +741,15 @@ export class InklingResponseStreamParser {
 			const piece = isStop
 				? utf8Decoder.push(id, pending => events.push(...this.pushText(pending)))
 				: utf8Decoder.push(id);
+			// A real end token closes an unfinished string. Literal tags spelled in byte tokens stay in the value.
+			if (this.jsonInString && this.specialTokenIds?.has(id) && (
+				piece.endsWith(INKLING_SPECIAL_TOKENS.endMessage) ||
+				piece.endsWith(INKLING_SPECIAL_TOKENS.contentModelEndSampling) ||
+				piece.endsWith(INKLING_SPECIAL_TOKENS.endOfText)
+			)) {
+				this.jsonInString = false;
+				this.jsonEscaped = false;
+			}
 			const startedInJsonString =
 				(this.state === "tool_json" || (this.state === "text" && this.textToolBuf !== null)) && this.jsonInString;
 			const isBuiltInEos = isStop && (piece.endsWith(INKLING_SPECIAL_TOKENS.endOfText) ||
@@ -859,8 +944,8 @@ export class InklingResponseStreamParser {
 				this.raw += body + closeTag;
 				this.pending = this.pending.slice(closeIdx + closeTag.length);
 				this.emitActiveBody(body, events);
-				if (this.state === "tool_json") this.finalizeToolCall(events);
-				else if (this.state === "text" && this.textToolBuf !== null) this.finalizeBufferedText(events);
+				if (this.state === "tool_json") this.finalizeToolCall(events, true);
+				else if (this.state === "text" && this.textToolBuf !== null) this.finalizeBufferedText(events, true);
 				if (closeTag === INKLING_SPECIAL_TOKENS.endMessage) {
 					this.state = "idle";
 				} else {
@@ -967,7 +1052,7 @@ export class InklingResponseStreamParser {
 		events.push({ type: "tool_call", toolCall: tc });
 	}
 
-	private finalizeBufferedText(events: InklingStreamEvent[]): void {
+	private finalizeBufferedText(events: InklingStreamEvent[], closedByTag = false): void {
 		const buffered = this.textToolBuf;
 		this.textToolBuf = null;
 		this.jsonInString = false;
@@ -975,7 +1060,7 @@ export class InklingResponseStreamParser {
 		if (!buffered) return;
 		const trimmed = buffered.trim();
 		if (trimmed && this.declaredToolParams) {
-			const recovered = tryParseInklingToolCallJson(trimmed, this.declaredToolParams, true);
+			const recovered = tryParseInklingToolCallJson(trimmed, this.declaredToolParams, true, closedByTag);
 			if (recovered) {
 				this.emitParsedToolCall(recovered.name, recovered.args, events);
 				return;
@@ -984,13 +1069,13 @@ export class InklingResponseStreamParser {
 		this.emitContent(buffered, events);
 	}
 
-	private finalizeToolCall(events: InklingStreamEvent[]): void {
+	private finalizeToolCall(events: InklingStreamEvent[], closedByTag = false): void {
 		const rawJson = this.toolJsonBuf.trim();
 		this.toolJsonBuf = "";
 		this.jsonInString = false;
 		this.jsonEscaped = false;
 		if (!rawJson) return;
-		const parsed = tryParseInklingToolCallJson(rawJson, this.declaredToolParams, false);
+		const parsed = tryParseInklingToolCallJson(rawJson, this.declaredToolParams, false, closedByTag);
 		if (parsed) {
 			this.emitParsedToolCall(parsed.name, parsed.args, events);
 			return;
@@ -1055,66 +1140,199 @@ export interface LoadedInklingTokenizer {
 	buildMs: number;
 }
 
-async function readOpfsText(cacheKey: string): Promise<string | null> {
+async function readOpfsText(cacheKey: string, signal?: AbortSignal): Promise<string | null> {
 	try {
 		const root = await navigator.storage?.getDirectory?.();
-		if (!root) return null;
+		if (!root || signal?.aborted) return null;
 		const dir = await root.getDirectoryHandle("uncommons_tokenizers", { create: false });
+		if (signal?.aborted) return null;
 		const fh = await dir.getFileHandle(`${cacheKey}.json`, { create: false });
+		if (signal?.aborted) return null;
 		const file = await fh.getFile();
+		if (signal?.aborted) return null;
 		return await file.text();
 	} catch {
 		return null;
 	}
 }
 
-async function deleteOpfsText(cacheKey: string): Promise<void> {
+// Native OPFS reads cannot be interrupted. Stop waiting now and skip later reads.
+async function readTokenizerCache(cacheKey: string, signal?: AbortSignal): Promise<string | null> {
+	if (!signal) return readOpfsText(cacheKey);
+	signal.throwIfAborted();
+	let cancel!: () => void;
+	const aborted = new Promise<never>((_, reject) => {
+		cancel = () => reject(signal.reason);
+		signal.addEventListener("abort", cancel, { once: true });
+	});
 	try {
-		const root = await navigator.storage?.getDirectory?.();
-		if (!root) return;
-		const dir = await root.getDirectoryHandle("uncommons_tokenizers", { create: false });
-		await dir.removeEntry(`${cacheKey}.json`);
-	} catch {
-		// Ignore missing or unavailable OPFS entry.
+		return await Promise.race([readOpfsText(cacheKey, signal), aborted]);
+	} finally {
+		signal.removeEventListener("abort", cancel);
 	}
 }
 
-async function writeOpfsText(cacheKey: string, text: string): Promise<void> {
-	let dir: FileSystemDirectoryHandle | null = null;
+async function writeOpfsText(cacheKey: string, text: string, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return;
 	const fileName = `${cacheKey}.json`;
-	let existed = false;
 	let w: FileSystemWritableFileStream | null = null;
-	try {
-		const root = await navigator.storage?.getDirectory?.();
-		if (!root) return;
-		dir = await root.getDirectoryHandle("uncommons_tokenizers", { create: true });
-		try {
-			await dir.getFileHandle(fileName, { create: false });
-			existed = true;
-		} catch {
-			existed = false;
-		}
-		const fh = await dir.getFileHandle(fileName, { create: true });
-		w = await fh.createWritable();
-		await w.write(text);
-		await w.close();
-		w = null;
-	} catch {
-		if (w) {
+	let abortPromise: Promise<void> | null = null;
+	const abortWriter = () => {
+		const active = w;
+		if (!active || abortPromise) return;
+		abortPromise = (async () => {
 			try {
-				await w.abort();
+				await active.abort();
 			} catch {
 				// Best-effort abort.
 			}
+		})();
+	};
+	signal?.addEventListener("abort", abortWriter, { once: true });
+	try {
+		const root = await navigator.storage?.getDirectory?.();
+		if (!root || signal?.aborted) return;
+		const dir = await root.getDirectoryHandle("uncommons_tokenizers", { create: true });
+		if (signal?.aborted) return;
+		const fh = await dir.getFileHandle(fileName, { create: true });
+		if (signal?.aborted) return;
+		w = await fh.createWritable();
+		if (signal?.aborted) {
+			abortWriter();
+			await abortPromise;
+			w = null;
+			return;
 		}
-		if (dir && !existed) {
-			try {
-				await dir.removeEntry(fileName);
-			} catch {
-				// Best-effort orphan cleanup.
-			}
+		await w.write(text);
+		if (signal?.aborted) {
+			abortWriter();
+			await abortPromise;
+			w = null;
+			return;
 		}
+		await w.close();
+		w = null;
+	} catch {
+		abortWriter();
+		await abortPromise;
+		// Another writer may have committed this file. Empty entries are cache misses.
 		// OPFS unavailable or quota exceeded; fall back to in-memory without failing load.
+	} finally {
+		signal?.removeEventListener("abort", abortWriter);
+	}
+}
+
+async function writeTokenizerCache(cacheKey: string, text: string, signal?: AbortSignal): Promise<void> {
+	if (!signal) return writeOpfsText(cacheKey, text);
+	signal.throwIfAborted();
+	let cancel!: () => void;
+	const aborted = new Promise<never>((_, reject) => {
+		cancel = () => reject(signal.reason);
+		signal.addEventListener("abort", cancel, { once: true });
+	});
+	const pending = writeOpfsText(cacheKey, text, signal);
+	void pending.catch(() => {});
+	try {
+		await Promise.race([pending, aborted]);
+	} finally {
+		signal.removeEventListener("abort", cancel);
+	}
+}
+
+async function readResponseTextAbortable(res: Response, signal?: AbortSignal): Promise<string> {
+	if (!signal) return await res.text();
+	signal.throwIfAborted();
+	const body = res.body;
+	if (body && !body.locked) {
+		const reader = body.getReader();
+		const dec = new TextDecoder("utf-8");
+		let text = "";
+		let released = false;
+		let wakeAbort: (() => void) | null = null;
+		const releaseLockSafe = () => {
+			if (released) return;
+			released = true;
+			try {
+				reader.releaseLock();
+			} catch {
+				// Best-effort reader unlock.
+			}
+		};
+		const cancelAndRelease = (reason: unknown) => {
+			if (released) return;
+			try {
+				void reader.cancel(reason).catch(() => {});
+			} catch {
+				// Best-effort upstream cancellation.
+			}
+			releaseLockSafe();
+		};
+		const onAbort = () => {
+			cancelAndRelease(signal.reason);
+			wakeAbort?.();
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			if (signal.aborted) {
+				cancelAndRelease(signal.reason);
+				throw signal.reason;
+			}
+			for (;;) {
+				const next = await new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+					let settled = false;
+					wakeAbort = () => {
+						if (settled) return;
+						settled = true;
+						reject(signal.reason);
+					};
+					if (signal.aborted) {
+						wakeAbort();
+						return;
+					}
+					reader.read().then(
+						(r) => {
+							if (settled) return;
+							settled = true;
+							wakeAbort = null;
+							resolve(r);
+						},
+						(err) => {
+							if (settled) return;
+							settled = true;
+							wakeAbort = null;
+							reject(err);
+						},
+					);
+				});
+				if (signal.aborted) {
+					if (!next.done) cancelAndRelease(signal.reason);
+					throw signal.reason;
+				}
+				if (next.done) {
+					text += dec.decode();
+					return text;
+				}
+				if (next.value) text += dec.decode(next.value, { stream: true });
+			}
+		} finally {
+			wakeAbort = null;
+			signal.removeEventListener("abort", onAbort);
+			releaseLockSafe();
+		}
+	}
+	let cancel!: () => void;
+	const aborted = new Promise<never>((_, reject) => {
+		cancel = () => reject(signal.reason);
+		signal.addEventListener("abort", cancel, { once: true });
+	});
+	const pending = Promise.resolve().then(() => res.text());
+	void pending.catch(() => {});
+	try {
+		const text = await Promise.race([pending, aborted]);
+		signal.throwIfAborted();
+		return text;
+	} finally {
+		signal.removeEventListener("abort", cancel);
 	}
 }
 
@@ -1123,6 +1341,9 @@ export async function loadInklingTokenizer(
 	opts: { useOpfsCache?: boolean; cacheKey?: string; signal?: AbortSignal } = {},
 ): Promise<LoadedInklingTokenizer> {
 	opts.signal?.throwIfAborted();
+	if (typeof url !== "string" || !url.trim()) {
+		throw new RangeError("Tokenizer URL must be a non-empty string");
+	}
 	const useOpfs = opts.useOpfsCache ?? true;
 	const cacheKey = opts.cacheKey ?? "inkling2_mini_fcd43a4_tokenizer";
 	if (useOpfs && (typeof cacheKey !== "string" || !cacheKey || cacheKey === "." || cacheKey === ".." || /[\/\\]/.test(cacheKey))) {
@@ -1130,7 +1351,7 @@ export async function loadInklingTokenizer(
 	}
 	const utf8Len = (s: string) => new TextEncoder().encode(s).byteLength;
 	const t0 = performance.now();
-	const cachedText: string | null = useOpfs ? await readOpfsText(cacheKey) : null;
+	const cachedText: string | null = useOpfs ? await readTokenizerCache(cacheKey, opts.signal) : null;
 	opts.signal?.throwIfAborted();
 	if (cachedText) {
 		const fetchMs = performance.now() - t0;
@@ -1141,24 +1362,56 @@ export async function loadInklingTokenizer(
 			const buildMs = performance.now() - t1;
 			return { tokenizer, cached: true, bytes: utf8Len(cachedText), fetchMs, buildMs };
 		} catch {
-			// Corrupt or truncated OPFS cache entry: evict it and fall back cleanly to network.
-			await deleteOpfsText(cacheKey);
+			// Another load may have repaired this snapshot. Only replace it after a successful fetch.
 			opts.signal?.throwIfAborted();
 		}
 	}
-	const res = await fetch(url, { signal: opts.signal });
+	let res: Response;
+	if (opts.signal) {
+		const sig = opts.signal;
+		sig.throwIfAborted();
+		let aborted = false;
+		let cancelFetch!: () => void;
+		const abortedFetch = new Promise<never>((_, reject) => {
+			cancelFetch = () => {
+				aborted = true;
+				reject(sig.reason);
+			};
+			sig.addEventListener("abort", cancelFetch, { once: true });
+		});
+		const pendingFetch = Promise.resolve().then(() => fetch(url, { signal: sig }));
+		void pendingFetch.then(
+			(lateRes) => {
+				if (aborted) void lateRes.body?.cancel().catch(() => {});
+			},
+			() => {},
+		);
+		try {
+			res = await Promise.race([pendingFetch, abortedFetch]);
+		} finally {
+			sig.removeEventListener("abort", cancelFetch);
+		}
+		if (sig.aborted) {
+			aborted = true;
+			void res.body?.cancel().catch(() => {});
+			sig.throwIfAborted();
+		}
+	} else {
+		res = await fetch(url);
+	}
 	if (!res.ok) {
-		await res.body?.cancel().catch(() => {});
+		void res.body?.cancel().catch(() => {});
 		throw new Error(`Failed to fetch tokenizer.json: HTTP ${res.status}`);
 	}
-	const text = await res.text();
+	const text = await readResponseTextAbortable(res, opts.signal);
 	opts.signal?.throwIfAborted();
 	const fetchMs = performance.now() - t0;
 	const t1 = performance.now();
 	const json = JSON.parse(text) as HfTokenizerJson;
 	const tokenizer = new ByteLevelBpeTokenizer(json);
 	const buildMs = performance.now() - t1;
-	if (useOpfs) await writeOpfsText(cacheKey, text);
+	if (useOpfs) await writeTokenizerCache(cacheKey, text, opts.signal);
+	opts.signal?.throwIfAborted();
 	return { tokenizer, cached: false, bytes: utf8Len(text), fetchMs, buildMs };
 }
 
@@ -1167,6 +1420,8 @@ export async function loadInklingTokenizer(
 // ---------------------------------------------------------------------------
 
 export interface InklingBurstStepResult {
+	/** Cancelled before feeding the anchor. No tokens or cache positions were committed. */
+	abortedBeforeCommit?: true;
 	emittedTokens: number[];
 	nextAnchor: number;
 	drafted: number;
@@ -1176,10 +1431,18 @@ export interface InklingBurstStepResult {
 
 export interface InklingDecodeBackend {
 	readonly mode: "single" | "speculative";
+	/** Default speculative verification policy when a turn omits an explicit `specWidth` override. */
+	readonly defaultSpecMode?: "single" | "fixed" | "dynamic";
+	/** Default fixed verify width (or max dynamic width) for this backend. */
+	readonly defaultSpecWidth?: number;
+	/** Maximum per-turn verify width `K` accepted by this backend (`1` on single-token backends). */
+	readonly maxSpecWidth?: number;
 	/** Optional current KV length, used to distinguish a missing restore from one that reset the engine. */
 	currentPosition?(): number;
 	/** `streamFromAnchor` can draft by copying from `copySource`. */
 	readonly copiesText?: boolean;
+	/** Minimum verify width, including the anchor, that can use `copySource`. */
+	readonly minCopyWidth?: number;
 	reset(): void;
 	/** Optional: sample every next token (from `prefillDelta` on) until reset to `null`, which is greedy. */
 	setSampling?(s: InklingSampling | null): Promise<void>;
@@ -1218,7 +1481,12 @@ export interface InklingDecodeBackend {
 	 * and resolve to its length, or 0 when nothing matches (the caller then resets). When `activeTokens` describes the
 	 * live KV state, valid checkpoints inside the shared leading prefix are preserved across the import.
 	 */
-	restorePrefix?(promptTokens: readonly number[], signal?: AbortSignal, activeTokens?: readonly number[]): Promise<number>;
+	restorePrefix?(
+		promptTokens: readonly number[],
+		signal?: AbortSignal,
+		activeTokens?: readonly number[],
+		opts?: InklingKvRestoreOptions,
+	): Promise<number>;
 	/**
 	 * Optional (backends with a persistent prefix store): how many leading tokens `promptTokens` shares with any
 	 * stored entry, even one that diverges from it part-way. A checkpoint there lets the next such prompt resume
@@ -1230,12 +1498,15 @@ export interface InklingDecodeBackend {
 	/** Store shared checkpoints, or only the exact retained checkpoint after interrupted prompt prefill. */
 	persistPrefixes?(tokens: readonly number[], retainedCheckpoint?: boolean, opts?: InklingKvPersistOptions): Promise<void>;
 	/** Advance by 1 token (single mode) or 1..K accepted tokens (speculative mode) starting from `anchorToken`. */
-	stepFromAnchor(anchorToken: number, maxEmit: number): Promise<InklingBurstStepResult>;
-	/**
-	 * Optional streaming decode (single mode): emit up to `maxEmit` tokens from `anchorToken`, calling `onToken` for
+	stepFromAnchor(anchorToken: number, maxEmit: number, opts?: { specWidth?: number; signal?: AbortSignal }): Promise<InklingBurstStepResult>;
+	/** Optional streaming decode (single mode): emit up to `maxEmit` tokens from `anchorToken`, calling `onToken` for
 	 * each as it arrives (return false to stop). When present, the session uses it instead of `stepFromAnchor`.
 	 */
 	streamFromAnchor?(anchorToken: number, maxEmit: number, opts: InklingStreamDecodeOptions): Promise<InklingStreamDecodeResult>;
+	/** Default decode pipelining policy for `streamFromAnchor` when a turn omits `pipelined`. */
+	readonly defaultPipelined?: boolean;
+	/** Dynamic check whether GPU-feedback decode pipelining is currently active/available on this backend. */
+	canPipelineDecode?(): boolean;
 }
 
 export interface InklingStreamDecodeOptions {
@@ -1249,6 +1520,10 @@ export interface InklingStreamDecodeOptions {
 	pacing?: InklingGpuPacing;
 	/** Time a confidence draft on this turn. Ordinary chat leaves it off. */
 	timeDraftGpu?: boolean;
+	/** Optional per-turn fixed verify width (`1..maxSpecWidth`); `1` forces exact K=1 single-token verification with zero drafting. */
+	specWidth?: number;
+	/** Optional per-turn decode pipelining override (`true` = pipelined, `false` = serial, omitted = backend default). */
+	pipelined?: boolean;
 	onToken: (tokenId: number) => boolean;
 }
 
@@ -1257,6 +1532,8 @@ export interface InklingStreamDecodeResult {
 	steps?: number;
 	drafted?: number;
 	accepted?: number;
+	/** True when this decode stream ran with GPU-feedback pipelining; false when serial. */
+	pipelined?: boolean;
 	emittedTokens: number[];
 	/** Tokens appended to the backend's KV cache, in order (the anchor first); may include the last emitted token. */
 	fedTokens: number[];
@@ -1287,11 +1564,15 @@ export function createRealEngineBackend(
 		prefixStore?: InklingKvPrefixStore;
 	} = {},
 ): InklingDecodeBackend {
+	// Decode untimed, as the engine benches assume of production: on Metal each step's GPU timestamp resolve adds
+	// ~0.4 ms of wall time (16 GB pack, M5 Max: 8.90 -> 8.48 ms/token). Turns then report decode_gpu_ms as null.
+	engine.timeTokens = false;
 	const checkpoints = opts.checkpoints ? new InklingKvCheckpoints(engine, opts.checkpoints) : null;
 	const persistence =
 		checkpoints && opts.prefixStore
 			? new InklingKvPersistence(engine, checkpoints, opts.prefixStore, true, REAL_MAX_CHAT_TOKENS, REAL_MAX_CHAT_TOKENS, undefined, REAL_DELTA_SAVE_TOKENS)
 			: null;
+	const defaultPipelined = opts.pipelined === true;
 	const streamFromAnchor = async (
 		anchorToken: number,
 		maxEmit: number,
@@ -1300,19 +1581,30 @@ export function createRealEngineBackend(
 		const res = await engine.decodeStream(anchorToken, {
 			maxNewTokens: maxEmit,
 			// Ids the engine can never emit cannot stop it, and its decodeStream rejects them.
-			stopTokenIds: o.stopTokenIds.filter((id) => id < engine.config.unpaddedVocabSize),
+			stopTokenIds: o.stopTokenIds.filter((id) => Number.isInteger(id) && id >= 0 && id < engine.config.unpaddedVocabSize),
 			signal: o.signal,
 			...(o.pacing ? { pacing: o.pacing } : {}),
 			onToken: (tokenId) => o.onToken(tokenId),
-			pipelined: true,
+			pipelined: o.pipelined ?? defaultPipelined,
 		});
-		return { emittedTokens: res.tokenIds, fedTokens: res.fedTokenIds, stopReason: res.stopReason, gpuMs: res.gpuMs };
+		return {
+			emittedTokens: res.tokenIds,
+			fedTokens: res.fedTokenIds,
+			stopReason: res.stopReason,
+			gpuMs: res.gpuMs,
+			...(res.pipelined !== undefined ? { pipelined: res.pipelined } : {}),
+		};
 	};
 	return {
 		mode: "single",
+		defaultSpecMode: "single",
+		defaultSpecWidth: 1,
+		maxSpecWidth: 1,
+		defaultPipelined,
+		canPipelineDecode: () => defaultPipelined && engine.canPipelineDecode !== false,
 		currentPosition: () => engine.currentPosition,
 		setSampling: (s) => engine.setSampling(s),
-		...(opts.pipelined ? { streamFromAnchor } : {}),
+		...(defaultPipelined ? { streamFromAnchor } : {}),
 		reset() {
 			checkpoints?.clear();
 			persistence?.onReset();
@@ -1376,15 +1668,33 @@ export function createRealEngineBackend(
 		},
 		...(persistence
 			? {
-					restorePrefix: (promptTokens: readonly number[], signal?: AbortSignal, activeTokens?: readonly number[]) =>
-						persistence.restorePrefix(promptTokens, signal, activeTokens),
+					restorePrefix: (
+						promptTokens: readonly number[],
+						signal?: AbortSignal,
+						activeTokens?: readonly number[],
+						restoreOpts?: InklingKvRestoreOptions,
+					) => persistence.restorePrefix(promptTokens, signal, activeTokens, restoreOpts),
 					savedChats: () => persistence.store.chats(),
 					sharedStoredPrefix: (promptTokens: readonly number[]) => persistence.sharedStoredPrefix(promptTokens),
 					storedPrefixLength: (promptTokens: readonly number[]) => persistence.storedPrefixLength(promptTokens),
 					persistPrefixes: (tokens: readonly number[], retainedCheckpoint?: boolean, persistOpts?: InklingKvPersistOptions) => persistence.persist(tokens, retainedCheckpoint, persistOpts),
 				}
 			: {}),
-		async stepFromAnchor(anchorToken: number) {
+		async stepFromAnchor(anchorToken, _maxEmit, stepOpts) {
+			if (stepOpts?.signal) {
+				// Single-step callers need the same distinction between a stopped input and a committed one.
+				const step = await engine.decodeStream(anchorToken, {
+					maxNewTokens: 1, pipelined: false, stopTokenIds: [], signal: stepOpts.signal,
+				});
+				return {
+					...(step.fedTokenIds.length === 0 ? { abortedBeforeCommit: true as const } : {}),
+					emittedTokens: step.tokenIds,
+					nextAnchor: step.nextAnchor,
+					drafted: 0,
+					accepted: 0,
+					gpuMs: step.gpuMs,
+				};
+			}
 			const res = await engine.forwardToken(anchorToken);
 			return {
 				emittedTokens: [res.nextToken],
@@ -1436,6 +1746,7 @@ export class InklingChatSession {
 	private history: InklingChatMessage[] = [];
 	private committedTokenIds: number[] = [];
 	private streamCacheUnknown = false;
+	private turnInFlight = false;
 
 	constructor(tokenizer: ByteLevelBpeTokenizer, backend: InklingDecodeBackend, systemPrompt?: string) {
 		this.tokenizer = tokenizer;
@@ -1453,7 +1764,33 @@ export class InklingChatSession {
 		return this.committedTokenIds.length;
 	}
 
+	private assertIdle(op: string): void {
+		if (this.turnInFlight) {
+			throw new Error(`InklingChatSession: cannot ${op} while a turn is in flight`);
+		}
+	}
+
+	private safeResetBackend(): void {
+		try {
+			this.backend.reset();
+		} catch {
+			this.streamCacheUnknown = true;
+			// Best-effort backend reset so primary errors are never masked on lost devices.
+		}
+	}
+
+	private isValidRewind(kept: number, maxPos: number): boolean {
+		if (!Number.isSafeInteger(kept) || kept <= 0 || kept > maxPos) return false;
+		if (!this.backend.currentPosition) return true;
+		try {
+			return this.backend.currentPosition() === kept;
+		} catch {
+			return false;
+		}
+	}
+
 	reset(systemPrompt?: string): void {
+		this.assertIdle("reset");
 		this.backend.reset();
 		this.streamCacheUnknown = false;
 		this.committedTokenIds = [];
@@ -1471,20 +1808,37 @@ export class InklingChatSession {
 	}
 
 	appendMessage(message: InklingChatMessage): void {
+		this.assertIdle("appendMessage");
 		this.history.push(message);
 	}
 
 	async sendUserMessage(content: string, opts: InklingChatTurnOptions = {}): Promise<InklingChatTurnResult> {
-		this.history.push({ role: "user", content });
-		return await this.generateAssistantTurn(opts);
-	}
-
-	async generateAssistantTurn(opts: InklingChatTurnOptions = {}): Promise<InklingChatTurnResult> {
+		this.assertIdle("sendUserMessage");
 		const maxNewTokens = opts.maxNewTokens ?? 256;
 		if (!Number.isSafeInteger(maxNewTokens) || maxNewTokens < 1) {
 			throw new RangeError(`maxNewTokens must be a positive integer (got ${maxNewTokens})`);
 		}
 		opts.signal?.throwIfAborted();
+		this.history.push({ role: "user", content });
+		return await this.generateAssistantTurn(opts);
+	}
+
+	async generateAssistantTurn(opts: InklingChatTurnOptions = {}): Promise<InklingChatTurnResult> {
+		this.assertIdle("generateAssistantTurn");
+		const maxNewTokens = opts.maxNewTokens ?? 256;
+		if (!Number.isSafeInteger(maxNewTokens) || maxNewTokens < 1) {
+			throw new RangeError(`maxNewTokens must be a positive integer (got ${maxNewTokens})`);
+		}
+		opts.signal?.throwIfAborted();
+		this.turnInFlight = true;
+		try {
+			return await this.runAssistantTurn(maxNewTokens, opts);
+		} finally {
+			this.turnInFlight = false;
+		}
+	}
+
+	private async runAssistantTurn(maxNewTokens: number, opts: InklingChatTurnOptions): Promise<InklingChatTurnResult> {
 		const stopSet = new Set<number>(opts.stopTokenIds ?? resolveInklingStopIds(this.tokenizer));
 		const hardStops = opts.stopTokenIds === undefined ? undefined : stopSet;
 		const [turnEndTokenId] = stopSet;
@@ -1514,15 +1868,18 @@ export class InklingChatSession {
 		let checkpointAt: number[] | undefined;
 		if (prefixMatch < this.committedTokenIds.length) {
 			const kept = await this.rewindBackend(prefixMatch);
-			if (kept > 0) {
+			if (this.isValidRewind(kept, prefixMatch)) {
 				if (kept < prefixMatch && prefixMatch < promptTokenIds.length - 1) checkpointAt = [prefixMatch];
 				this.committedTokenIds = this.committedTokenIds.slice(0, kept);
 				prefixMatch = kept;
 			} else {
-				this.backend.reset();
 				this.committedTokenIds = [];
+				this.streamCacheUnknown = true;
+				this.backend.reset();
+				this.streamCacheUnknown = false;
 				prefixMatch = 0;
 			}
+			opts.signal?.throwIfAborted();
 		}
 
 		const deltaTokens = promptTokenIds.slice(prefixMatch);
@@ -1543,10 +1900,10 @@ export class InklingChatSession {
 				(opts.signal?.aborted === true ||
 					(err !== null && typeof err === "object" && (err as { name?: unknown }).name === "AbortError"));
 			const kept = aborted ? await this.rewindBackend(known.length) : 0;
-			if (kept > 0) {
+			if (this.isValidRewind(kept, known.length)) {
 				this.committedTokenIds = known.slice(0, kept);
 			} else {
-				this.backend.reset();
+				this.safeResetBackend();
 				this.committedTokenIds = [];
 			}
 			throw err;
@@ -1636,6 +1993,7 @@ export class InklingChatSession {
 			if (stream.stopReason === "aborted" && !finished) stopReason = "aborted";
 			finished = true;
 		}
+		const stepOpts = !finished && opts.signal ? { signal: opts.signal } : undefined;
 		while (!finished && generatedTokenIds.length < maxNewTokens) {
 			if (opts.signal?.aborted) {
 				stopReason = "aborted";
@@ -1644,12 +2002,16 @@ export class InklingChatSession {
 			const remaining = maxNewTokens - generatedTokenIds.length;
 			let step: InklingBurstStepResult;
 			try {
-				step = await this.backend.stepFromAnchor(anchor, remaining);
+				step = await this.backend.stepFromAnchor(anchor, remaining, stepOpts);
 			} catch (error) {
 				// Like a rejected stream, a failed burst may already have advanced KV.
 				this.streamCacheUnknown = true;
 				this.committedTokenIds = [];
 				throw error;
+			}
+			if (step.abortedBeforeCommit) {
+				stopReason = "aborted";
+				break;
 			}
 			steps++;
 			draftedTokens += step.drafted;
@@ -1671,10 +2033,17 @@ export class InklingChatSession {
 		}
 		const decodeMs = performance.now() - tDecodeStart;
 
-		const tailText = utf8.flush();
-		if (tailText) emitEvents(parser.pushText(tailText));
-		const { events: finalEvents, message } = parser.finish();
-		emitEvents(finalEvents);
+		if (opts.signal?.aborted) stopReason = "aborted";
+		let message: InklingParsedAssistantMessage;
+		if (stopReason !== "aborted") {
+			const tailText = utf8.flush();
+			if (tailText) emitEvents(parser.pushText(tailText));
+			const finalized = parser.finish();
+			emitEvents(finalized.events);
+			message = finalized.message;
+		} else {
+			message = parser.finish().message;
+		}
 
 		// Note: if generation ended without feeding the final emitted token back into the backend
 		// (the common case for single-step decode), committedTokenIds accurately reflects ONLY

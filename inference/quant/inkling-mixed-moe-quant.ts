@@ -42,7 +42,13 @@ import {
 	type KStepMoePipelineOptions,
 } from "../webgpu/nvfp4-kstep-moe.ts";
 import { fromF16Bits, toF16Bits } from "../webgpu/q4.ts";
-import { Q3_BUILD_TILES_M2_WGSL, maxQ3M2Tiles, q3ByteLength } from "../webgpu/inkling-q3-kstep-moe.ts";
+import {
+	Q3_BUILD_TILES_M2_SG32_WGSL,
+	Q3_BUILD_TILES_M2_WGSL,
+	maxQ3M2Tiles,
+	q3BuildTilesM2Sg32Supported,
+	q3ByteLength,
+} from "../webgpu/inkling-q3-kstep-moe.ts";
 
 export const Q25_GROUP_SIZE = 64;
 export const Q25_WORDS_PER_GROUP = 5;
@@ -161,6 +167,40 @@ export interface Q25KStepPipelineOptions extends KStepMoePipelineOptions {
 	decodeMode?: Q25KStepDecodeMode;
 	/** Defer per-pipeline shader compilation until first property access (default false). */
 	lazy?: boolean;
+	/** Read compact 19-bit pair-packed Q25 (`21 B/group`, half-size `ScHi`) instead of shipped 22 B/group (default false). */
+	compact19?: boolean;
+	/** Read compact 20-byte/group Q25 with per-expert-plane 256-entry f16 scale palette (`512 B/plane`, default false). */
+	compact20?: boolean;
+	/** Disable opt-in shared-X FP16-ALU seqH M4 MoE pipelines so their lazy getters return null (default false). */
+	forceF32?: boolean;
+}
+
+export interface Q25PrefillF16PipelineOptions extends KStepMoePipelineOptions {
+	/** Read compact 19-bit pair-packed Q25 (`21 B/group`, half-size `ScHi`) instead of shipped 22 B/group (default false). */
+	compact19?: boolean;
+	/** Read compact 20-byte/group Q25 with per-expert-plane 256-entry f16 scale palette (`512 B/plane`, default false). */
+	compact20?: boolean;
+}
+
+export type Q25CompactMode = false | true | "compact20";
+
+function assertValidQ25CompactMode(mode: Q25CompactMode): void {
+	if (mode !== false && mode !== true && mode !== "compact20") {
+		throw new RangeError(`Invalid Q25 compact mode: ${String(mode)} (expected false, true, or "compact20")`);
+	}
+}
+
+function resolveQ25CompactMode(opts: { compact19?: boolean; compact20?: boolean }): Q25CompactMode {
+	if (opts.compact19 !== undefined && typeof opts.compact19 !== "boolean") {
+		throw new RangeError(`Invalid compact19 option: ${String(opts.compact19)} (expected boolean)`);
+	}
+	if (opts.compact20 !== undefined && typeof opts.compact20 !== "boolean") {
+		throw new RangeError(`Invalid compact20 option: ${String(opts.compact20)} (expected boolean)`);
+	}
+	if (opts.compact19 === true && opts.compact20 === true) {
+		throw new RangeError("Q25 compact19 and compact20 options are mutually exclusive");
+	}
+	return opts.compact20 === true ? "compact20" : opts.compact19 === true;
 }
 
 export interface Q25PrefillF16Pipelines {
@@ -175,6 +215,8 @@ export interface Q25PrefillF16Pipelines {
 export interface Q25KStepPipelines {
 	readonly usesSubgroups: boolean;
 	readonly usesSubgroupsM2: boolean;
+	/** True when `buildTilesM2` uses the fixed-32-lane subgroup planner (`Q3_BUILD_TILES_M2_SG32_WGSL`). */
+	readonly usesBuildTilesM2Sg32?: boolean;
 	readonly decodeMode: Q25KStepDecodeMode;
 	readonly nvfp4ToQ25: GPUComputePipeline;
 	readonly mxfp8ToQ25: GPUComputePipeline;
@@ -188,6 +230,33 @@ export interface Q25KStepPipelines {
 	readonly downM2: GPUComputePipeline;
 	readonly gateUpM2Direct: GPUComputePipeline;
 	readonly downM2Direct: GPUComputePipeline;
+	readonly buildTilesM3: GPUComputePipeline;
+	readonly gateUpSeqH: GPUComputePipeline;
+	readonly downSeqH: GPUComputePipeline;
+	readonly gateUpSeqHDirect: GPUComputePipeline;
+	readonly downSeqHDirect: GPUComputePipeline;
+	/** True when shader-f16 is enabled on device and forceF32 is not set. */
+	readonly supportsSeqHF16ShX: boolean;
+	/** True when the lazy shared-X FP16-ALU seqH M4 pipelines use subgroup reductions (with runtime WGSL 15.5 fallback). */
+	readonly usesSubgroupsSeqHF16ShX: boolean;
+	/** Always-lazy TILE_M=4 expert tile planner (pure u32, identical bindings to buildTilesM3). */
+	readonly buildTilesM4: GPUComputePipeline;
+	/** Always-lazy shared-X FP16-ALU TILE_M=4 Q25 seqH gate_up (indirect). Null without shader-f16 or when forceF32=true. */
+	readonly gateUpSeqHF16ShX: GPUComputePipeline | null;
+	/** Always-lazy shared-X FP16-ALU TILE_M=4 Q25 seqH down (indirect). Null without shader-f16 or when forceF32=true. */
+	readonly downSeqHF16ShX: GPUComputePipeline | null;
+	/** Always-lazy shared-X FP16-ALU TILE_M=4 Q25 seqH gate_up (direct). Null without shader-f16 or when forceF32=true. */
+	readonly gateUpSeqHF16ShXDirect: GPUComputePipeline | null;
+	/** Always-lazy shared-X FP16-ALU TILE_M=4 Q25 seqH down (direct). Null without shader-f16 or when forceF32=true. */
+	readonly downSeqHF16ShXDirect: GPUComputePipeline | null;
+	/** Always-lazy vec4<f16> shared-X TILE_M=2 Q25 seqH gate_up (indirect, pairs with buildTilesM2). Null without shader-f16 or when forceF32=true. */
+	readonly gateUpSeqHM2F16ShX: GPUComputePipeline | null;
+	/** Always-lazy vec4<f16> shared-X TILE_M=2 Q25 seqH down (indirect, pairs with buildTilesM2). Null without shader-f16 or when forceF32=true. */
+	readonly downSeqHM2F16ShX: GPUComputePipeline | null;
+	/** Always-lazy vec4<f16> shared-X TILE_M=2 Q25 seqH gate_up (direct, pairs with buildTilesM2). Null without shader-f16 or when forceF32=true. */
+	readonly gateUpSeqHM2F16ShXDirect: GPUComputePipeline | null;
+	/** Always-lazy vec4<f16> shared-X TILE_M=2 Q25 seqH down (direct, pairs with buildTilesM2). Null without shader-f16 or when forceF32=true. */
+	readonly downSeqHM2F16ShXDirect: GPUComputePipeline | null;
 	readonly reduceTokens: GPUComputePipeline;
 }
 
@@ -960,8 +1029,10 @@ function emitQ25Branch(
 	gCap: number,
 	uCap: number,
 	decodeMode: Q25KStepDecodeMode,
+	compact19: Q25CompactMode = false,
 ): string {
 	const useLut = isQ25LutMode(decodeMode);
+	const quadFn = useLut ? "lut_quad5" : "decode_quad5";
 	const pExpr = (m: number) => (m < 4 ? `tile.p0[${m}]` : `tile.p1[${m - 4}]`);
 	const header = range(cnt)
 		.map((m) => {
@@ -973,7 +1044,130 @@ function emitQ25Branch(
 		.join("\n");
 
 	let loopBody: string;
-	if (cnt === 1 && useLut) {
+	if (compact19 && cnt === 1) {
+		loopBody = /* wgsl */ `		for (var g = kLane; g < d.groupsPerRow; g += ${KSTEP_LANES}u) {
+			let fg0 = row0 * d.groupsPerRow + g;
+			let fg1 = row1 * d.groupsPerRow + g;
+			let pBase0 = fg0 * 5u;
+			let pBase1 = fg1 * 5u;
+			let xb = xBase_0 + g * 16u;
+			let w0_0 = Packed[pBase0]; let w0_1 = Packed[pBase0 + 1u]; let w0_2 = Packed[pBase0 + 2u]; let w0_3 = Packed[pBase0 + 3u]; let w0_4 = Packed[pBase0 + 4u];
+			let w1_0 = Packed[pBase1]; let w1_1 = Packed[pBase1 + 1u]; let w1_2 = Packed[pBase1 + 2u]; let w1_3 = Packed[pBase1 + 3u]; let w1_4 = Packed[pBase1 + 4u];
+			let p0_0 = (w0_0 & 0xffffu) | ((w0_4 & 7u) << 16u); let p0_1 = (w0_0 >> 16u) | (((w0_4 >> 3u) & 7u) << 16u);
+			let p0_2 = (w0_1 & 0xffffu) | (((w0_4 >> 6u) & 7u) << 16u); let p0_3 = (w0_1 >> 16u) | (((w0_4 >> 9u) & 7u) << 16u);
+			let p0_4 = (w0_2 & 0xffffu) | (((w0_4 >> 12u) & 7u) << 16u); let p0_5 = (w0_2 >> 16u) | (((w0_4 >> 15u) & 7u) << 16u);
+			let p0_6 = (w0_3 & 0xffffu) | (((w0_4 >> 18u) & 7u) << 16u); let p0_7 = (w0_3 >> 16u) | (((w0_4 >> 21u) & 7u) << 16u);
+			let c0_1 = (p0_0 * 99u) >> 16u; let c0_0 = p0_0 - c0_1 * 662u; let c0_3 = (p0_1 * 99u) >> 16u; let c0_2 = p0_1 - c0_3 * 662u;
+			let c0_5 = (p0_2 * 99u) >> 16u; let c0_4 = p0_2 - c0_5 * 662u; let c0_7 = (p0_3 * 99u) >> 16u; let c0_6 = p0_3 - c0_7 * 662u;
+			let c0_9 = (p0_4 * 99u) >> 16u; let c0_8 = p0_4 - c0_9 * 662u; let c0_11 = (p0_5 * 99u) >> 16u; let c0_10 = p0_5 - c0_11 * 662u;
+			let c0_13 = (p0_6 * 99u) >> 16u; let c0_12 = p0_6 - c0_13 * 662u; let c0_15 = (p0_7 * 99u) >> 16u; let c0_14 = p0_7 - c0_15 * 662u;
+			let p1_0 = (w1_0 & 0xffffu) | ((w1_4 & 7u) << 16u); let p1_1 = (w1_0 >> 16u) | (((w1_4 >> 3u) & 7u) << 16u);
+			let p1_2 = (w1_1 & 0xffffu) | (((w1_4 >> 6u) & 7u) << 16u); let p1_3 = (w1_1 >> 16u) | (((w1_4 >> 9u) & 7u) << 16u);
+			let p1_4 = (w1_2 & 0xffffu) | (((w1_4 >> 12u) & 7u) << 16u); let p1_5 = (w1_2 >> 16u) | (((w1_4 >> 15u) & 7u) << 16u);
+			let p1_6 = (w1_3 & 0xffffu) | (((w1_4 >> 18u) & 7u) << 16u); let p1_7 = (w1_3 >> 16u) | (((w1_4 >> 21u) & 7u) << 16u);
+			let c1_1 = (p1_0 * 99u) >> 16u; let c1_0 = p1_0 - c1_1 * 662u; let c1_3 = (p1_1 * 99u) >> 16u; let c1_2 = p1_1 - c1_3 * 662u;
+			let c1_5 = (p1_2 * 99u) >> 16u; let c1_4 = p1_2 - c1_5 * 662u; let c1_7 = (p1_3 * 99u) >> 16u; let c1_6 = p1_3 - c1_7 * 662u;
+			let c1_9 = (p1_4 * 99u) >> 16u; let c1_8 = p1_4 - c1_9 * 662u; let c1_11 = (p1_5 * 99u) >> 16u; let c1_10 = p1_5 - c1_11 * 662u;
+			let c1_13 = (p1_6 * 99u) >> 16u; let c1_12 = p1_6 - c1_13 * 662u; let c1_15 = (p1_7 * 99u) >> 16u; let c1_14 = p1_7 - c1_15 * 662u;
+			var s0 = 0.0; var s1 = 0.0;
+			{ let xa = X[xb]; let xb1 = X[xb + 1u]; let xc = X[xb + 2u]; s0 += dot(${quadFn}(c0_0), xa) + dot(${quadFn}(c0_1), xb1) + dot(${quadFn}(c0_2), xc); s1 += dot(${quadFn}(c1_0), xa) + dot(${quadFn}(c1_1), xb1) + dot(${quadFn}(c1_2), xc); }
+			{ let xa = X[xb + 3u]; let xb1 = X[xb + 4u]; let xc = X[xb + 5u]; s0 += dot(${quadFn}(c0_3), xa) + dot(${quadFn}(c0_4), xb1) + dot(${quadFn}(c0_5), xc); s1 += dot(${quadFn}(c1_3), xa) + dot(${quadFn}(c1_4), xb1) + dot(${quadFn}(c1_5), xc); }
+			{ let xa = X[xb + 6u]; let xb1 = X[xb + 7u]; let xc = X[xb + 8u]; s0 += dot(${quadFn}(c0_6), xa) + dot(${quadFn}(c0_7), xb1) + dot(${quadFn}(c0_8), xc); s1 += dot(${quadFn}(c1_6), xa) + dot(${quadFn}(c1_7), xb1) + dot(${quadFn}(c1_8), xc); }
+			{ let xa = X[xb + 9u]; let xb1 = X[xb + 10u]; let xc = X[xb + 11u]; s0 += dot(${quadFn}(c0_9), xa) + dot(${quadFn}(c0_10), xb1) + dot(${quadFn}(c0_11), xc); s1 += dot(${quadFn}(c1_9), xa) + dot(${quadFn}(c1_10), xb1) + dot(${quadFn}(c1_11), xc); }
+			{ let xa = X[xb + 12u]; let xb1 = X[xb + 13u]; let xc = X[xb + 14u]; s0 += dot(${quadFn}(c0_12), xa) + dot(${quadFn}(c0_13), xb1) + dot(${quadFn}(c0_14), xc); s1 += dot(${quadFn}(c1_12), xa) + dot(${quadFn}(c1_13), xb1) + dot(${quadFn}(c1_14), xc); }
+			let x15 = X[xb + 15u];
+			s0 += dot(${quadFn}(c0_15), x15);
+			s1 += dot(${quadFn}(c1_15), x15);
+${compact19 === "compact20" ? `			let pIdx0 = w0_4 >> 24u; let pIdx1 = w1_4 >> 24u;
+			let pp0 = unpack2x16float(Sc[tile.expert * 128u + (pIdx0 >> 1u)]);
+			let pp1 = unpack2x16float(Sc[tile.expert * 128u + (pIdx1 >> 1u)]);
+			let sc0 = select(pp0.x, pp0.y, (pIdx0 & 1u) != 0u);
+			let sc1 = select(pp1.x, pp1.y, (pIdx1 & 1u) != 0u);` : `			let sc0Hi = (Sc[fg0 >> 2u] >> ((fg0 & 3u) * 8u)) & 0xffu;
+			let sc1Hi = (Sc[fg1 >> 2u] >> ((fg1 & 3u) * 8u)) & 0xffu;
+			let sc0 = unpack2x16float((w0_4 >> 24u) | (sc0Hi << 8u)).x;
+			let sc1 = unpack2x16float((w1_4 >> 24u) | (sc1Hi << 8u)).x;`}
+			a0_0 += sc0 * s0;
+			a1_0 += sc1 * s1;
+		}`;
+	} else if (compact19) {
+		const emitQuadStep = (c0Expr: string, c1Expr: string, xOff: number) => {
+			const dots = range(cnt)
+				.map(
+					(m) => /* wgsl */ `					{
+						let xv = X[xBase_${m} + g16 + ${xOff}u];
+						g0_${m} += dot(u0, xv);
+						g1_${m} += dot(u1, xv);
+					}`,
+				)
+				.join("\n");
+			return /* wgsl */ `				{
+					let u0 = ${quadFn}(${c0Expr});
+					let u1 = ${quadFn}(${c1Expr});
+${dots}
+				}`;
+		};
+		const words = range(4)
+			.map((w) => {
+				const shLo = w * 6;
+				const shHi = w * 6 + 3;
+				const hiTail =
+					w < 3
+						? `${emitQuadStep("a0_h", "a1_h", w * 4 + 2)}\n${emitQuadStep("b0_h", "b1_h", w * 4 + 3)}`
+						: `${emitQuadStep("a0_h", "a1_h", 14)}\n\t\t\t\tq15_0 = b0_h;\n\t\t\t\tq15_1 = b1_h;`;
+				return /* wgsl */ `			{
+				let w0 = Packed[pBase0 + ${w}u];
+				let w1 = Packed[pBase1 + ${w}u];
+				let p0_l = (w0 & 0xffffu) | (((w4_0 >> ${shLo}u) & 7u) << 16u);
+				let p1_l = (w1 & 0xffffu) | (((w4_1 >> ${shLo}u) & 7u) << 16u);
+				let b0_l = (p0_l * 99u) >> 16u; let a0_l = p0_l - b0_l * 662u;
+				let b1_l = (p1_l * 99u) >> 16u; let a1_l = p1_l - b1_l * 662u;
+${emitQuadStep("a0_l", "a1_l", w * 4)}
+${emitQuadStep("b0_l", "b1_l", w * 4 + 1)}
+				let p0_h = (w0 >> 16u) | (((w4_0 >> ${shHi}u) & 7u) << 16u);
+				let p1_h = (w1 >> 16u) | (((w4_1 >> ${shHi}u) & 7u) << 16u);
+				let b0_h = (p0_h * 99u) >> 16u; let a0_h = p0_h - b0_h * 662u;
+				let b1_h = (p1_h * 99u) >> 16u; let a1_h = p1_h - b1_h * 662u;
+${hiTail}
+			}`;
+			})
+			.join("\n");
+		const initGrp = range(cnt)
+			.map((m) => `			var g0_${m} = 0.0; var g1_${m} = 0.0;`)
+			.join("\n");
+		const tailDots = range(cnt)
+			.map(
+				(m) => /* wgsl */ `			{
+				let x15 = X[xBase_${m} + g16 + 15u];
+				a0_${m} += sc0 * (g0_${m} + dot(u0_15, x15));
+				a1_${m} += sc1 * (g1_${m} + dot(u1_15, x15));
+			}`,
+			)
+			.join("\n");
+		loopBody = /* wgsl */ `		for (var g = kLane; g < d.groupsPerRow; g += ${KSTEP_LANES}u) {
+			let fg0 = row0 * d.groupsPerRow + g;
+			let fg1 = row1 * d.groupsPerRow + g;
+			let pBase0 = fg0 * 5u;
+			let pBase1 = fg1 * 5u;
+			let w4_0 = Packed[pBase0 + 4u];
+			let w4_1 = Packed[pBase1 + 4u];
+			let g16 = g * 16u;
+			var q15_0 = 0u;
+			var q15_1 = 0u;
+${initGrp}
+${words}
+			let u0_15 = ${quadFn}(q15_0);
+			let u1_15 = ${quadFn}(q15_1);
+${compact19 === "compact20" ? `			let pIdx0 = w4_0 >> 24u; let pIdx1 = w4_1 >> 24u;
+			let pp0 = unpack2x16float(Sc[tile.expert * 128u + (pIdx0 >> 1u)]);
+			let pp1 = unpack2x16float(Sc[tile.expert * 128u + (pIdx1 >> 1u)]);
+			let sc0 = select(pp0.x, pp0.y, (pIdx0 & 1u) != 0u);
+			let sc1 = select(pp1.x, pp1.y, (pIdx1 & 1u) != 0u);` : `			let sc0Hi = (Sc[fg0 >> 2u] >> ((fg0 & 3u) * 8u)) & 0xffu;
+			let sc1Hi = (Sc[fg1 >> 2u] >> ((fg1 & 3u) * 8u)) & 0xffu;
+			let sc0 = unpack2x16float((w4_0 >> 24u) | (sc0Hi << 8u)).x;
+			let sc1 = unpack2x16float((w4_1 >> 24u) | (sc1Hi << 8u)).x;`}
+${tailDots}
+		}`;
+	} else if (cnt === 1 && useLut) {
 		const words = range(5)
 			.map(
 				(w) => /* wgsl */ `			{
@@ -1197,13 +1391,14 @@ function emitQ25Ladder(
 	gCap: number,
 	uCap: number,
 	decodeMode: Q25KStepDecodeMode,
+	compact19: Q25CompactMode = false,
 ): string {
 	return range(8)
 		.map((idx) => {
 			const cnt = idx + 1;
 			const kw = idx === 0 ? "if" : idx === 7 ? "else" : "else if";
 			const cond = idx === 7 ? "" : ` (cnt == ${cnt}u)`;
-			return `\t${kw}${cond} {\n${emitQ25Branch(cnt, isGateUp, useSubgroups, gCap, uCap, decodeMode)}\n\t}`;
+			return `\t${kw}${cond} {\n${emitQ25Branch(cnt, isGateUp, useSubgroups, gCap, uCap, decodeMode, compact19)}\n\t}`;
 		})
 		.join("\n");
 }
@@ -1214,6 +1409,7 @@ function emitQ25KStepWgFallback(
 	gCap: number,
 	uCap: number,
 	decodeMode: Q25KStepDecodeMode,
+	compact19: Q25CompactMode = false,
 ): string {
 	const wgSize = isDirect ? Q25_KSTEP_DIRECT_WG_SIZE : KSTEP_LANES * KSTEP_ROW_GROUPS;
 	const bn = isGateUp
@@ -1262,7 +1458,50 @@ ${rowDecl}
 			let xBase_0 = ${xBaseExpr};
 			var a0 = 0.0;
 			var a1 = 0.0;
-			for (var g = kLane; g < d.groupsPerRow; g += ${KSTEP_LANES}u) {
+			for (var g = kLane; g < d.groupsPerRow; g += ${KSTEP_LANES}u) {${
+				compact19
+					? `
+				let fg0 = row0 * d.groupsPerRow + g;
+				let fg1 = row1 * d.groupsPerRow + g;
+				let pBase0 = fg0 * 5u;
+				let pBase1 = fg1 * 5u;
+				let xb = xBase_0 + g * 16u;
+				let w0_0 = Packed[pBase0]; let w0_1 = Packed[pBase0 + 1u]; let w0_2 = Packed[pBase0 + 2u]; let w0_3 = Packed[pBase0 + 3u]; let w0_4 = Packed[pBase0 + 4u];
+				let w1_0 = Packed[pBase1]; let w1_1 = Packed[pBase1 + 1u]; let w1_2 = Packed[pBase1 + 2u]; let w1_3 = Packed[pBase1 + 3u]; let w1_4 = Packed[pBase1 + 4u];
+				let p0_0 = (w0_0 & 0xffffu) | ((w0_4 & 7u) << 16u); let p0_1 = (w0_0 >> 16u) | (((w0_4 >> 3u) & 7u) << 16u);
+				let p0_2 = (w0_1 & 0xffffu) | (((w0_4 >> 6u) & 7u) << 16u); let p0_3 = (w0_1 >> 16u) | (((w0_4 >> 9u) & 7u) << 16u);
+				let p0_4 = (w0_2 & 0xffffu) | (((w0_4 >> 12u) & 7u) << 16u); let p0_5 = (w0_2 >> 16u) | (((w0_4 >> 15u) & 7u) << 16u);
+				let p0_6 = (w0_3 & 0xffffu) | (((w0_4 >> 18u) & 7u) << 16u); let p0_7 = (w0_3 >> 16u) | (((w0_4 >> 21u) & 7u) << 16u);
+				let c0_1 = (p0_0 * 99u) >> 16u; let c0_0 = p0_0 - c0_1 * 662u; let c0_3 = (p0_1 * 99u) >> 16u; let c0_2 = p0_1 - c0_3 * 662u;
+				let c0_5 = (p0_2 * 99u) >> 16u; let c0_4 = p0_2 - c0_5 * 662u; let c0_7 = (p0_3 * 99u) >> 16u; let c0_6 = p0_3 - c0_7 * 662u;
+				let c0_9 = (p0_4 * 99u) >> 16u; let c0_8 = p0_4 - c0_9 * 662u; let c0_11 = (p0_5 * 99u) >> 16u; let c0_10 = p0_5 - c0_11 * 662u;
+				let c0_13 = (p0_6 * 99u) >> 16u; let c0_12 = p0_6 - c0_13 * 662u; let c0_15 = (p0_7 * 99u) >> 16u; let c0_14 = p0_7 - c0_15 * 662u;
+				let p1_0 = (w1_0 & 0xffffu) | ((w1_4 & 7u) << 16u); let p1_1 = (w1_0 >> 16u) | (((w1_4 >> 3u) & 7u) << 16u);
+				let p1_2 = (w1_1 & 0xffffu) | (((w1_4 >> 6u) & 7u) << 16u); let p1_3 = (w1_1 >> 16u) | (((w1_4 >> 9u) & 7u) << 16u);
+				let p1_4 = (w1_2 & 0xffffu) | (((w1_4 >> 12u) & 7u) << 16u); let p1_5 = (w1_2 >> 16u) | (((w1_4 >> 15u) & 7u) << 16u);
+				let p1_6 = (w1_3 & 0xffffu) | (((w1_4 >> 18u) & 7u) << 16u); let p1_7 = (w1_3 >> 16u) | (((w1_4 >> 21u) & 7u) << 16u);
+				let c1_1 = (p1_0 * 99u) >> 16u; let c1_0 = p1_0 - c1_1 * 662u; let c1_3 = (p1_1 * 99u) >> 16u; let c1_2 = p1_1 - c1_3 * 662u;
+				let c1_5 = (p1_2 * 99u) >> 16u; let c1_4 = p1_2 - c1_5 * 662u; let c1_7 = (p1_3 * 99u) >> 16u; let c1_6 = p1_3 - c1_7 * 662u;
+				let c1_9 = (p1_4 * 99u) >> 16u; let c1_8 = p1_4 - c1_9 * 662u; let c1_11 = (p1_5 * 99u) >> 16u; let c1_10 = p1_5 - c1_11 * 662u;
+				let c1_13 = (p1_6 * 99u) >> 16u; let c1_12 = p1_6 - c1_13 * 662u; let c1_15 = (p1_7 * 99u) >> 16u; let c1_14 = p1_7 - c1_15 * 662u;
+				var s0 = 0.0; var s1 = 0.0;
+				{ let xa = X[xb]; let xb1 = X[xb + 1u]; let xc = X[xb + 2u]; s0 += dot(${quadFn}(c0_0), xa) + dot(${quadFn}(c0_1), xb1) + dot(${quadFn}(c0_2), xc); s1 += dot(${quadFn}(c1_0), xa) + dot(${quadFn}(c1_1), xb1) + dot(${quadFn}(c1_2), xc); }
+				{ let xa = X[xb + 3u]; let xb1 = X[xb + 4u]; let xc = X[xb + 5u]; s0 += dot(${quadFn}(c0_3), xa) + dot(${quadFn}(c0_4), xb1) + dot(${quadFn}(c0_5), xc); s1 += dot(${quadFn}(c1_3), xa) + dot(${quadFn}(c1_4), xb1) + dot(${quadFn}(c1_5), xc); }
+				{ let xa = X[xb + 6u]; let xb1 = X[xb + 7u]; let xc = X[xb + 8u]; s0 += dot(${quadFn}(c0_6), xa) + dot(${quadFn}(c0_7), xb1) + dot(${quadFn}(c0_8), xc); s1 += dot(${quadFn}(c1_6), xa) + dot(${quadFn}(c1_7), xb1) + dot(${quadFn}(c1_8), xc); }
+				{ let xa = X[xb + 9u]; let xb1 = X[xb + 10u]; let xc = X[xb + 11u]; s0 += dot(${quadFn}(c0_9), xa) + dot(${quadFn}(c0_10), xb1) + dot(${quadFn}(c0_11), xc); s1 += dot(${quadFn}(c1_9), xa) + dot(${quadFn}(c1_10), xb1) + dot(${quadFn}(c1_11), xc); }
+				{ let xa = X[xb + 12u]; let xb1 = X[xb + 13u]; let xc = X[xb + 14u]; s0 += dot(${quadFn}(c0_12), xa) + dot(${quadFn}(c0_13), xb1) + dot(${quadFn}(c0_14), xc); s1 += dot(${quadFn}(c1_12), xa) + dot(${quadFn}(c1_13), xb1) + dot(${quadFn}(c1_14), xc); }
+				let x15 = X[xb + 15u];
+				s0 += dot(${quadFn}(c0_15), x15);
+				s1 += dot(${quadFn}(c1_15), x15);
+${compact19 === "compact20" ? `				let pIdx0 = w0_4 >> 24u; let pIdx1 = w1_4 >> 24u;
+				let pp0 = unpack2x16float(Sc[tile.expert * 128u + (pIdx0 >> 1u)]);
+				let pp1 = unpack2x16float(Sc[tile.expert * 128u + (pIdx1 >> 1u)]);
+				a0 += select(pp0.x, pp0.y, (pIdx0 & 1u) != 0u) * s0;
+				a1 += select(pp1.x, pp1.y, (pIdx1 & 1u) != 0u) * s1;` : `				let sc0Hi = (Sc[fg0 >> 2u] >> ((fg0 & 3u) * 8u)) & 0xffu;
+				let sc1Hi = (Sc[fg1 >> 2u] >> ((fg1 & 3u) * 8u)) & 0xffu;
+				a0 += unpack2x16float((w0_4 >> 24u) | (sc0Hi << 8u)).x * s0;
+				a1 += unpack2x16float((w1_4 >> 24u) | (sc1Hi << 8u)).x * s1;`}`
+					: `
 				let pBase0 = (row0 * d.groupsPerRow + g) * 5u;
 				let pBase1 = (row1 * d.groupsPerRow + g) * 5u;
 				let xb = xBase_0 + g * 16u;
@@ -1289,7 +1528,8 @@ ${rowDecl}
 				let sc0p = unpack2x16float(Sc[row0 * d.scWordsPerRow + scW]);
 				let sc1p = unpack2x16float(Sc[row1 * d.scWordsPerRow + scW]);
 				a0 += select(sc0p.x, sc0p.y, hiHalf) * s0;
-				a1 += select(sc1p.x, sc1p.y, hiHalf) * s1;
+				a1 += select(sc1p.x, sc1p.y, hiHalf) * s1;`
+			}
 			}
 			let r0 = reduce_q25_kstep_wg(a0, redBase, kLane);
 			let r1 = reduce_q25_kstep_wg(a1, redBase, kLane);
@@ -1304,8 +1544,10 @@ export function q25KStepGateUpWGSL(
 	upCap = 25.0,
 	useSubgroups = true,
 	decodeMode: Q25KStepDecodeMode = "lut_f32",
+	compact19: Q25CompactMode = false,
 ): string {
 	assertValidQ25DecodeMode(decodeMode);
+	assertValidQ25CompactMode(compact19);
 	const wgSize = KSTEP_LANES * KSTEP_ROW_GROUPS;
 	const lutDecl = q25LutDeclWGSL(decodeMode);
 	const lutInit = q25LutInitWGSL(decodeMode, KSTEP_LANES, wgSize);
@@ -1317,7 +1559,7 @@ export function q25KStepGateUpWGSL(
 @group(0) @binding(4) var<uniform> d: Q25KStepDims;
 @group(0) @binding(5) var<storage, read> Tiles: array<KStepExpertTile>;
 ${lutDecl}
-${useSubgroups ? emitQ25KStepWgFallback(true, false, gateCap, upCap, decodeMode) : "var<workgroup> shRed: array<f32, 128>;"}
+${useSubgroups ? emitQ25KStepWgFallback(true, false, gateCap, upCap, decodeMode, compact19) : "var<workgroup> shRed: array<f32, 128>;"}
 
 @compute @workgroup_size(${KSTEP_LANES}, ${KSTEP_ROW_GROUPS}, 1)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${useSubgroups ? Q25_SUBGROUP_PARAMETERS : ""}) {
@@ -1334,12 +1576,13 @@ ${useSubgroups ? `\tlet subgroupIndex = sgId * sgSize + sgLane;\n\tlet kLane = s
 	let row1 = row0 + 1u;
 	${useSubgroups ? "" : "let redBase = lid.y * 8u;"}
 
-${emitQ25Ladder(true, useSubgroups, gateCap, upCap, decodeMode)}
+${emitQ25Ladder(true, useSubgroups, gateCap, upCap, decodeMode, compact19)}
 }`;
 }
 
-export function q25KStepDownWGSL(useSubgroups = true, decodeMode: Q25KStepDecodeMode = "lut_f32"): string {
+export function q25KStepDownWGSL(useSubgroups = true, decodeMode: Q25KStepDecodeMode = "lut_f32", compact19: Q25CompactMode = false): string {
 	assertValidQ25DecodeMode(decodeMode);
+	assertValidQ25CompactMode(compact19);
 	const wgSize = KSTEP_LANES * KSTEP_ROW_GROUPS;
 	const lutDecl = q25LutDeclWGSL(decodeMode);
 	const lutInit = q25LutInitWGSL(decodeMode, KSTEP_LANES, wgSize);
@@ -1352,7 +1595,7 @@ export function q25KStepDownWGSL(useSubgroups = true, decodeMode: Q25KStepDecode
 @group(0) @binding(5) var<storage, read> Tiles: array<KStepExpertTile>;
 @group(0) @binding(6) var<storage, read> RouteW: array<f32>;
 ${lutDecl}
-${useSubgroups ? emitQ25KStepWgFallback(false, false, 0, 0, decodeMode) : "var<workgroup> shRed: array<f32, 128>;"}
+${useSubgroups ? emitQ25KStepWgFallback(false, false, 0, 0, decodeMode, compact19) : "var<workgroup> shRed: array<f32, 128>;"}
 
 @compute @workgroup_size(${KSTEP_LANES}, ${KSTEP_ROW_GROUPS}, 1)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${useSubgroups ? Q25_SUBGROUP_PARAMETERS : ""}) {
@@ -1368,7 +1611,7 @@ ${useSubgroups ? `\tlet subgroupIndex = sgId * sgSize + sgLane;\n\tlet kLane = s
 	let row1 = tile.expert * d.rows + min(r1Idx, d.rows - 1u);
 	${useSubgroups ? "" : "let redBase = lid.y * 8u;"}
 
-${emitQ25Ladder(false, useSubgroups, 0, 0, decodeMode)}
+${emitQ25Ladder(false, useSubgroups, 0, 0, decodeMode, compact19)}
 }`;
 }
 
@@ -1392,8 +1635,10 @@ function emitQ25KStepDirectShader(
 	gCap: number,
 	uCap: number,
 	decodeMode: Q25KStepDecodeMode,
+	compact19: Q25CompactMode = false,
 ): string {
 	assertValidQ25DecodeMode(decodeMode);
+	assertValidQ25CompactMode(compact19);
 	const useLut = isQ25LutMode(decodeMode);
 	const sliceN = 4;
 	const bn = isGateUp ? Q25_KSTEP_DIRECT_BN_GATEUP : Q25_KSTEP_DIRECT_BN_DOWN;
@@ -1474,7 +1719,7 @@ function emitQ25KStepDirectShader(
 	return /* wgsl */ `${q25F16Header(decodeMode)}${useSubgroups ? Q25_SUBGROUP_DIRECTIVES : ""}${COMMON_Q25_KSTEP_WGSL}
 ${bindings}
 ${q25LutDeclWGSL(decodeMode)}
-${useSubgroups ? emitQ25KStepWgFallback(isGateUp, true, gCap, uCap, decodeMode) : `var<workgroup> shRed: array<f32, ${Q25_KSTEP_DIRECT_WG_SIZE}>;`}
+${useSubgroups ? emitQ25KStepWgFallback(isGateUp, true, gCap, uCap, decodeMode, compact19) : `var<workgroup> shRed: array<f32, ${Q25_KSTEP_DIRECT_WG_SIZE}>;`}
 
 @compute @workgroup_size(${KSTEP_LANES}, ${Q25_KSTEP_DIRECT_ROW_GROUPS}, 1)
 fn main(
@@ -1492,7 +1737,53 @@ ${useSubgroups ? `\tlet subgroupIndex = sgId * sgSize + sgLane;\n\tlet kLane = s
 ${rowDecl}
 		for (var mStart = 0u; mStart < cnt; mStart += ${sliceN}u) {
 ${decls}
-			for (var g = kLane; g < d.groupsPerRow; g += ${KSTEP_LANES}u) {
+			for (var g = kLane; g < d.groupsPerRow; g += ${KSTEP_LANES}u) {${
+				compact19
+					? (() => {
+							const emitStep = (c0Expr: string, c1Expr: string, xOff: number) => {
+								const dots = range(sliceN)
+									.map(
+										(k) =>
+											`\t\t\t\t\t\t{ let xv = X[xb_${k} + g16 + ${xOff}u]; g0_${k} += dot(u0, xv); g1_${k} += dot(u1, xv); }`,
+									)
+									.join("\n");
+								return `\t\t\t\t\t{\n\t\t\t\t\t\tlet u0 = ${decodeFn}(${c0Expr}); let u1 = ${decodeFn}(${c1Expr});\n${dots}\n\t\t\t\t\t}`;
+							};
+							const compactWords = range(4)
+								.map((w) => {
+									const shLo = w * 6;
+									const shHi = w * 6 + 3;
+									const hiPart =
+										w < 3
+											? `${emitStep("a0_h", "a1_h", w * 4 + 2)}\n${emitStep("b0_h", "b1_h", w * 4 + 3)}`
+											: `${emitStep("a0_h", "a1_h", 14)}\n\t\t\t\t\tq15_0 = b0_h;\n\t\t\t\t\tq15_1 = b1_h;`;
+									return `\t\t\t\t{\n\t\t\t\t\tlet w0 = Packed[pBase0 + ${w}u];\n\t\t\t\t\tlet w1 = Packed[pBase1 + ${w}u];\n\t\t\t\t\tlet p0_l = (w0 & 0xffffu) | (((w4_0 >> ${shLo}u) & 7u) << 16u);\n\t\t\t\t\tlet p1_l = (w1 & 0xffffu) | (((w4_1 >> ${shLo}u) & 7u) << 16u);\n\t\t\t\t\tlet b0_l = (p0_l * 99u) >> 16u; let a0_l = p0_l - b0_l * 662u;\n\t\t\t\t\tlet b1_l = (p1_l * 99u) >> 16u; let a1_l = p1_l - b1_l * 662u;\n${emitStep("a0_l", "a1_l", w * 4)}\n${emitStep("b0_l", "b1_l", w * 4 + 1)}\n\t\t\t\t\tlet p0_h = (w0 >> 16u) | (((w4_0 >> ${shHi}u) & 7u) << 16u);\n\t\t\t\t\tlet p1_h = (w1 >> 16u) | (((w4_1 >> ${shHi}u) & 7u) << 16u);\n\t\t\t\t\tlet b0_h = (p0_h * 99u) >> 16u; let a0_h = p0_h - b0_h * 662u;\n\t\t\t\t\tlet b1_h = (p1_h * 99u) >> 16u; let a1_h = p1_h - b1_h * 662u;\n${hiPart}\n\t\t\t\t}`;
+								})
+								.join("\n");
+							return `
+				let fg0 = row0 * d.groupsPerRow + g;
+				let fg1 = row1 * d.groupsPerRow + g;
+				let pBase0 = fg0 * 5u;
+				let pBase1 = fg1 * 5u;
+				let w4_0 = Packed[pBase0 + 4u];
+				let w4_1 = Packed[pBase1 + 4u];
+				let g16 = g * 16u;
+				var q15_0 = 0u;
+				var q15_1 = 0u;
+				${gInit}
+${compactWords}
+				let u0_15 = ${decodeFn}(q15_0);
+				let u1_15 = ${decodeFn}(q15_1);
+${compact19 === "compact20" ? `				let pIdx0 = w4_0 >> 24u; let pIdx1 = w4_1 >> 24u;
+				let pp0 = unpack2x16float(Sc[tile.expert * 128u + (pIdx0 >> 1u)]);
+				let pp1 = unpack2x16float(Sc[tile.expert * 128u + (pIdx1 >> 1u)]);
+				let sc0 = select(pp0.x, pp0.y, (pIdx0 & 1u) != 0u);
+				let sc1 = select(pp1.x, pp1.y, (pIdx1 & 1u) != 0u);` : `				let sc0Hi = (Sc[fg0 >> 2u] >> ((fg0 & 3u) * 8u)) & 0xffu;
+				let sc1Hi = (Sc[fg1 >> 2u] >> ((fg1 & 3u) * 8u)) & 0xffu;
+				let sc0 = unpack2x16float((w4_0 >> 24u) | (sc0Hi << 8u)).x;
+				let sc1 = unpack2x16float((w4_1 >> 24u) | (sc1Hi << 8u)).x;`}`;
+						})()
+					: `
 				let pBase0 = (row0 * d.groupsPerRow + g) * 5u;
 				let pBase1 = (row1 * d.groupsPerRow + g) * 5u;
 				let g16 = g * 16u;
@@ -1514,7 +1805,8 @@ ${subQuads}
 				let sc0p = unpack2x16float(Sc[row0 * d.scWordsPerRow + scW]);
 				let sc1p = unpack2x16float(Sc[row1 * d.scWordsPerRow + scW]);
 				let sc0 = select(sc0p.x, sc0p.y, hiHalf);
-				let sc1 = select(sc1p.x, sc1p.y, hiHalf);
+				let sc1 = select(sc1p.x, sc1p.y, hiHalf);`
+			}
 ${tails}
 			}
 ${stores}
@@ -1529,13 +1821,18 @@ export function q25KStepGateUpDirectWGSL(
 	upCap = 25.0,
 	useSubgroups = true,
 	decodeMode: Q25KStepDecodeMode = "lut_f32",
+	compact19: Q25CompactMode = false,
 ): string {
-	return emitQ25KStepDirectShader(true, useSubgroups, gateCap, upCap, decodeMode);
+	return emitQ25KStepDirectShader(true, useSubgroups, gateCap, upCap, decodeMode, compact19);
 }
 
 /** Direct grid-stride 64-thread 8-lane `TILE_M=8` Q25_G64 `down` shader (LUT seeded once/WG, 0-ULP vs indirect). */
-export function q25KStepDownDirectWGSL(useSubgroups = true, decodeMode: Q25KStepDecodeMode = "lut_f32"): string {
-	return emitQ25KStepDirectShader(false, useSubgroups, 4.0, 25.0, decodeMode);
+export function q25KStepDownDirectWGSL(
+	useSubgroups = true,
+	decodeMode: Q25KStepDecodeMode = "lut_f32",
+	compact19: Q25CompactMode = false,
+): string {
+	return emitQ25KStepDirectShader(false, useSubgroups, 4.0, 25.0, decodeMode, compact19);
 }
 
 // ------------------------------------------------------------------ 4. Fast TILE_M=2 Q25_G64 MoE (T=64, L=8/L=4, Workgroup SRAM LUT)
@@ -1559,9 +1856,88 @@ export function maxQ25M2Tiles(numTokens: number, topK: number, numExperts: numbe
 	return maxQ3M2Tiles(numTokens, topK, numExperts);
 }
 
-function emitQ25M2InnerLoop(lanes: number, nTok: 1 | 2, decodeMode: Q25KStepDecodeMode): string {
+function emitQ25M2InnerLoop(lanes: number, nTok: 1 | 2 | 3, decodeMode: Q25KStepDecodeMode, compact19: Q25CompactMode = false): string {
 	const quadFn = isQ25LutMode(decodeMode) ? "lut_quad5" : "decode_quad5";
 	const ms = range(nTok);
+	const initGrp = ms.map((m) => `\t\t\tvar g0_${m} = 0.0; var g1_${m} = 0.0;`).join("\n");
+	const tailDots = ms
+		.map(
+			(m) => /* wgsl */ `			{
+				let x15 = X[xBase_${m} + g16 + 15u];
+				a0_${m} += sc0 * (g0_${m} + dot(u0_15, x15));
+				a1_${m} += sc1 * (g1_${m} + dot(u1_15, x15));
+			}`,
+		)
+		.join("\n");
+
+	if (compact19) {
+		const emitStep = (c0Expr: string, c1Expr: string, xOff: number) => {
+			const dots = ms
+				.map(
+					(m) => /* wgsl */ `					{
+						let xv = X[xBase_${m} + g16 + ${xOff}u];
+						g0_${m} += dot(u0, xv);
+						g1_${m} += dot(u1, xv);
+					}`,
+				)
+				.join("\n");
+			return /* wgsl */ `				{
+					let u0 = ${quadFn}(${c0Expr});
+					let u1 = ${quadFn}(${c1Expr});
+${dots}
+				}`;
+		};
+		const words = range(4)
+			.map((w) => {
+				const shLo = w * 6;
+				const shHi = w * 6 + 3;
+				const hiPart =
+					w < 3
+						? `${emitStep("a0_h", "a1_h", w * 4 + 2)}\n${emitStep("b0_h", "b1_h", w * 4 + 3)}`
+						: `${emitStep("a0_h", "a1_h", 14)}\n\t\t\t\tq15_0 = b0_h;\n\t\t\t\tq15_1 = b1_h;`;
+				return /* wgsl */ `			{
+				let w0 = Packed[pBase0 + ${w}u];
+				let w1 = Packed[pBase1 + ${w}u];
+				let p0_l = (w0 & 0xffffu) | (((w4_0 >> ${shLo}u) & 7u) << 16u);
+				let p1_l = (w1 & 0xffffu) | (((w4_1 >> ${shLo}u) & 7u) << 16u);
+				let b0_l = (p0_l * 99u) >> 16u; let a0_l = p0_l - b0_l * 662u;
+				let b1_l = (p1_l * 99u) >> 16u; let a1_l = p1_l - b1_l * 662u;
+${emitStep("a0_l", "a1_l", w * 4)}
+${emitStep("b0_l", "b1_l", w * 4 + 1)}
+				let p0_h = (w0 >> 16u) | (((w4_0 >> ${shHi}u) & 7u) << 16u);
+				let p1_h = (w1 >> 16u) | (((w4_1 >> ${shHi}u) & 7u) << 16u);
+				let b0_h = (p0_h * 99u) >> 16u; let a0_h = p0_h - b0_h * 662u;
+				let b1_h = (p1_h * 99u) >> 16u; let a1_h = p1_h - b1_h * 662u;
+${hiPart}
+			}`;
+			})
+			.join("\n");
+		return /* wgsl */ `		for (var g = kLane; g < d.groupsPerRow; g += ${lanes}u) {
+			let fg0 = row0 * d.groupsPerRow + g;
+			let fg1 = row1 * d.groupsPerRow + g;
+			let pBase0 = fg0 * 5u;
+			let pBase1 = fg1 * 5u;
+			let w4_0 = Packed[pBase0 + 4u];
+			let w4_1 = Packed[pBase1 + 4u];
+			let g16 = g * 16u;
+			var q15_0 = 0u;
+			var q15_1 = 0u;
+${initGrp}
+${words}
+			let u0_15 = ${quadFn}(q15_0);
+			let u1_15 = ${quadFn}(q15_1);
+${compact19 === "compact20" ? `			let pIdx0 = w4_0 >> 24u; let pIdx1 = w4_1 >> 24u;
+			let pp0 = unpack2x16float(Sc[tile.expert * 128u + (pIdx0 >> 1u)]);
+			let pp1 = unpack2x16float(Sc[tile.expert * 128u + (pIdx1 >> 1u)]);
+			let sc0 = select(pp0.x, pp0.y, (pIdx0 & 1u) != 0u);
+			let sc1 = select(pp1.x, pp1.y, (pIdx1 & 1u) != 0u);` : `			let sc0Hi = (Sc[fg0 >> 2u] >> ((fg0 & 3u) * 8u)) & 0xffu;
+			let sc1Hi = (Sc[fg1 >> 2u] >> ((fg1 & 3u) * 8u)) & 0xffu;
+			let sc0 = unpack2x16float((w4_0 >> 24u) | (sc0Hi << 8u)).x;
+			let sc1 = unpack2x16float((w4_1 >> 24u) | (sc1Hi << 8u)).x;`}
+${tailDots}
+		}`;
+	}
+
 	const words = range(5)
 		.map((w) => {
 			const subQuads = [
@@ -1598,17 +1974,6 @@ ${subQuads}
 		})
 		.join("\n");
 
-	const initGrp = ms.map((m) => `\t\t\tvar g0_${m} = 0.0; var g1_${m} = 0.0;`).join("\n");
-	const tailDots = ms
-		.map(
-			(m) => /* wgsl */ `			{
-				let x15 = X[xBase_${m} + g16 + 15u];
-				a0_${m} += sc0 * (g0_${m} + dot(u0_15, x15));
-				a1_${m} += sc1 * (g1_${m} + dot(u1_15, x15));
-			}`,
-		)
-		.join("\n");
-
 	return /* wgsl */ `		for (var g = kLane; g < d.groupsPerRow; g += ${lanes}u) {
 			let pBase0 = (row0 * d.groupsPerRow + g) * 5u;
 			let pBase1 = (row1 * d.groupsPerRow + g) * 5u;
@@ -1636,8 +2001,11 @@ function emitQ25M2Shader(
 	gCap: number,
 	uCap: number,
 	decodeMode: Q25KStepDecodeMode,
+	tileM: 2 | 3 = 2,
+	compact19: Q25CompactMode = false,
 ): string {
 	assertValidQ25DecodeMode(decodeMode);
+	assertValidQ25CompactMode(compact19);
 	const lanes = isGateUp ? Q25_M2_GU_LANES : Q25_M2_DN_LANES;
 	const wgY = isGateUp ? Q25_M2_GU_WG_Y : Q25_M2_DN_WG_Y;
 	const laneShift = isGateUp ? 3 : 2;
@@ -1716,7 +2084,7 @@ ${rowIndices}
 			let xBase_0 = ${xBaseFor("p_0")};
 			var a0_0 = 0.0;
 			var a1_0 = 0.0;
-${emitQ25M2InnerLoop(lanes, 1, decodeMode)}
+${emitQ25M2InnerLoop(lanes, 1, decodeMode, compact19)}
 			let s0 = reduce_q25_m2_wg(a0_0, redBase, kLane);
 			let s1 = reduce_q25_m2_wg(a1_0, redBase, kLane);
 			if (kLane == 0u) {
@@ -1746,7 +2114,7 @@ ${earlyIndirectGuard}${lutInit}
 	const sgRed = (acc: string, outVar: string) =>
 		`\t\t\tvar ${outVar} = ${acc}; ${sgMasks.map((k) => `${outVar} += subgroupShuffleXor(${outVar}, ${k}u);`).join(" ")}`;
 
-	const emitFastSlice = (nTok: 1 | 2) => {
+	const emitFastSlice = (nTok: 1 | 2 | 3) => {
 		const ms = range(nTok);
 		const hdr = ms
 			.map((m) => `\t\t\tlet p_${m} = tile.p0[${m}]; let xBase_${m} = ${xBaseFor(`p_${m}`)}; var a0_${m} = 0.0; var a1_${m} = 0.0;`)
@@ -1761,7 +2129,7 @@ ${sgRed(`a1_${m}`, `s1_${m}`)}
 \t\t\t}`,
 			)
 			.join("\n");
-		return `\t\t{\n${hdr}\n${emitQ25M2InnerLoop(lanes, nTok, decodeMode)}\n${stores}\n\t\t}`;
+		return `\t\t{\n${hdr}\n${emitQ25M2InnerLoop(lanes, nTok, decodeMode, compact19)}\n${stores}\n\t\t}`;
 	};
 
 	return /* wgsl */ `${q25F16Header(decodeMode)}${Q25_SUBGROUP_DIRECTIVES}${COMMON_Q25_KSTEP_WGSL}
@@ -1786,8 +2154,13 @@ ${tileOpen}
 ${rowIndices}
 		if (cnt == 1u) {
 ${emitFastSlice(1)}
-		} else {
+		} else {${tileM === 3 ? `
+			if (cnt == 2u) {
 ${emitFastSlice(2)}
+			} else {
+${emitFastSlice(3)}
+			}` : `
+${emitFastSlice(2)}`}
 		}
 	}
 }`;
@@ -1799,13 +2172,14 @@ export function q25M2GateUpWGSL(
 	upCap = 25.0,
 	useSubgroups = true,
 	decodeMode: Q25KStepDecodeMode = "lut_f32",
+	compact19: Q25CompactMode = false,
 ): string {
-	return emitQ25M2Shader(true, false, useSubgroups, gateCap, upCap, decodeMode);
+	return emitQ25M2Shader(true, false, useSubgroups, gateCap, upCap, decodeMode, 2, compact19);
 }
 
 /** Fast 64-thread 4-lane `TILE_M=2` Q25_G64 `down` shader (requires `tile.count <= 2`; 10 KB WG SRAM LUT by default). */
-export function q25M2DownWGSL(useSubgroups = true, decodeMode: Q25KStepDecodeMode = "lut_f32"): string {
-	return emitQ25M2Shader(false, false, useSubgroups, 4.0, 25.0, decodeMode);
+export function q25M2DownWGSL(useSubgroups = true, decodeMode: Q25KStepDecodeMode = "lut_f32", compact19: Q25CompactMode = false): string {
+	return emitQ25M2Shader(false, false, useSubgroups, 4.0, 25.0, decodeMode, 2, compact19);
 }
 
 /** Direct grid-stride 64-thread 8-lane `TILE_M=2` Q25_G64 `gate_up` shader (reads `TileArgs[1]`, LUT seeded once/WG). */
@@ -1814,13 +2188,1383 @@ export function q25M2GateUpDirectWGSL(
 	upCap = 25.0,
 	useSubgroups = true,
 	decodeMode: Q25KStepDecodeMode = "lut_f32",
+	compact19: Q25CompactMode = false,
 ): string {
-	return emitQ25M2Shader(true, true, useSubgroups, gateCap, upCap, decodeMode);
+	return emitQ25M2Shader(true, true, useSubgroups, gateCap, upCap, decodeMode, 2, compact19);
 }
 
 /** Direct grid-stride 64-thread 4-lane `TILE_M=2` Q25_G64 `down` shader (reads `TileArgs[1]`, LUT seeded once/WG). */
-export function q25M2DownDirectWGSL(useSubgroups = true, decodeMode: Q25KStepDecodeMode = "lut_f32"): string {
-	return emitQ25M2Shader(false, true, useSubgroups, 4.0, 25.0, decodeMode);
+export function q25M2DownDirectWGSL(
+	useSubgroups = true,
+	decodeMode: Q25KStepDecodeMode = "lut_f32",
+	compact19: Q25CompactMode = false,
+): string {
+	return emitQ25M2Shader(false, true, useSubgroups, 4.0, 25.0, decodeMode, 2, compact19);
+}
+
+/**
+ * Opt-in `TILE_M=3` variants of the fast Q25 shaders (requires `tile.count <= 3`). Same bindings, dims and
+ * per-token accumulation order as `TILE_M=2`; a tile of three verify rows reads each expert row once instead of twice.
+ */
+export const Q25_M3_TILE_M = 3;
+
+export function q25M3GateUpWGSL(
+	gateCap = 4.0,
+	upCap = 25.0,
+	useSubgroups = true,
+	decodeMode: Q25KStepDecodeMode = "lut_f32",
+	direct = false,
+	compact19: Q25CompactMode = false,
+): string {
+	return emitQ25M2Shader(true, direct, useSubgroups, gateCap, upCap, decodeMode, 3, compact19);
+}
+
+export function q25M3DownWGSL(
+	useSubgroups = true,
+	decodeMode: Q25KStepDecodeMode = "lut_f32",
+	direct = false,
+	compact19: Q25CompactMode = false,
+): string {
+	return emitQ25M2Shader(false, direct, useSubgroups, 4.0, 25.0, decodeMode, 3, compact19);
+}
+
+
+// ------------------------------------------------------------------ 4b. Low-Register R=1 Sequential-Row Small-K / Verify Q25_G64 MoE (TILE_M=2/3)
+
+export const Q25_SEQH_GU_LANES = 2;
+export const Q25_SEQH_GU_WG_Y = 64;
+export const Q25_SEQH_GU_WG_SIZE = Q25_SEQH_GU_LANES * Q25_SEQH_GU_WG_Y; // 128 threads, 64 gate/up rows/WG
+export const Q25_SEQH_BN_GATEUP = Q25_SEQH_GU_WG_Y; // 64 -> wgX = 18 on I = 1152
+export const Q25_SEQH_DN_LANES = 1;
+export const Q25_SEQH_DN_WG_Y = 64;
+export const Q25_SEQH_DN_WG_SIZE = Q25_SEQH_DN_LANES * Q25_SEQH_DN_WG_Y; // 64 threads, 64 hidden rows/WG (no reduction)
+export const Q25_SEQH_BN_DOWN = Q25_SEQH_DN_WG_Y; // 64 -> wgX = 36 on H = 2304
+
+export function q25SeqHGateUpWorkgroupsX(inter: number): number {
+	boundedInt("inter", inter, 1, 65535 * Q25_SEQH_BN_GATEUP);
+	const wgX = Math.ceil(inter / Q25_SEQH_BN_GATEUP);
+	if (wgX > 65535) throw new RangeError(`q25SeqHGateUpWorkgroupsX (${wgX}) exceeds 65535`);
+	return wgX;
+}
+
+export function q25SeqHDownWorkgroupsX(hidden: number): number {
+	boundedInt("hidden", hidden, 1, 65535 * Q25_SEQH_BN_DOWN);
+	const wgX = Math.ceil(hidden / Q25_SEQH_BN_DOWN);
+	if (wgX > 65535) throw new RangeError(`q25SeqHDownWorkgroupsX (${wgX}) exceeds 65535`);
+	return wgX;
+}
+
+/** Tight upper bound on `TILE_M=3` Q25 tiles for `(numTokens, topK, numExperts)` (always <= `maxQ25M2Tiles`). */
+export function maxQ25M3Tiles(numTokens: number, topK: number, numExperts: number): number {
+	boundedInt("numTokens", numTokens, 1, 0xffffff);
+	boundedInt("topK", topK, 1, 255);
+	boundedInt("numExperts", numExperts, 1, 128);
+	const pairs = numTokens * topK;
+	return pairs <= numExperts ? pairs : numExperts + Math.floor((pairs - numExperts) / 3);
+}
+
+/**
+ * Single-workgroup GPU tile builder packing up to `TILE_M=3` token-slot pairs per `KStepExpertTile`.
+ * Identical `PlanUniform`, `KStepExpertTile`, and binding layout to `Q3_BUILD_TILES_M2_WGSL`.
+ */
+export const Q25_BUILD_TILES_M3_WGSL = /* wgsl */ `
+struct PlanUniform {
+	numTokens: u32,
+	topK: u32,
+	numExperts: u32,
+	gateUpWgX: u32,
+	downWgX: u32,
+	_p0: u32,
+	_p1: u32,
+	_p2: u32,
+}
+struct KStepExpertTile {
+	expert: u32,
+	count: u32,
+	_pad0: u32,
+	_pad1: u32,
+	p0: vec4<u32>,
+	p1: vec4<u32>,
+}
+@group(0) @binding(0) var<uniform> d: PlanUniform;
+@group(0) @binding(1) var<storage, read> RouteIds: array<u32>;
+@group(0) @binding(2) var<storage, read_write> Tiles: array<KStepExpertTile>;
+@group(0) @binding(3) var<storage, read_write> IndirectGateUp: array<u32>;
+@group(0) @binding(4) var<storage, read_write> IndirectDown: array<u32>;
+
+var<workgroup> shIds: array<u32, 1024>;
+var<workgroup> shScan: array<u32, 128>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+	let e = lid.x;
+	let totalPairs = d.numTokens * d.topK;
+	let useShared = totalPairs <= 1024u;
+
+	if (useShared) {
+		for (var i = e; i < totalPairs; i += 128u) {
+			shIds[i] = RouteIds[i];
+		}
+	}
+	workgroupBarrier();
+
+	var cnt = 0u;
+	if (e < d.numExperts) {
+		if (useShared) {
+			for (var i = 0u; i < totalPairs; i++) {
+				if (shIds[i] == e) { cnt += 1u; }
+			}
+		} else {
+			for (var i = 0u; i < totalPairs; i++) {
+				if (RouteIds[i] == e) { cnt += 1u; }
+			}
+		}
+	}
+	let nTiles = (cnt + 2u) / 3u;
+	shScan[e] = nTiles;
+	workgroupBarrier();
+
+	for (var offset = 1u; offset < 128u; offset <<= 1u) {
+		var addVal = 0u;
+		if (e >= offset) { addVal = shScan[e - offset]; }
+		workgroupBarrier();
+		shScan[e] = shScan[e] + addVal;
+		workgroupBarrier();
+	}
+
+	let tileBase = shScan[e] - nTiles;
+	if (e == 127u) {
+		let totalTiles = shScan[127];
+		IndirectGateUp[0] = d.gateUpWgX;
+		IndirectGateUp[1] = totalTiles;
+		IndirectGateUp[2] = 1u;
+		IndirectDown[0] = d.downWgX;
+		IndirectDown[1] = totalTiles;
+		IndirectDown[2] = 1u;
+	}
+
+	if (cnt == 0u || e >= d.numExperts) { return; }
+
+	var tOff = 0u;
+	var cur = 0u;
+	var buf0 = 0u;
+	var buf1 = 0u;
+
+	for (var i = 0u; i < totalPairs; i++) {
+		var rid: u32;
+		if (useShared) { rid = shIds[i]; } else { rid = RouteIds[i]; }
+		if (rid == e) {
+			let tok = i / d.topK;
+			let slot = i - tok * d.topK;
+			let packed = (tok << 8u) | slot;
+			if (cur == 0u) {
+				buf0 = packed;
+				cur = 1u;
+			} else if (cur == 1u) {
+				buf1 = packed;
+				cur = 2u;
+			} else {
+				Tiles[tileBase + tOff] = KStepExpertTile(
+					e, 3u, 0u, 0u,
+					vec4<u32>(buf0, buf1, packed, buf0),
+					vec4<u32>(buf0, buf0, buf0, buf0),
+				);
+				tOff += 1u;
+				cur = 0u;
+			}
+		}
+	}
+	if (cur == 1u) {
+		Tiles[tileBase + tOff] = KStepExpertTile(
+			e, 1u, 0u, 0u,
+			vec4<u32>(buf0, buf0, buf0, buf0),
+			vec4<u32>(buf0, buf0, buf0, buf0),
+		);
+	} else if (cur == 2u) {
+		Tiles[tileBase + tOff] = KStepExpertTile(
+			e, 2u, 0u, 0u,
+			vec4<u32>(buf0, buf1, buf0, buf0),
+			vec4<u32>(buf0, buf0, buf0, buf0),
+		);
+	}
+}`;
+
+function emitQ25SeqHRowLoop(
+	rowVar: string,
+	accPrefix: string,
+	lanes: 1 | 2,
+	nTok: 1 | 2 | 3,
+	decodeMode: Q25KStepDecodeMode,
+	compact19: Q25CompactMode,
+): string {
+	const quadFn = isQ25LutMode(decodeMode) ? "lut_quad5" : "decode_quad5";
+	const ms = range(nTok);
+	const loopHdr = lanes === 1
+		? "for (var g = 0u; g < d.groupsPerRow; g += 1u)"
+		: "for (var g = kLane; g < d.groupsPerRow; g += 2u)";
+	const initGrp = ms.map((m) => `\t\t\tvar g_${m} = 0.0;`).join("\n");
+	const emitQuad = (codeExpr: string, xOff: number) => {
+		const dots = ms.map((m) => `g_${m} += dot(u, X[xBase_${m} + g16 + ${xOff}u]);`).join(" ");
+		return `\t\t\t{ let u = ${quadFn}(${codeExpr}); ${dots} }`;
+	};
+	const accUpd = ms.map((m) => `\t\t\t${accPrefix}_${m} += sc * g_${m};`).join("\n");
+
+	if (compact19) {
+		const pairs = range(4)
+			.map((w) => {
+				const shLo = w * 6;
+				const shHi = w * 6 + 3;
+				return [
+					`\t\t\t{ let pL = (w${w} & 0xffffu) | (((w4 >> ${shLo}u) & 7u) << 16u); let bL = (pL * 99u) >> 16u; let aL = pL - bL * 662u;`,
+					`\t\t\t  let pH = (w${w} >> 16u) | (((w4 >> ${shHi}u) & 7u) << 16u); let bH = (pH * 99u) >> 16u; let aH = pH - bH * 662u;`,
+					`\t${emitQuad("aL", w * 4)}`,
+					`\t${emitQuad("bL", w * 4 + 1)}`,
+					`\t${emitQuad("aH", w * 4 + 2)}`,
+					`\t${emitQuad("bH", w * 4 + 3)} }`,
+				].join("\n");
+			})
+			.join("\n");
+		return /* wgsl */ `		${loopHdr} {
+			let fg = ${rowVar} * d.groupsPerRow + g;
+			let pBase = fg * 5u;
+			let w0 = Packed[pBase]; let w1 = Packed[pBase + 1u]; let w2 = Packed[pBase + 2u]; let w3 = Packed[pBase + 3u]; let w4 = Packed[pBase + 4u];
+${compact19 === "compact20" ? `			let pIdx = w4 >> 24u;
+			let pp = unpack2x16float(Sc[expert * 128u + (pIdx >> 1u)]);
+			let sc = select(pp.x, pp.y, (pIdx & 1u) != 0u);` : `			let scHi = (Sc[fg >> 2u] >> ((fg & 3u) * 8u)) & 0xffu;
+			let sc = unpack2x16float((w4 >> 24u) | (scHi << 8u)).x;`}
+			let g16 = g * 16u;
+${initGrp}
+${pairs}
+${accUpd}
+		}`;
+	}
+
+	const words = [
+		emitQuad("w0 & 0x3ffu", 0),
+		emitQuad("(w0 >> 10u) & 0x3ffu", 1),
+		emitQuad("(w0 >> 20u) & 0x3ffu", 2),
+		emitQuad("w1 & 0x3ffu", 3),
+		emitQuad("(w1 >> 10u) & 0x3ffu", 4),
+		emitQuad("(w1 >> 20u) & 0x3ffu", 5),
+		emitQuad("w2 & 0x3ffu", 6),
+		emitQuad("(w2 >> 10u) & 0x3ffu", 7),
+		emitQuad("(w2 >> 20u) & 0x3ffu", 8),
+		emitQuad("w3 & 0x3ffu", 9),
+		emitQuad("(w3 >> 10u) & 0x3ffu", 10),
+		emitQuad("(w3 >> 20u) & 0x3ffu", 11),
+		emitQuad("w4 & 0x3ffu", 12),
+		emitQuad("(w4 >> 10u) & 0x3ffu", 13),
+		emitQuad("(w4 >> 20u) & 0x3ffu", 14),
+		emitQuad("q15", 15),
+	].join("\n");
+
+	return /* wgsl */ `		${loopHdr} {
+			let pBase = (${rowVar} * d.groupsPerRow + g) * 5u;
+			let w0 = Packed[pBase]; let w1 = Packed[pBase + 1u]; let w2 = Packed[pBase + 2u]; let w3 = Packed[pBase + 3u]; let w4 = Packed[pBase + 4u];
+			let scp = unpack2x16float(Sc[${rowVar} * d.scWordsPerRow + (g >> 1u)]);
+			let sc = select(scp.x, scp.y, (g & 1u) != 0u);
+			let q15 = (w0 >> 30u) | ((w1 >> 30u) << 2u) | ((w2 >> 30u) << 4u) | ((w3 >> 30u) << 6u) | ((w4 >> 30u) << 8u);
+			let g16 = g * 16u;
+${initGrp}
+${words}
+${accUpd}
+		}`;
+}
+
+/**
+ * Low-register `R=1` sequential-row `Q25_G64` `gate_up` shader (`@workgroup_size(2, 64, 1)`, 64 rows/WG,
+ * `tile.count <= tileM`). Finishes `rowG` before `rowU` with hoisted `w0..w4` (`MLP=5`) and 1 decoded quad
+ * live at a time to avoid register spills on 16-core Apple Metal-3 GPUs during small-K verify/prefill.
+ */
+export function q25SeqHGateUpWGSL(
+	gateCap = 4.0,
+	upCap = 25.0,
+	useSubgroups = true,
+	decodeMode: Q25KStepDecodeMode = "lut_f32",
+	tileM: 2 | 3 = 3,
+	direct = false,
+	compact19: Q25CompactMode = false,
+): string {
+	assertValidQ25DecodeMode(decodeMode);
+	assertValidQ25CompactMode(compact19);
+	if (tileM !== 2 && tileM !== 3) {
+		throw new RangeError(`q25SeqHGateUpWGSL tileM (${tileM}) must be 2 or 3`);
+	}
+	const extraParam = direct ? ", @builtin(num_workgroups) nwg: vec3<u32>" : "";
+	const bindings = `@group(0) @binding(0) var<storage, read> Packed: array<u32>;
+@group(0) @binding(1) var<storage, read> Sc: array<u32>;
+@group(0) @binding(2) var<storage, read> X: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> Mid: array<f32>;
+@group(0) @binding(4) var<uniform> d: Q25KStepDims;
+@group(0) @binding(5) var<storage, read> Tiles: array<KStepExpertTile>;${direct ? "\n@group(0) @binding(6) var<storage, read> TileArgs: array<u32>;" : ""}`;
+	const lutInit = q25LutInitWGSL(decodeMode, Q25_SEQH_GU_LANES, Q25_SEQH_GU_WG_SIZE);
+	const tileOpen = direct
+		? `\tlet totalTiles = TileArgs[1];\n\tfor (var tileIdx = wg.y; tileIdx < totalTiles; tileIdx += nwgY) {\n\t\tlet tile = Tiles[tileIdx];\n\t\tlet expert = tile.expert;\n\t\tlet cnt = tile.count;\n\t\tif (cnt == 0u) { continue; }`
+		: `\tlet tile = Tiles[wg.y];\n\tlet expert = tile.expert;\n\tlet cnt = tile.count;\n\tif (cnt == 0u) { return; }\n\t{`;
+
+	const emitSlice = (nTok: 1 | 2 | 3, sg: boolean) => {
+		const ms = range(nTok);
+		const hdr = ms.map((m) => `\t\t\tlet p_${m} = tile.p0[${m}]; let xBase_${m} = (p_${m} >> 8u) * d.xRowVec4;`).join("\n");
+		const initG = ms.map((m) => `\t\t\tvar aG_${m} = 0.0;`).join("\n");
+		const redG = ms
+			.map((m) =>
+				sg
+					? `\t\t\tlet sG_${m} = aG_${m} + subgroupShuffleXor(aG_${m}, 1u);`
+					: `\t\t\tlet sG_${m} = reduce_q25_seqh_wg(aG_${m}, redBase, kLane);`,
+			)
+			.join("\n");
+		const initU = ms.map((m) => `\t\t\tvar aU_${m} = 0.0;`).join("\n");
+		const redU = ms
+			.map((m) =>
+				sg
+					? `\t\t\tlet sU_${m} = aU_${m} + subgroupShuffleXor(aU_${m}, 1u);`
+					: `\t\t\tlet sU_${m} = reduce_q25_seqh_wg(aU_${m}, redBase, kLane);`,
+			)
+			.join("\n");
+		const stores = ms
+			.map(
+				(m) =>
+					`\t\t\t\tlet pairIdx_${m} = (p_${m} >> 8u) * d.topK + (p_${m} & 0xffu); Mid[pairIdx_${m} * d.rows + outRow] = ${softcapExpr(`sG_${m}`, gateCap)} * sigmoid_safe(sG_${m}) * ${softcapExpr(`sU_${m}`, upCap)};`,
+			)
+			.join("\n");
+		return `\t\t{\n${hdr}\n${initG}\n${emitQ25SeqHRowLoop("rowG", "aG", 2, nTok, decodeMode, compact19)}\n${redG}\n${initU}\n${emitQ25SeqHRowLoop("rowU", "aU", 2, nTok, decodeMode, compact19)}\n${redU}\n\t\t\tif (kLane == 0u && validRow) {\n${stores}\n\t\t\t}\n\t\t}`;
+	};
+
+	const fallbackFn = /* wgsl */ `var<workgroup> shRed: array<f32, ${Q25_SEQH_GU_WG_SIZE}>;
+
+fn reduce_q25_seqh_wg(val: f32, redBase: u32, kLane: u32) -> f32 {
+	shRed[redBase + kLane] = val;
+	workgroupBarrier();
+	let out = shRed[redBase] + shRed[redBase + 1u];
+	workgroupBarrier();
+	return out;
+}
+
+fn run_q25_seqh_gu_wg(wg: vec3<u32>, lid: vec3<u32>${direct ? ", nwgY: u32" : ""}) {
+	let kLane = lid.x;
+	let grp = lid.y;
+	let redBase = grp * 2u;
+	let outRow = wg.x * ${Q25_SEQH_BN_GATEUP}u + grp;
+	let validRow = outRow < d.rows;
+	let rClamped = min(outRow, d.rows - 1u);
+${tileOpen}
+		let rowG = expert * 2u * d.rows + 2u * rClamped;
+		let rowU = rowG + 1u;
+		let lim = min(cnt, 8u);
+		for (var m = 0u; m < lim; m++) {
+			let p_0 = tile_pair(tile, m);
+			let xBase_0 = (p_0 >> 8u) * d.xRowVec4;
+			var aG_0 = 0.0;
+${emitQ25SeqHRowLoop("rowG", "aG", 2, 1, decodeMode, compact19)}
+			let sG_0 = reduce_q25_seqh_wg(aG_0, redBase, kLane);
+			var aU_0 = 0.0;
+${emitQ25SeqHRowLoop("rowU", "aU", 2, 1, decodeMode, compact19)}
+			let sU_0 = reduce_q25_seqh_wg(aU_0, redBase, kLane);
+			if (kLane == 0u && validRow) {
+				let pairIdx = (p_0 >> 8u) * d.topK + (p_0 & 0xffu);
+				Mid[pairIdx * d.rows + outRow] = ${softcapExpr("sG_0", gateCap)} * sigmoid_safe(sG_0) * ${softcapExpr("sU_0", upCap)};
+			}
+		}
+	}
+}`;
+
+	const wgCall = `run_q25_seqh_gu_wg(wg, lid${direct ? ", nwg.y" : ""});`;
+	const earlyIndirectGuard = direct ? "" : "\tif (wg.y >= d.numTiles) { return; }\n";
+	if (!useSubgroups) {
+		return /* wgsl */ `${q25F16Header(decodeMode)}${COMMON_Q25_KSTEP_WGSL}
+${bindings}
+${q25LutDeclWGSL(decodeMode)}
+${fallbackFn}
+
+@compute @workgroup_size(${Q25_SEQH_GU_LANES}, ${Q25_SEQH_GU_WG_Y}, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${extraParam}) {
+${earlyIndirectGuard}${lutInit}
+	${wgCall}
+}`;
+	}
+
+	const dispatchBranches = tileM === 3
+		? `\t\tif (cnt == 1u) {\n${emitSlice(1, true)}\n\t\t} else if (cnt == 2u) {\n${emitSlice(2, true)}\n\t\t} else {\n${emitSlice(3, true)}\n\t\t}`
+		: `\t\tif (cnt == 1u) {\n${emitSlice(1, true)}\n\t\t} else {\n${emitSlice(2, true)}\n\t\t}`;
+
+	return /* wgsl */ `${q25F16Header(decodeMode)}${Q25_SUBGROUP_DIRECTIVES}${COMMON_Q25_KSTEP_WGSL}
+${bindings}
+${q25LutDeclWGSL(decodeMode)}
+${fallbackFn}
+
+@compute @workgroup_size(${Q25_SEQH_GU_LANES}, ${Q25_SEQH_GU_WG_Y}, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${Q25_SUBGROUP_PARAMETERS}${extraParam}) {
+${earlyIndirectGuard}${lutInit}
+	if (sgSize < 2u || sgSize * sgCount != ${Q25_SEQH_GU_WG_SIZE}u) {
+		${wgCall}
+		return;
+	}
+	${direct ? "let nwgY = nwg.y;" : ""}
+	let subgroupIndex = sgId * sgSize + sgLane;
+	let kLane = subgroupIndex & 1u;
+	let grp = subgroupIndex >> 1u;
+	let outRow = wg.x * ${Q25_SEQH_BN_GATEUP}u + grp;
+	let validRow = outRow < d.rows;
+	let rClamped = min(outRow, d.rows - 1u);
+${tileOpen}
+		let rowG = expert * 2u * d.rows + 2u * rClamped;
+		let rowU = rowG + 1u;
+${dispatchBranches}
+	}
+}`;
+}
+
+/**
+ * Low-register `R=1, L=1` `Q25_G64` `down` shader (`@workgroup_size(1, 64, 1)`, 64 hidden rows/WG,
+ * `tile.count <= tileM`). Each thread owns one complete output row with zero subgroup ops or per-tile
+ * workgroup reduction barriers, running identically across Metal-3 and software WebGPU adapters.
+ */
+export function q25SeqHDownWGSL(
+	decodeMode: Q25KStepDecodeMode = "lut_f32",
+	tileM: 2 | 3 = 3,
+	direct = false,
+	compact19: Q25CompactMode = false,
+): string {
+	assertValidQ25DecodeMode(decodeMode);
+	assertValidQ25CompactMode(compact19);
+	if (tileM !== 2 && tileM !== 3) {
+		throw new RangeError(`q25SeqHDownWGSL tileM (${tileM}) must be 2 or 3`);
+	}
+	const extraParam = direct ? ", @builtin(num_workgroups) nwg: vec3<u32>" : "";
+	const bindings = `@group(0) @binding(0) var<storage, read> Packed: array<u32>;
+@group(0) @binding(1) var<storage, read> Sc: array<u32>;
+@group(0) @binding(2) var<storage, read> X: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> Pair: array<f32>;
+@group(0) @binding(4) var<uniform> d: Q25KStepDims;
+@group(0) @binding(5) var<storage, read> Tiles: array<KStepExpertTile>;
+@group(0) @binding(6) var<storage, read> RouteW: array<f32>;${direct ? "\n@group(0) @binding(7) var<storage, read> TileArgs: array<u32>;" : ""}`;
+	const lutInit = q25LutInitWGSL(decodeMode, Q25_SEQH_DN_LANES, Q25_SEQH_DN_WG_SIZE);
+	const earlyIndirectGuard = direct ? "" : "\tif (wg.y >= d.numTiles) { return; }\n";
+	const tileOpen = direct
+		? `\tlet totalTiles = TileArgs[1];\n\tfor (var tileIdx = wg.y; tileIdx < totalTiles; tileIdx += nwg.y) {\n\t\tlet tile = Tiles[tileIdx];\n\t\tlet expert = tile.expert;\n\t\tlet cnt = tile.count;\n\t\tif (cnt == 0u) { continue; }`
+		: `\tlet tile = Tiles[wg.y];\n\tlet expert = tile.expert;\n\tlet cnt = tile.count;\n\tif (cnt == 0u) { return; }\n\t{`;
+
+	const emitSlice = (nTok: 1 | 2 | 3) => {
+		const ms = range(nTok);
+		const hdr = ms
+			.map((m) => `\t\t\tlet p_${m} = tile.p0[${m}]; let pairIdx_${m} = (p_${m} >> 8u) * d.topK + (p_${m} & 0xffu); let xBase_${m} = pairIdx_${m} * d.xRowVec4; var a_${m} = 0.0;`)
+			.join("\n");
+		const stores = ms
+			.map((m) => `\t\t\t\tPair[pairIdx_${m} * d.rows + outRow] = RouteW[pairIdx_${m}] * a_${m};`)
+			.join("\n");
+		return `\t\t{\n${hdr}\n${emitQ25SeqHRowLoop("row0", "a", 1, nTok, decodeMode, compact19)}\n\t\t\tif (validRow) {\n${stores}\n\t\t\t}\n\t\t}`;
+	};
+
+	const dispatchBranches = tileM === 3
+		? `\t\tif (cnt == 1u) {\n${emitSlice(1)}\n\t\t} else if (cnt == 2u) {\n${emitSlice(2)}\n\t\t} else {\n${emitSlice(3)}\n\t\t}`
+		: `\t\tif (cnt == 1u) {\n${emitSlice(1)}\n\t\t} else {\n${emitSlice(2)}\n\t\t}`;
+
+	return /* wgsl */ `${q25F16Header(decodeMode)}${COMMON_Q25_KSTEP_WGSL}
+${bindings}
+${q25LutDeclWGSL(decodeMode)}
+
+@compute @workgroup_size(${Q25_SEQH_DN_LANES}, ${Q25_SEQH_DN_WG_Y}, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>${extraParam}) {
+${earlyIndirectGuard}${lutInit}
+	let outRow = wg.x * ${Q25_SEQH_BN_DOWN}u + lid.y;
+	let validRow = outRow < d.rows;
+	let rClamped = min(outRow, d.rows - 1u);
+${tileOpen}
+		let row0 = expert * d.rows + rClamped;
+${dispatchBranches}
+	}
+}`;
+}
+
+export const Q25_M4_TILE_M = 4;
+export const Q25_SEQH_F16_SHX_LANES = 2;
+export const Q25_SEQH_F16_SHX_WG_Y = 64; // @workgroup_size(2, 64, 1) = 128 threads
+export const Q25_SEQH_F16_SHX_WG_SIZE = Q25_SEQH_F16_SHX_LANES * Q25_SEQH_F16_SHX_WG_Y; // 128
+export const Q25_SEQH_F16_SHX_BN = 64; // 64 (gate,up) pairs or 64 hidden rows/WG (matches q25SeqH*WorkgroupsX)
+
+/** Tight upper bound on `TILE_M=4` Q25 tiles for `(numTokens, topK, numExperts)` (always <= `maxQ25M3Tiles`). */
+export function maxQ25M4Tiles(numTokens: number, topK: number, numExperts: number): number {
+	boundedInt("numTokens", numTokens, 1, 0xffffff);
+	boundedInt("topK", topK, 1, 255);
+	boundedInt("numExperts", numExperts, 1, 128);
+	const pairs = numTokens * topK;
+	if (pairs > 0x7fffffff) throw new RangeError("numTokens * topK exceeds safe planner bounds");
+	return pairs <= numExperts ? pairs : numExperts + Math.floor((pairs - numExperts) / Q25_M4_TILE_M);
+}
+
+/**
+ * Single-workgroup GPU tile builder packing up to `TILE_M=4` token-slot pairs per `KStepExpertTile`.
+ * Identical `PlanUniform`, `KStepExpertTile`, and binding layout to `Q25_BUILD_TILES_M3_WGSL`.
+ */
+export const Q25_BUILD_TILES_M4_WGSL = /* wgsl */ `
+struct PlanUniform {
+	numTokens: u32,
+	topK: u32,
+	numExperts: u32,
+	gateUpWgX: u32,
+	downWgX: u32,
+	_p0: u32,
+	_p1: u32,
+	_p2: u32,
+}
+struct KStepExpertTile {
+	expert: u32,
+	count: u32,
+	_pad0: u32,
+	_pad1: u32,
+	p0: vec4<u32>,
+	p1: vec4<u32>,
+}
+@group(0) @binding(0) var<uniform> d: PlanUniform;
+@group(0) @binding(1) var<storage, read> RouteIds: array<u32>;
+@group(0) @binding(2) var<storage, read_write> Tiles: array<KStepExpertTile>;
+@group(0) @binding(3) var<storage, read_write> IndirectGateUp: array<u32>;
+@group(0) @binding(4) var<storage, read_write> IndirectDown: array<u32>;
+
+var<workgroup> shIds: array<u32, 1024>;
+var<workgroup> shScan: array<u32, 128>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+	let e = lid.x;
+	let totalPairs = d.numTokens * d.topK;
+	let useShared = totalPairs <= 1024u;
+
+	if (useShared) {
+		for (var i = e; i < totalPairs; i += 128u) {
+			shIds[i] = RouteIds[i];
+		}
+	}
+	workgroupBarrier();
+
+	var cnt = 0u;
+	if (e < d.numExperts) {
+		if (useShared) {
+			for (var i = 0u; i < totalPairs; i++) {
+				if (shIds[i] == e) { cnt += 1u; }
+			}
+		} else {
+			for (var i = 0u; i < totalPairs; i++) {
+				if (RouteIds[i] == e) { cnt += 1u; }
+			}
+		}
+	}
+	let nTiles = (cnt + 3u) / 4u;
+	shScan[e] = nTiles;
+	workgroupBarrier();
+
+	for (var offset = 1u; offset < 128u; offset <<= 1u) {
+		var addVal = 0u;
+		if (e >= offset) { addVal = shScan[e - offset]; }
+		workgroupBarrier();
+		shScan[e] = shScan[e] + addVal;
+		workgroupBarrier();
+	}
+
+	let tileBase = shScan[e] - nTiles;
+	if (e == 127u) {
+		let totalTiles = shScan[127];
+		IndirectGateUp[0] = d.gateUpWgX;
+		IndirectGateUp[1] = totalTiles;
+		IndirectGateUp[2] = 1u;
+		IndirectDown[0] = d.downWgX;
+		IndirectDown[1] = totalTiles;
+		IndirectDown[2] = 1u;
+	}
+
+	if (cnt == 0u || e >= d.numExperts) { return; }
+
+	var tOff = 0u;
+	var cur = 0u;
+	var buf0 = 0u;
+	var buf1 = 0u;
+	var buf2 = 0u;
+
+	for (var i = 0u; i < totalPairs; i++) {
+		var rid: u32;
+		if (useShared) { rid = shIds[i]; } else { rid = RouteIds[i]; }
+		if (rid == e) {
+			let tok = i / d.topK;
+			let slot = i - tok * d.topK;
+			let packed = (tok << 8u) | slot;
+			if (cur == 0u) {
+				buf0 = packed;
+				cur = 1u;
+			} else if (cur == 1u) {
+				buf1 = packed;
+				cur = 2u;
+			} else if (cur == 2u) {
+				buf2 = packed;
+				cur = 3u;
+			} else {
+				Tiles[tileBase + tOff] = KStepExpertTile(
+					e, 4u, 0u, 0u,
+					vec4<u32>(buf0, buf1, buf2, packed),
+					vec4<u32>(buf0, buf0, buf0, buf0),
+				);
+				tOff += 1u;
+				cur = 0u;
+			}
+		}
+	}
+	if (cur == 1u) {
+		Tiles[tileBase + tOff] = KStepExpertTile(
+			e, 1u, 0u, 0u,
+			vec4<u32>(buf0, buf0, buf0, buf0),
+			vec4<u32>(buf0, buf0, buf0, buf0),
+		);
+	} else if (cur == 2u) {
+		Tiles[tileBase + tOff] = KStepExpertTile(
+			e, 2u, 0u, 0u,
+			vec4<u32>(buf0, buf1, buf0, buf0),
+			vec4<u32>(buf0, buf0, buf0, buf0),
+		);
+	} else if (cur == 3u) {
+		Tiles[tileBase + tOff] = KStepExpertTile(
+			e, 3u, 0u, 0u,
+			vec4<u32>(buf0, buf1, buf2, buf0),
+			vec4<u32>(buf0, buf0, buf0, buf0),
+		);
+	}
+}`;
+
+/**
+ * Fixed-32-lane subgroup `TILE_M=3` / `TILE_M=4` expert tile planner (bit-exact drop-in for
+ * `Q25_BUILD_TILES_M3_WGSL` / `Q25_BUILD_TILES_M4_WGSL`). Uses a single-pass `u64` (`maskLo`/`maskHi`) bitmask
+ * when `totalPairs <= 64` (`W <= 8`, `topK <= 8`), an atomic histogram when `totalPairs > 64`, and a 1-barrier
+ * `subgroupInclusiveAdd` prefix scan replacing the 14-barrier Hillis-Steele loop (with a WGSL §15.5 runtime
+ * workgroup-scan fallback if a driver ever launches partial subgroups).
+ */
+function emitQ25BuildTilesSg32WGSL(tileM: 3 | 4): string {
+	const tileDiv = tileM === 3 ? "(cnt + 2u) / 3u" : "(cnt + 3u) >> 2u";
+	const bufDecls = tileM === 3 ? "var buf0 = 0u;\n\tvar buf1 = 0u;" : "var buf0 = 0u;\n\tvar buf1 = 0u;\n\tvar buf2 = 0u;";
+	const emitPush = (indent: string) =>
+		tileM === 3
+			? `${indent}if (cur == 0u) {
+${indent}\tbuf0 = packed;
+${indent}\tcur = 1u;
+${indent}} else if (cur == 1u) {
+${indent}\tbuf1 = packed;
+${indent}\tcur = 2u;
+${indent}} else {
+${indent}\tTiles[tileBase + tOff] = KStepExpertTile(
+${indent}\t\te, 3u, 0u, 0u,
+${indent}\t\tvec4<u32>(buf0, buf1, packed, buf0),
+${indent}\t\tvec4<u32>(buf0, buf0, buf0, buf0),
+${indent}\t);
+${indent}\ttOff += 1u;
+${indent}\tcur = 0u;
+${indent}}`
+			: `${indent}if (cur == 0u) {
+${indent}\tbuf0 = packed;
+${indent}\tcur = 1u;
+${indent}} else if (cur == 1u) {
+${indent}\tbuf1 = packed;
+${indent}\tcur = 2u;
+${indent}} else if (cur == 2u) {
+${indent}\tbuf2 = packed;
+${indent}\tcur = 3u;
+${indent}} else {
+${indent}\tTiles[tileBase + tOff] = KStepExpertTile(
+${indent}\t\te, 4u, 0u, 0u,
+${indent}\t\tvec4<u32>(buf0, buf1, buf2, packed),
+${indent}\t\tvec4<u32>(buf0, buf0, buf0, buf0),
+${indent}\t);
+${indent}\ttOff += 1u;
+${indent}\tcur = 0u;
+${indent}}`;
+	const emitTail =
+		tileM === 3
+			? `\tif (cur == 1u) {
+\t\tTiles[tileBase + tOff] = KStepExpertTile(
+\t\t\te, 1u, 0u, 0u,
+\t\t\tvec4<u32>(buf0, buf0, buf0, buf0),
+\t\t\tvec4<u32>(buf0, buf0, buf0, buf0),
+\t\t);
+\t} else if (cur == 2u) {
+\t\tTiles[tileBase + tOff] = KStepExpertTile(
+\t\t\te, 2u, 0u, 0u,
+\t\t\tvec4<u32>(buf0, buf1, buf0, buf0),
+\t\t\tvec4<u32>(buf0, buf0, buf0, buf0),
+\t\t);
+\t}`
+			: `\tif (cur == 1u) {
+\t\tTiles[tileBase + tOff] = KStepExpertTile(
+\t\t\te, 1u, 0u, 0u,
+\t\t\tvec4<u32>(buf0, buf0, buf0, buf0),
+\t\t\tvec4<u32>(buf0, buf0, buf0, buf0),
+\t\t);
+\t} else if (cur == 2u) {
+\t\tTiles[tileBase + tOff] = KStepExpertTile(
+\t\t\te, 2u, 0u, 0u,
+\t\t\tvec4<u32>(buf0, buf1, buf0, buf0),
+\t\t\tvec4<u32>(buf0, buf0, buf0, buf0),
+\t\t);
+\t} else if (cur == 3u) {
+\t\tTiles[tileBase + tOff] = KStepExpertTile(
+\t\t\te, 3u, 0u, 0u,
+\t\t\tvec4<u32>(buf0, buf1, buf2, buf0),
+\t\t\tvec4<u32>(buf0, buf0, buf0, buf0),
+\t\t);
+\t}`;
+	return /* wgsl */ `enable subgroups;
+requires subgroup_id;
+diagnostic(off, subgroup_uniformity);
+struct PlanUniform {
+	numTokens: u32,
+	topK: u32,
+	numExperts: u32,
+	gateUpWgX: u32,
+	downWgX: u32,
+	_p0: u32,
+	_p1: u32,
+	_p2: u32,
+}
+struct KStepExpertTile {
+	expert: u32,
+	count: u32,
+	_pad0: u32,
+	_pad1: u32,
+	p0: vec4<u32>,
+	p1: vec4<u32>,
+}
+@group(0) @binding(0) var<uniform> d: PlanUniform;
+@group(0) @binding(1) var<storage, read> RouteIds: array<u32>;
+@group(0) @binding(2) var<storage, read_write> Tiles: array<KStepExpertTile>;
+@group(0) @binding(3) var<storage, read_write> IndirectGateUp: array<u32>;
+@group(0) @binding(4) var<storage, read_write> IndirectDown: array<u32>;
+
+var<workgroup> shIds: array<u32, 1024>;
+var<workgroup> shCnt: array<atomic<u32>, 128>;
+var<workgroup> shSgTotals: array<u32, 4>;
+var<workgroup> shScan: array<u32, 128>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(
+	@builtin(local_invocation_id) lid: vec3<u32>,
+	@builtin(subgroup_id) sgId: u32,
+	@builtin(subgroup_invocation_id) sgLane: u32,
+	@builtin(subgroup_size) sgSize: u32,
+	@builtin(num_subgroups) sgCount: u32,
+) {
+	let fullSg32 = sgSize == 32u && sgCount == 4u;
+	let e = select(lid.x, sgId * 32u + sgLane, fullSg32);
+	let totalPairs = d.numTokens * d.topK;
+	let useMask = totalPairs <= 64u;
+	let useShared = totalPairs <= 1024u;
+
+	var cnt = 0u;
+	var maskLo = 0u;
+	var maskHi = 0u;
+	if (useMask) {
+		if (e < totalPairs) { shIds[e] = RouteIds[e]; }
+		workgroupBarrier();
+		if (e < d.numExperts) {
+			let loEnd = min(totalPairs, 32u);
+			for (var i = 0u; i < loEnd; i++) {
+				if (shIds[i] == e) { maskLo |= (1u << i); }
+			}
+			for (var i = 32u; i < totalPairs; i++) {
+				if (shIds[i] == e) { maskHi |= (1u << (i - 32u)); }
+			}
+			cnt = countOneBits(maskLo) + countOneBits(maskHi);
+		}
+	} else {
+		atomicStore(&shCnt[e], 0u);
+		workgroupBarrier();
+		for (var i = e; i < totalPairs; i += 128u) {
+			let rid = RouteIds[i];
+			if (useShared) { shIds[i] = rid; }
+			if (rid < d.numExperts && rid < 128u) { atomicAdd(&shCnt[rid], 1u); }
+		}
+		workgroupBarrier();
+		if (e < d.numExperts) { cnt = atomicLoad(&shCnt[e]); }
+	}
+
+	let nTiles = ${tileDiv};
+	var tileEnd = 0u;
+	if (fullSg32) {
+		let sgInc = subgroupInclusiveAdd(nTiles);
+		if (sgLane == 31u) { shSgTotals[sgId] = sgInc; }
+		workgroupBarrier();
+		var sgOff = 0u;
+		if (sgId > 0u) { sgOff += shSgTotals[0]; }
+		if (sgId > 1u) { sgOff += shSgTotals[1]; }
+		if (sgId > 2u) { sgOff += shSgTotals[2]; }
+		tileEnd = sgOff + sgInc;
+	} else {
+		shScan[e] = nTiles;
+		workgroupBarrier();
+		for (var offset = 1u; offset < 128u; offset <<= 1u) {
+			var addVal = 0u;
+			if (e >= offset) { addVal = shScan[e - offset]; }
+			workgroupBarrier();
+			shScan[e] = shScan[e] + addVal;
+			workgroupBarrier();
+		}
+		tileEnd = shScan[e];
+	}
+	let tileBase = tileEnd - nTiles;
+	if (e == 127u) {
+		IndirectGateUp[0] = d.gateUpWgX;
+		IndirectGateUp[1] = tileEnd;
+		IndirectGateUp[2] = 1u;
+		IndirectDown[0] = d.downWgX;
+		IndirectDown[1] = tileEnd;
+		IndirectDown[2] = 1u;
+	}
+
+	if (cnt == 0u || e >= d.numExperts) { return; }
+
+	var tOff = 0u;
+	var cur = 0u;
+	${bufDecls}
+	if (useMask) {
+		var m = maskLo;
+		while (m != 0u) {
+			let i = countTrailingZeros(m);
+			m &= m - 1u;
+			let tok = i / d.topK;
+			let packed = (tok << 8u) | (i - tok * d.topK);
+${emitPush("\t\t\t")}
+		}
+		m = maskHi;
+		while (m != 0u) {
+			let i = 32u + countTrailingZeros(m);
+			m &= m - 1u;
+			let tok = i / d.topK;
+			let packed = (tok << 8u) | (i - tok * d.topK);
+${emitPush("\t\t\t")}
+		}
+	} else {
+		for (var i = 0u; i < totalPairs; i++) {
+			var rid: u32;
+			if (useShared) { rid = shIds[i]; } else { rid = RouteIds[i]; }
+			if (rid == e) {
+				let tok = i / d.topK;
+				let packed = (tok << 8u) | (i - tok * d.topK);
+${emitPush("\t\t\t\t")}
+			}
+		}
+	}
+${emitTail}
+}`;
+}
+
+export const Q25_BUILD_TILES_M3_SG32_WGSL = emitQ25BuildTilesSg32WGSL(3);
+export const Q25_BUILD_TILES_M4_SG32_WGSL = emitQ25BuildTilesSg32WGSL(4);
+
+function assertValidQ25SeqHF16ShXCap(name: string, cap: number): void {
+	if (typeof cap !== "number" || !Number.isFinite(cap) || cap < 0) {
+		throw new RangeError(`q25SeqHF16ShX ${name} (${cap}) must be finite and >= 0`);
+	}
+	if (cap === 0) return;
+	const f32 = Math.fround(cap);
+	if (!Number.isFinite(f32)) {
+		throw new RangeError(`q25SeqHF16ShX ${name} (${cap}) overflows f32`);
+	}
+	if (Number(cap.toFixed(6)) === 0) {
+		throw new RangeError(`q25SeqHF16ShX ${name} (${cap}) rounds to 0.000000 in WGSL`);
+	}
+}
+
+function emitQ25SeqHF16ShXM4WGSL(
+	isGateUp: boolean,
+	gateCap: number,
+	upCap: number,
+	useSubgroups: boolean,
+	direct: boolean,
+	compact19: Q25CompactMode,
+): string {
+	assertValidQ25CompactMode(compact19);
+	assertValidQ25SeqHF16ShXCap("gateCap", gateCap);
+	assertValidQ25SeqHF16ShXCap("upCap", upCap);
+	if (typeof useSubgroups !== "boolean") {
+		throw new RangeError("q25SeqHF16ShX useSubgroups must be boolean");
+	}
+	if (typeof direct !== "boolean") {
+		throw new RangeError("q25SeqHF16ShX direct must be boolean");
+	}
+	const isCompact20 = compact19 === "compact20";
+
+	const xBaseSelectExpr = (nTok: number): string => {
+		if (nTok === 1) return "xBase_0";
+		if (nTok === 2) return "select(xBase_0, xBase_1, tm == 1u)";
+		if (nTok === 3) return "select(select(xBase_0, xBase_1, tm == 1u), xBase_2, tm == 2u)";
+		return "select(select(xBase_0, xBase_1, tm == 1u), select(xBase_2, xBase_3, tm == 3u), tm >= 2u)";
+	};
+
+	const emitLoop = (rowVar: string, accPfx: string, nTok: number) => {
+		const ms = range(nTok);
+		const initG = ms.map((m) => `\t\t\t\t\tvar g_${m} = 0.0;`).join("\n");
+		const upd = ms.map((m) => `\t\t\t\t\t${accPfx}_${m} += scMax * g_${m};`).join("\n");
+		const quad = (expr: string, q: number) => {
+			const dots = ms.map((m) => `g_${m} += dot(wv, shX[${m * 32}u + kOff + ${q}u]);`).join(" ");
+			return `\t\t\t\t\t{ let wv = vec4<f32>(lm5QuadF16[min(${expr}, 624u)]); ${dots} }`;
+		};
+		let decodeBody: string;
+		if (compact19) {
+			const pairs = range(4)
+				.map((w) => {
+					const shLo = w * 6;
+					const shHi = w * 6 + 3;
+					return [
+						`\t\t\t\t\t{ let pL = (w${w} & 0xffffu) | (((w4 >> ${shLo}u) & 7u) << 16u); let bL = (pL * 99u) >> 16u; let aL = pL - bL * 662u;`,
+						`\t\t\t\t\t  let pH = (w${w} >> 16u) | (((w4 >> ${shHi}u) & 7u) << 16u); let bH = (pH * 99u) >> 16u; let aH = pH - bH * 662u;`,
+						quad("aL", w * 4),
+						quad("bL", w * 4 + 1),
+						quad("aH", w * 4 + 2),
+						quad("bH", w * 4 + 3) + " }",
+					].join("\n");
+				})
+				.join("\n");
+			const scExpr =
+				isCompact20
+					? `let pIdx = w4 >> 24u; let pp = unpack2x16float(shSc[pIdx >> 1u]); let scMax = select(pp.x, pp.y, (pIdx & 1u) != 0u) * 1.724148;`
+					: `let scHi = (Sc[fg >> 2u] >> ((fg & 3u) * 8u)) & 0xffu; let scMax = unpack2x16float((w4 >> 24u) | (scHi << 8u)).x * 1.724148;`;
+			decodeBody = `\t\t\t\t\tlet fg = ${rowVar} * d.groupsPerRow + g;
+\t\t\t\t\tlet pBase = fg * 5u;
+\t\t\t\t\tlet w0 = Packed[pBase]; let w1 = Packed[pBase + 1u]; let w2 = Packed[pBase + 2u]; let w3 = Packed[pBase + 3u]; let w4 = Packed[pBase + 4u];
+\t\t\t\t\t${scExpr}
+${initG}
+${pairs}
+${upd}`;
+		} else {
+			const words = [
+				quad("w0 & 0x3ffu", 0),
+				quad("(w0 >> 10u) & 0x3ffu", 1),
+				quad("(w0 >> 20u) & 0x3ffu", 2),
+				quad("w1 & 0x3ffu", 3),
+				quad("(w1 >> 10u) & 0x3ffu", 4),
+				quad("(w1 >> 20u) & 0x3ffu", 5),
+				quad("w2 & 0x3ffu", 6),
+				quad("(w2 >> 10u) & 0x3ffu", 7),
+				quad("(w2 >> 20u) & 0x3ffu", 8),
+				quad("w3 & 0x3ffu", 9),
+				quad("(w3 >> 10u) & 0x3ffu", 10),
+				quad("(w3 >> 20u) & 0x3ffu", 11),
+				quad("w4 & 0x3ffu", 12),
+				quad("(w4 >> 10u) & 0x3ffu", 13),
+				quad("(w4 >> 20u) & 0x3ffu", 14),
+				quad("q15", 15),
+			].join("\n");
+			decodeBody = `\t\t\t\t\tlet pBase = (${rowVar} * d.groupsPerRow + g) * 5u;
+\t\t\t\t\tlet w0 = Packed[pBase]; let w1 = Packed[pBase + 1u]; let w2 = Packed[pBase + 2u]; let w3 = Packed[pBase + 3u]; let w4 = Packed[pBase + 4u];
+\t\t\t\t\tlet scp = unpack2x16float(Sc[${rowVar} * d.scWordsPerRow + (g >> 1u)]);
+\t\t\t\t\tlet scMax = select(scp.x, scp.y, (g & 1u) != 0u) * 1.724148;
+\t\t\t\t\tlet q15 = (w0 >> 30u) | ((w1 >> 30u) << 2u) | ((w2 >> 30u) << 4u) | ((w3 >> 30u) << 6u) | ((w4 >> 30u) << 8u);
+${initG}
+${words}
+${upd}`;
+		}
+		const loadTotal = nTok * 32;
+		const loadX =
+			nTok === 1
+				? `\t\t\t\tif (tid < 32u) {
+\t\t\t\t\tlet tk = tid;
+\t\t\t\t\tif (gg + (tk >> 4u) < d.groupsPerRow) {
+\t\t\t\t\t\tshX[tid] = clamp(X[xBase_0 + gg * 16u + tk], vec4<f32>(-65504.0), vec4<f32>(65504.0));
+\t\t\t\t\t}
+\t\t\t\t}`
+				: `\t\t\t\tif (tid < ${loadTotal}u) {
+\t\t\t\t\tlet tm = tid >> 5u;
+\t\t\t\t\tlet tk = tid & 31u;
+\t\t\t\t\tlet xb = ${xBaseSelectExpr(nTok)};
+\t\t\t\t\tif (gg + (tk >> 4u) < d.groupsPerRow) {
+\t\t\t\t\t\tshX[tid] = clamp(X[xb + gg * 16u + tk], vec4<f32>(-65504.0), vec4<f32>(65504.0));
+\t\t\t\t\t}
+\t\t\t\t}`;
+		return `\t\t\tfor (var gg = 0u; gg < d.groupsPerRow; gg += 2u) {
+${loadX}
+\t\t\t\tworkgroupBarrier();
+\t\t\t\tlet g = gg + kLane;
+\t\t\t\tif (g < d.groupsPerRow) {
+${decodeBody}
+\t\t\t\t}
+\t\t\t\tworkgroupBarrier();
+\t\t\t}`;
+	};
+
+	const emitRed = (accVar: string, outVar: string) =>
+		useSubgroups
+			? `\t\t\tvar ${outVar}: f32;
+\t\t\tif (fullSg) {
+\t\t\t\t${outVar} = ${accVar} + subgroupShuffleXor(${accVar}, 1u);
+\t\t\t} else {
+\t\t\t\t${outVar} = reduce_q25_seqh_f16shx_wg(${accVar}, tid, grp);
+\t\t\t}`
+			: `\t\t\tlet ${outVar} = reduce_q25_seqh_f16shx_wg(${accVar}, tid, grp);`;
+
+	const emitSlice = (nTok: number) => {
+		const ms = range(nTok);
+		const hdr = isGateUp
+			? ms.map((m) => `\t\t\tlet p_${m} = tile.p0[${m}]; let xBase_${m} = (p_${m} >> 8u) * d.xRowVec4;`).join("\n")
+			: ms.map((m) => `\t\t\tlet p_${m} = tile.p0[${m}]; let pairIdx_${m} = (p_${m} >> 8u) * d.topK + (p_${m} & 0xffu); let xBase_${m} = pairIdx_${m} * d.xRowVec4;`).join("\n");
+		const kOffDecl = `\t\t\tlet kOff = kLane * 16u;`;
+		if (isGateUp) {
+			const initG = ms.map((m) => `\t\t\tvar aG_${m} = 0.0;`).join("\n");
+			const redG = ms.map((m) => emitRed(`aG_${m}`, `sG_${m}`)).join("\n");
+			const initU = ms.map((m) => `\t\t\tvar aU_${m} = 0.0;`).join("\n");
+			const redU = ms.map((m) => emitRed(`aU_${m}`, `sU_${m}`)).join("\n");
+			const stores = ms
+				.map(
+					(m) =>
+						`\t\t\t\tlet pairIdx_${m} = (p_${m} >> 8u) * d.topK + (p_${m} & 0xffu); Mid[pairIdx_${m} * d.rows + outRow] = ${softcapExpr(`sG_${m}`, gateCap)} * sigmoid_safe(sG_${m}) * ${softcapExpr(`sU_${m}`, upCap)};`,
+				)
+				.join("\n");
+			const restoreShSc = isCompact20
+				? useSubgroups
+					? `\n\t\t\tif (!fullSg) {\n\t\t\t\tshSc[tid] = Sc[expert * 128u + tid];\n\t\t\t\tworkgroupBarrier();\n\t\t\t}`
+					: `\n\t\t\tshSc[tid] = Sc[expert * 128u + tid];\n\t\t\tworkgroupBarrier();`
+				: "";
+			return `\t\t{\n${hdr}\n${kOffDecl}\n${initG}\n${emitLoop("rowG", "aG", nTok)}\n${redG}${restoreShSc}\n${initU}\n${emitLoop("rowU", "aU", nTok)}\n${redU}\n\t\t\tif (kLane == 0u && validRow) {\n${stores}\n\t\t\t}\n\t\t}`;
+		}
+		const initA = ms.map((m) => `\t\t\tvar a_${m} = 0.0;`).join("\n");
+		const reds = ms.map((m) => emitRed(`a_${m}`, `s_${m}`)).join("\n");
+		const stores = ms.map((m) => `\t\t\t\tPair[pairIdx_${m} * d.rows + outRow] = RouteW[pairIdx_${m}] * s_${m};`).join("\n");
+		return `\t\t{\n${hdr}\n${kOffDecl}\n${initA}\n${emitLoop("row0", "a", nTok)}\n${reds}\n\t\t\tif (kLane == 0u && validRow) {\n${stores}\n\t\t\t}\n\t\t}`;
+	};
+
+	const extraParam = direct ? ", @builtin(num_workgroups) nwg: vec3<u32>" : "";
+	const bindings = isGateUp
+		? `@group(0) @binding(0) var<storage, read> Packed: array<u32>;
+@group(0) @binding(1) var<storage, read> Sc: array<u32>;
+@group(0) @binding(2) var<storage, read> X: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> Mid: array<f32>;
+@group(0) @binding(4) var<uniform> d: Q25KStepDims;
+@group(0) @binding(5) var<storage, read> Tiles: array<KStepExpertTile>;${direct ? "\n@group(0) @binding(6) var<storage, read> TileArgs: array<u32>;" : ""}`
+		: `@group(0) @binding(0) var<storage, read> Packed: array<u32>;
+@group(0) @binding(1) var<storage, read> Sc: array<u32>;
+@group(0) @binding(2) var<storage, read> X: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> Pair: array<f32>;
+@group(0) @binding(4) var<uniform> d: Q25KStepDims;
+@group(0) @binding(5) var<storage, read> Tiles: array<KStepExpertTile>;
+@group(0) @binding(6) var<storage, read> RouteW: array<f32>;${direct ? "\n@group(0) @binding(7) var<storage, read> TileArgs: array<u32>;" : ""}`;
+	const earlyGuard = direct
+		? "\tif (d.rows == 0u) { return; }"
+		: "\tif (d.rows == 0u || wg.y >= d.numTiles) { return; }";
+	const loadShSc = isCompact20 ? `\n\t\tshSc[tid] = Sc[expert * 128u + tid];\n\t\tworkgroupBarrier();` : "";
+	const tileOpen = direct
+		? `\tlet totalTiles = TileArgs[1];\n\tfor (var tileIdx = wg.y; tileIdx < totalTiles; tileIdx += nwg.y) {\n\t\tlet tile = Tiles[tileIdx];\n\t\tlet expert = tile.expert;\n\t\tlet cnt = tile.count;\n\t\tif (cnt == 0u) { continue; }${loadShSc}`
+		: `\tlet tile = Tiles[wg.y];\n\tlet expert = tile.expert;\n\tlet cnt = tile.count;\n\tif (cnt == 0u) { return; }\n\t{${loadShSc}`;
+	const branches = `\t\tif (cnt == 1u) {\n${emitSlice(1)}\n\t\t} else if (cnt == 2u) {\n${emitSlice(2)}\n\t\t} else if (cnt == 3u) {\n${emitSlice(3)}\n\t\t} else {\n${emitSlice(4)}\n\t\t}`;
+	const redScratchDecl = isCompact20
+		? `var<workgroup> shSc: array<u32, ${Q25_SEQH_F16_SHX_WG_SIZE}>;`
+		: `var<workgroup> shRed: array<f32, ${Q25_SEQH_F16_SHX_WG_SIZE}>;`;
+	const reduceWgFn = isCompact20
+		? `fn reduce_q25_seqh_f16shx_wg(val: f32, tid: u32, grp: u32) -> f32 {\n\tshSc[tid] = bitcast<u32>(val);\n\tworkgroupBarrier();\n\tlet out = bitcast<f32>(shSc[grp * 2u]) + bitcast<f32>(shSc[grp * 2u + 1u]);\n\tworkgroupBarrier();\n\treturn out;\n}`
+		: `fn reduce_q25_seqh_f16shx_wg(val: f32, tid: u32, grp: u32) -> f32 {\n\tshRed[tid] = val;\n\tworkgroupBarrier();\n\tlet out = shRed[grp * 2u] + shRed[grp * 2u + 1u];\n\tworkgroupBarrier();\n\treturn out;\n}`;
+	const tidSetup = useSubgroups
+		? `\tlet fullSg = sgSize >= 2u && (sgSize & (sgSize - 1u)) == 0u && sgSize * sgCount == ${Q25_SEQH_F16_SHX_WG_SIZE}u;
+\tlet tid = select(lid.y * 2u + lid.x, sgId * sgSize + sgLane, fullSg);`
+		: `\tlet tid = lid.y * 2u + lid.x;`;
+
+	return /* wgsl */ `enable f16;
+${useSubgroups ? Q25_SUBGROUP_DIRECTIVES : ""}${COMMON_Q25_KSTEP_WGSL}
+${bindings}
+var<workgroup> lm5QuadF16: array<vec4<f16>, 625>;
+var<workgroup> shX: array<vec4<f32>, 128>;
+${redScratchDecl}
+
+${reduceWgFn}
+
+@compute @workgroup_size(${Q25_SEQH_F16_SHX_LANES}, ${Q25_SEQH_F16_SHX_WG_Y}, 1)
+fn main(
+	@builtin(workgroup_id) wg: vec3<u32>,
+	@builtin(local_invocation_id) lid: vec3<u32>${useSubgroups ? Q25_SUBGROUP_PARAMETERS : ""}${extraParam}
+) {
+${earlyGuard}
+${tidSetup}
+	for (var idx = tid; idx < 625u; idx += ${Q25_SEQH_F16_SHX_WG_SIZE}u) {
+		lm5QuadF16[idx] = vec4<f16>(decode_quad5(idx) * (1.0 / 1.724148));
+	}
+	workgroupBarrier();
+	let kLane = tid & 1u;
+	let grp = tid >> 1u;
+	let outRow = wg.x * ${Q25_SEQH_F16_SHX_BN}u + grp;
+	let validRow = outRow < d.rows;
+	let rClamped = min(outRow, d.rows - 1u);
+${tileOpen}
+		${isGateUp ? "let rowG = expert * 2u * d.rows + 2u * rClamped;\n\t\tlet rowU = rowG + 1u;" : "let row0 = expert * d.rows + rClamped;"}
+${branches}
+	}
+}`;
+}
+
+/**
+ * Opt-in `lm5QuadF16` shared-`X` `TILE_M=4` (`L=2, wgY=64`, 64 rows/WG) `Q25_G64` `gate_up` shader.
+ * Normalizes the 5 KB `lm5QuadF16` LUT by `Q25_LM5_MAX` (`1.724148`) so `+/-1.724148` and `0` are exact in
+ * `f16`, and accumulates against `vec4<f32>` shared `X` in FP32 (`~1e-4` relL2 vs `lut_f32`, zero f16
+ * overflow for all finite inputs). Supports shipped, `compact19`, and `compact20` (preloading the 512 B
+ * per-expert scale palette into `shSc[128]` and aliasing fallback reduction scratch into `shSc` at 7,560 B
+ * total workgroup SRAM) plus indirect/direct.
+ */
+export function q25SeqHF16ShXGateUpWGSL(
+	gateCap = 4.0,
+	upCap = 25.0,
+	useSubgroups = false,
+	direct = false,
+	compact19: Q25CompactMode = false,
+): string {
+	return emitQ25SeqHF16ShXM4WGSL(true, gateCap, upCap, useSubgroups, direct, compact19);
+}
+
+/**
+ * Opt-in `lm5QuadF16` shared-`X` `TILE_M=4` (`L=2, wgY=64`, 64 rows/WG) `Q25_G64` `down` shader.
+ * Supports shipped, `compact19`, and `compact20` layouts plus indirect/direct dispatch.
+ */
+export function q25SeqHF16ShXDownWGSL(
+	useSubgroups = false,
+	direct = false,
+	compact19: Q25CompactMode = false,
+): string {
+	return emitQ25SeqHF16ShXM4WGSL(false, 4.0, 25.0, useSubgroups, direct, compact19);
+}
+
+function emitQ25SeqHF16ShXM2WGSL(
+	isGateUp: boolean,
+	gateCap: number,
+	upCap: number,
+	useSubgroups: boolean,
+	direct: boolean,
+	compact19: Q25CompactMode,
+): string {
+	assertValidQ25CompactMode(compact19);
+	assertValidQ25SeqHF16ShXCap("gateCap", gateCap);
+	assertValidQ25SeqHF16ShXCap("upCap", upCap);
+	if (typeof useSubgroups !== "boolean") {
+		throw new RangeError("q25SeqHM2F16ShX useSubgroups must be boolean");
+	}
+	if (typeof direct !== "boolean") {
+		throw new RangeError("q25SeqHM2F16ShX direct must be boolean");
+	}
+	const isCompact20 = compact19 === "compact20";
+
+	const emitLoop = (rowVar: string, accPfx: string, nTok: number) => {
+		const ms = range(nTok);
+		const gStep = nTok === 1 ? 8 : 4;
+		const mStride = gStep * 16;
+		const initG = ms.map((m) => `\t\t\t\t\tvar g_${m} = 0.0;`).join("\n");
+		const upd = ms.map((m) => `\t\t\t\t\t${accPfx}_${m} += scMax * g_${m};`).join("\n");
+		const quad = (expr: string, q: number) => {
+			const dots = ms.map((m) => `g_${m} += dot(wv, vec4<f32>(shX[${m * mStride}u + kOff + ${q}u]));`).join(" ");
+			return `\t\t\t\t\t{ let wv = vec4<f32>(lm5QuadF16[min(${expr}, 624u)]); ${dots} }`;
+		};
+		let decodeBody: string;
+		if (compact19) {
+			const pairs = range(4)
+				.map((w) => {
+					const shLo = w * 6;
+					const shHi = w * 6 + 3;
+					return [
+						`\t\t\t\t\t{ let pL = (w${w} & 0xffffu) | (((w4 >> ${shLo}u) & 7u) << 16u); let bL = (pL * 99u) >> 16u; let aL = pL - bL * 662u;`,
+						`\t\t\t\t\t  let pH = (w${w} >> 16u) | (((w4 >> ${shHi}u) & 7u) << 16u); let bH = (pH * 99u) >> 16u; let aH = pH - bH * 662u;`,
+						quad("aL", w * 4),
+						quad("bL", w * 4 + 1),
+						quad("aH", w * 4 + 2),
+						quad("bH", w * 4 + 3) + " }",
+					].join("\n");
+				})
+				.join("\n");
+			const scExpr =
+				isCompact20
+					? `let pIdx = w4 >> 24u; let pp = unpack2x16float(shSc[pIdx >> 1u]); let scMax = select(pp.x, pp.y, (pIdx & 1u) != 0u) * 1.724148;`
+					: `let scHi = (Sc[fg >> 2u] >> ((fg & 3u) * 8u)) & 0xffu; let scMax = unpack2x16float((w4 >> 24u) | (scHi << 8u)).x * 1.724148;`;
+			decodeBody = `\t\t\t\t\tlet fg = ${rowVar} * d.groupsPerRow + g;
+\t\t\t\t\tlet pBase = fg * 5u;
+\t\t\t\t\tlet w0 = Packed[pBase]; let w1 = Packed[pBase + 1u]; let w2 = Packed[pBase + 2u]; let w3 = Packed[pBase + 3u]; let w4 = Packed[pBase + 4u];
+\t\t\t\t\t${scExpr}
+${initG}
+${pairs}
+${upd}`;
+		} else {
+			const words = [
+				quad("w0 & 0x3ffu", 0),
+				quad("(w0 >> 10u) & 0x3ffu", 1),
+				quad("(w0 >> 20u) & 0x3ffu", 2),
+				quad("w1 & 0x3ffu", 3),
+				quad("(w1 >> 10u) & 0x3ffu", 4),
+				quad("(w1 >> 20u) & 0x3ffu", 5),
+				quad("w2 & 0x3ffu", 6),
+				quad("(w2 >> 10u) & 0x3ffu", 7),
+				quad("(w2 >> 20u) & 0x3ffu", 8),
+				quad("w3 & 0x3ffu", 9),
+				quad("(w3 >> 10u) & 0x3ffu", 10),
+				quad("(w3 >> 20u) & 0x3ffu", 11),
+				quad("w4 & 0x3ffu", 12),
+				quad("(w4 >> 10u) & 0x3ffu", 13),
+				quad("(w4 >> 20u) & 0x3ffu", 14),
+				quad("q15", 15),
+			].join("\n");
+			decodeBody = `\t\t\t\t\tlet pBase = (${rowVar} * d.groupsPerRow + g) * 5u;
+\t\t\t\t\tlet w0 = Packed[pBase]; let w1 = Packed[pBase + 1u]; let w2 = Packed[pBase + 2u]; let w3 = Packed[pBase + 3u]; let w4 = Packed[pBase + 4u];
+\t\t\t\t\tlet scp = unpack2x16float(Sc[${rowVar} * d.scWordsPerRow + (g >> 1u)]);
+\t\t\t\t\tlet scMax = select(scp.x, scp.y, (g & 1u) != 0u) * 1.724148;
+\t\t\t\t\tlet q15 = (w0 >> 30u) | ((w1 >> 30u) << 2u) | ((w2 >> 30u) << 4u) | ((w3 >> 30u) << 6u) | ((w4 >> 30u) << 8u);
+${initG}
+${words}
+${upd}`;
+		}
+		const loadX =
+			nTok === 1
+				? `\t\t\t\tif (gg + (tid >> 4u) < d.groupsPerRow) {
+\t\t\t\t\tshX[tid] = vec4<f16>(clamp(X[xBase_0 + gg * 16u + tid], vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+\t\t\t\t}`
+				: `\t\t\t\tlet tm = tid >> 6u;
+\t\t\t\tlet tk = tid & 63u;
+\t\t\t\tlet xb = select(xBase_0, xBase_1, tm != 0u);
+\t\t\t\tif (gg + (tk >> 4u) < d.groupsPerRow) {
+\t\t\t\t\tshX[tid] = vec4<f16>(clamp(X[xb + gg * 16u + tk], vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+\t\t\t\t}`;
+		return `\t\t\tfor (var gg = 0u; gg < d.groupsPerRow; gg += ${gStep}u) {
+${loadX}
+\t\t\t\tworkgroupBarrier();
+\t\t\t\tfor (var sub = 0u; sub < ${gStep}u; sub += 2u) {
+\t\t\t\t\tlet g = gg + sub + kLane;
+\t\t\t\t\tif (g < d.groupsPerRow) {
+\t\t\t\t\t\tlet kOff = (sub + kLane) * 16u;
+${decodeBody}
+\t\t\t\t\t}
+\t\t\t\t}
+\t\t\t\tworkgroupBarrier();
+\t\t\t}`;
+	};
+
+	const emitRed = (accVar: string, outVar: string) =>
+		useSubgroups
+			? `\t\t\tvar ${outVar}: f32;
+\t\t\tif (fullSg) {
+\t\t\t\t${outVar} = ${accVar} + subgroupShuffleXor(${accVar}, 1u);
+\t\t\t} else {
+\t\t\t\t${outVar} = reduce_q25_seqh_f16shx_wg(${accVar}, tid, grp);
+\t\t\t}`
+			: `\t\t\tlet ${outVar} = reduce_q25_seqh_f16shx_wg(${accVar}, tid, grp);`;
+
+	const emitSlice = (nTok: number) => {
+		const ms = range(nTok);
+		const hdr = isGateUp
+			? ms.map((m) => `\t\t\tlet p_${m} = tile.p0[${m}]; let xBase_${m} = (p_${m} >> 8u) * d.xRowVec4;`).join("\n")
+			: ms.map((m) => `\t\t\tlet p_${m} = tile.p0[${m}]; let pairIdx_${m} = (p_${m} >> 8u) * d.topK + (p_${m} & 0xffu); let xBase_${m} = pairIdx_${m} * d.xRowVec4;`).join("\n");
+		if (isGateUp) {
+			const initG = ms.map((m) => `\t\t\tvar aG_${m} = 0.0;`).join("\n");
+			const redG = ms.map((m) => emitRed(`aG_${m}`, `sG_${m}`)).join("\n");
+			const initU = ms.map((m) => `\t\t\tvar aU_${m} = 0.0;`).join("\n");
+			const redU = ms.map((m) => emitRed(`aU_${m}`, `sU_${m}`)).join("\n");
+			const stores = ms
+				.map(
+					(m) =>
+						`\t\t\t\tlet pairIdx_${m} = (p_${m} >> 8u) * d.topK + (p_${m} & 0xffu); Mid[pairIdx_${m} * d.rows + outRow] = ${softcapExpr(`sG_${m}`, gateCap)} * sigmoid_safe(sG_${m}) * ${softcapExpr(`sU_${m}`, upCap)};`,
+				)
+				.join("\n");
+			const restoreShSc = isCompact20
+				? useSubgroups
+					? `\n\t\t\tif (!fullSg) {\n\t\t\t\tshSc[tid] = Sc[expert * 128u + tid];\n\t\t\t\tworkgroupBarrier();\n\t\t\t}`
+					: `\n\t\t\tshSc[tid] = Sc[expert * 128u + tid];\n\t\t\tworkgroupBarrier();`
+				: "";
+			return `\t\t{\n${hdr}\n${initG}\n${emitLoop("rowG", "aG", nTok)}\n${redG}${restoreShSc}\n${initU}\n${emitLoop("rowU", "aU", nTok)}\n${redU}\n\t\t\tif (kLane == 0u && validRow) {\n${stores}\n\t\t\t}\n\t\t}`;
+		}
+		const initA = ms.map((m) => `\t\t\tvar a_${m} = 0.0;`).join("\n");
+		const reds = ms.map((m) => emitRed(`a_${m}`, `s_${m}`)).join("\n");
+		const stores = ms.map((m) => `\t\t\t\tPair[pairIdx_${m} * d.rows + outRow] = RouteW[pairIdx_${m}] * s_${m};`).join("\n");
+		return `\t\t{\n${hdr}\n${initA}\n${emitLoop("row0", "a", nTok)}\n${reds}\n\t\t\tif (kLane == 0u && validRow) {\n${stores}\n\t\t\t}\n\t\t}`;
+	};
+
+	const extraParam = direct ? ", @builtin(num_workgroups) nwg: vec3<u32>" : "";
+	const bindings = isGateUp
+		? `@group(0) @binding(0) var<storage, read> Packed: array<u32>;
+@group(0) @binding(1) var<storage, read> Sc: array<u32>;
+@group(0) @binding(2) var<storage, read> X: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> Mid: array<f32>;
+@group(0) @binding(4) var<uniform> d: Q25KStepDims;
+@group(0) @binding(5) var<storage, read> Tiles: array<KStepExpertTile>;${direct ? "\n@group(0) @binding(6) var<storage, read> TileArgs: array<u32>;" : ""}`
+		: `@group(0) @binding(0) var<storage, read> Packed: array<u32>;
+@group(0) @binding(1) var<storage, read> Sc: array<u32>;
+@group(0) @binding(2) var<storage, read> X: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> Pair: array<f32>;
+@group(0) @binding(4) var<uniform> d: Q25KStepDims;
+@group(0) @binding(5) var<storage, read> Tiles: array<KStepExpertTile>;
+@group(0) @binding(6) var<storage, read> RouteW: array<f32>;${direct ? "\n@group(0) @binding(7) var<storage, read> TileArgs: array<u32>;" : ""}`;
+	const earlyGuard = direct
+		? "\tif (d.rows == 0u) { return; }"
+		: "\tif (d.rows == 0u || wg.y >= d.numTiles) { return; }";
+	const loadShSc = isCompact20 ? `\n\t\tshSc[tid] = Sc[expert * 128u + tid];\n\t\tworkgroupBarrier();` : "";
+	const tileOpen = direct
+		? `\tlet totalTiles = TileArgs[1];\n\tfor (var tileIdx = wg.y; tileIdx < totalTiles; tileIdx += nwg.y) {\n\t\tlet tile = Tiles[tileIdx];\n\t\tlet expert = tile.expert;\n\t\tlet cnt = tile.count;\n\t\tif (cnt == 0u) { continue; }${loadShSc}`
+		: `\tlet tile = Tiles[wg.y];\n\tlet expert = tile.expert;\n\tlet cnt = tile.count;\n\tif (cnt == 0u) { return; }\n\t{${loadShSc}`;
+	const branches = `\t\tif (cnt == 1u) {\n${emitSlice(1)}\n\t\t} else {\n${emitSlice(2)}\n\t\t}`;
+	const redScratchDecl = isCompact20
+		? `var<workgroup> shSc: array<u32, ${Q25_SEQH_F16_SHX_WG_SIZE}>;`
+		: `var<workgroup> shRed: array<f32, ${Q25_SEQH_F16_SHX_WG_SIZE}>;`;
+	const reduceWgFn = isCompact20
+		? `fn reduce_q25_seqh_f16shx_wg(val: f32, tid: u32, grp: u32) -> f32 {\n\tshSc[tid] = bitcast<u32>(val);\n\tworkgroupBarrier();\n\tlet out = bitcast<f32>(shSc[grp * 2u]) + bitcast<f32>(shSc[grp * 2u + 1u]);\n\tworkgroupBarrier();\n\treturn out;\n}`
+		: `fn reduce_q25_seqh_f16shx_wg(val: f32, tid: u32, grp: u32) -> f32 {\n\tshRed[tid] = val;\n\tworkgroupBarrier();\n\tlet out = shRed[grp * 2u] + shRed[grp * 2u + 1u];\n\tworkgroupBarrier();\n\treturn out;\n}`;
+	const tidSetup = useSubgroups
+		? `\tlet fullSg = sgSize >= 2u && (sgSize & (sgSize - 1u)) == 0u && sgSize * sgCount == ${Q25_SEQH_F16_SHX_WG_SIZE}u;
+\tlet tid = select(lid.y * 2u + lid.x, sgId * sgSize + sgLane, fullSg);`
+		: `\tlet tid = lid.y * 2u + lid.x;`;
+
+	return /* wgsl */ `enable f16;
+${useSubgroups ? Q25_SUBGROUP_DIRECTIVES : ""}${COMMON_Q25_KSTEP_WGSL}
+${bindings}
+var<workgroup> lm5QuadF16: array<vec4<f16>, 625>;
+var<workgroup> shX: array<vec4<f16>, 128>;
+${redScratchDecl}
+
+${reduceWgFn}
+
+@compute @workgroup_size(${Q25_SEQH_F16_SHX_LANES}, ${Q25_SEQH_F16_SHX_WG_Y}, 1)
+fn main(
+	@builtin(workgroup_id) wg: vec3<u32>,
+	@builtin(local_invocation_id) lid: vec3<u32>${useSubgroups ? Q25_SUBGROUP_PARAMETERS : ""}${extraParam}
+) {
+${earlyGuard}
+${tidSetup}
+	for (var idx = tid; idx < 625u; idx += ${Q25_SEQH_F16_SHX_WG_SIZE}u) {
+		lm5QuadF16[idx] = vec4<f16>(decode_quad5(idx) * (1.0 / 1.724148));
+	}
+	workgroupBarrier();
+	let kLane = tid & 1u;
+	let grp = tid >> 1u;
+	let outRow = wg.x * ${Q25_SEQH_F16_SHX_BN}u + grp;
+	let validRow = outRow < d.rows;
+	let rClamped = min(outRow, d.rows - 1u);
+${tileOpen}
+		${isGateUp ? "let rowG = expert * 2u * d.rows + 2u * rClamped;\n\t\tlet rowU = rowG + 1u;" : "let row0 = expert * d.rows + rClamped;"}
+${branches}
+	}
+}`;
+}
+
+/**
+ * Opt-in `lm5QuadF16` `vec4<f16>` shared-`X` `TILE_M=2` (`L=2, wgY=64`, 64 rows/WG, `1,024 B` `shX[128]`,
+ * `6,536 B` SRAM, cooperative 128-thread `G=8` (`cnt==1`) / `G=4` (`cnt==2`) barrier amortization)
+ * `Q25_G64` `gate_up` shader pairing with `Q3_BUILD_TILES_M2_WGSL` / `buildTilesM2`.
+ * Normalizes `lm5QuadF16` by `Q25_LM5_MAX` (`1.724148`), clamps `X` to `+/-65504` before `vec4<f16>` staging,
+ * and accumulates in FP32 (`~3e-4` relL2 vs `lut_f32`). Supports shipped, `compact19`, and `compact20`
+ * (preloading the 512 B per-expert scale palette into `shSc[128]` and aliasing fallback reduction scratch
+ * into `shSc` at 6,536 B total workgroup SRAM) plus indirect/direct.
+ */
+export function q25SeqHM2F16ShXGateUpWGSL(
+	gateCap = 4.0,
+	upCap = 25.0,
+	useSubgroups = false,
+	direct = false,
+	compact19: Q25CompactMode = false,
+): string {
+	return emitQ25SeqHF16ShXM2WGSL(true, gateCap, upCap, useSubgroups, direct, compact19);
+}
+
+/**
+ * Opt-in `lm5QuadF16` `vec4<f16>` shared-`X` `TILE_M=2` (`L=2, wgY=64`, 64 rows/WG, `1,024 B` `shX[128]`, `6,536 B` SRAM,
+ * cooperative 128-thread `G=8`/`G=4` barrier amortization) `Q25_G64` `down` shader pairing with `Q3_BUILD_TILES_M2_WGSL` / `buildTilesM2`.
+ * Supports shipped, `compact19`, and `compact20` layouts plus indirect/direct dispatch.
+ */
+export function q25SeqHM2F16ShXDownWGSL(
+	useSubgroups = false,
+	direct = false,
+	compact19: Q25CompactMode = false,
+): string {
+	return emitQ25SeqHF16ShXM2WGSL(false, 4.0, 25.0, useSubgroups, direct, compact19);
 }
 
 export function createQ25KStepPipelines(
@@ -1861,20 +3605,41 @@ export function createQ25KStepPipelines(
 	}
 	const gateCap = opts.gateCap ?? 4.0;
 	const upCap = opts.upCap ?? 25.0;
-	const tag = `${decodeMode}_${usesSubgroups ? "sg8" : "wg8"}`;
+	const compact19 = resolveQ25CompactMode(opts);
+	const c19Suffix = compact19 === "compact20" ? "_c20" : compact19 ? "_c19" : "";
+	const tag = `${decodeMode}_${usesSubgroups ? "sg8" : "wg8"}${c19Suffix}`;
 	const usesSubgroupsDirect = usesSubgroups && maxSg <= Q25_KSTEP_DIRECT_WG_SIZE;
-	const tagDirect = `${decodeMode}_${usesSubgroupsDirect ? "sg8" : "wg8"}`;
-	const tagM2 = `${decodeMode}_${usesSubgroupsM2 ? "sg" : "wg"}`;
+	const tagDirect = `${decodeMode}_${usesSubgroupsDirect ? "sg8" : "wg8"}${c19Suffix}`;
+	const tagM2 = `${decodeMode}_${usesSubgroupsM2 ? "sg" : "wg"}${c19Suffix}`;
+	const usesSubgroupsSeqH =
+		!opts.forceWorkgroupFallback &&
+		device.features.has("subgroups") &&
+		isPow2(minSg) &&
+		isPow2(maxSg) &&
+		minSg >= Q25_SEQH_GU_LANES &&
+		maxSg >= minSg &&
+		maxSg <= Q25_SEQH_GU_WG_SIZE &&
+		hasSgId;
+	const seqhMode: Q25KStepDecodeMode = decodeMode;
+	const tagSeqHGu = `${seqhMode}_${usesSubgroupsSeqH ? "sg" : "wg"}${c19Suffix}`;
+	const tagSeqHDn = `${seqhMode}${c19Suffix}`;
+	const supportsSeqHF16ShX = !opts.forceF32 && hasF16;
+	const usesSubgroupsSeqHF16ShX = supportsSeqHF16ShX && usesSubgroupsSeqH;
+	const tagSeqHF16ShX = `${usesSubgroupsSeqHF16ShX ? "sg" : "wg"}${c19Suffix}`;
 	const mk = (label: string, code: string) =>
 		device.createComputePipeline({
 			label,
 			layout: "auto",
 			compute: { module: device.createShaderModule({ label, code }), entryPoint: "main" },
 		});
+	const usesBuildTilesM2Sg32 = q3BuildTilesM2Sg32Supported(device, opts.forceWorkgroupFallback === true);
 	const out = {
 		usesSubgroups,
 		usesSubgroupsM2,
+		usesBuildTilesM2Sg32,
 		decodeMode,
+		supportsSeqHF16ShX,
+		usesSubgroupsSeqHF16ShX,
 	} as Q25KStepPipelines;
 	const lazy = opts.lazy === true;
 	const bind = (key: keyof Q25KStepPipelines, create: () => GPUComputePipeline) => {
@@ -1895,19 +3660,120 @@ export function createQ25KStepPipelines(
 	bind("nvfp4ToQ25", () => mk("q25_nvfp4_requant", nvfp4ToQ25WGSL()));
 	bind("mxfp8ToQ25", () => mk("q25_mxfp8_requant", mxfp8ToQ25WGSL()));
 	bind("buildTiles", () => mk("q25_kstep_build_tiles", BUILD_KSTEP_TILES_WGSL));
-	bind("buildTilesM2", () => mk("q25_kstep_build_tiles_m2", Q3_BUILD_TILES_M2_WGSL));
-	bind("gateUp", () => mk(`q25_kstep_gateup_${tag}`, q25KStepGateUpWGSL(gateCap, upCap, usesSubgroups, decodeMode)));
-	bind("down", () => mk(`q25_kstep_down_${tag}`, q25KStepDownWGSL(usesSubgroups, decodeMode)));
+	bind("buildTilesM2", () =>
+		mk(
+			usesBuildTilesM2Sg32 ? "q25_kstep_build_tiles_m2_sg32" : "q25_kstep_build_tiles_m2",
+			usesBuildTilesM2Sg32 ? Q3_BUILD_TILES_M2_SG32_WGSL : Q3_BUILD_TILES_M2_WGSL,
+		),
+	);
+	bind("gateUp", () => mk(`q25_kstep_gateup_${tag}`, q25KStepGateUpWGSL(gateCap, upCap, usesSubgroups, decodeMode, compact19)));
+	bind("down", () => mk(`q25_kstep_down_${tag}`, q25KStepDownWGSL(usesSubgroups, decodeMode, compact19)));
 	bind("gateUpDirect", () =>
-		mk(`q25_kstep_gateup_direct_${tagDirect}`, q25KStepGateUpDirectWGSL(gateCap, upCap, usesSubgroupsDirect, decodeMode)),
+		mk(`q25_kstep_gateup_direct_${tagDirect}`, q25KStepGateUpDirectWGSL(gateCap, upCap, usesSubgroupsDirect, decodeMode, compact19)),
 	);
-	bind("downDirect", () => mk(`q25_kstep_down_direct_${tagDirect}`, q25KStepDownDirectWGSL(usesSubgroupsDirect, decodeMode)));
-	bind("gateUpM2", () => mk(`q25_m2_gateup_${tagM2}`, q25M2GateUpWGSL(gateCap, upCap, usesSubgroupsM2, decodeMode)));
-	bind("downM2", () => mk(`q25_m2_down_${tagM2}`, q25M2DownWGSL(usesSubgroupsM2, decodeMode)));
+	bind("downDirect", () =>
+		mk(`q25_kstep_down_direct_${tagDirect}`, q25KStepDownDirectWGSL(usesSubgroupsDirect, decodeMode, compact19)),
+	);
+	bind("gateUpM2", () => mk(`q25_m2_gateup_${tagM2}`, q25M2GateUpWGSL(gateCap, upCap, usesSubgroupsM2, decodeMode, compact19)));
+	bind("downM2", () => mk(`q25_m2_down_${tagM2}`, q25M2DownWGSL(usesSubgroupsM2, decodeMode, compact19)));
 	bind("gateUpM2Direct", () =>
-		mk(`q25_m2_gateup_direct_${tagM2}`, q25M2GateUpDirectWGSL(gateCap, upCap, usesSubgroupsM2, decodeMode)),
+		mk(`q25_m2_gateup_direct_${tagM2}`, q25M2GateUpDirectWGSL(gateCap, upCap, usesSubgroupsM2, decodeMode, compact19)),
 	);
-	bind("downM2Direct", () => mk(`q25_m2_down_direct_${tagM2}`, q25M2DownDirectWGSL(usesSubgroupsM2, decodeMode)));
+	bind("downM2Direct", () => mk(`q25_m2_down_direct_${tagM2}`, q25M2DownDirectWGSL(usesSubgroupsM2, decodeMode, compact19)));
+	const bindAlwaysLazy = (key: keyof Q25KStepPipelines, create: () => GPUComputePipeline) => {
+		Object.defineProperty(out, key, {
+			enumerable: true,
+			configurable: true,
+			get() {
+				const value = create();
+				Object.defineProperty(out, key, { value, enumerable: true, writable: false, configurable: false });
+				return value;
+			},
+		});
+	};
+	bindAlwaysLazy("buildTilesM3", () =>
+		mk(
+			usesBuildTilesM2Sg32 ? "q25_kstep_build_tiles_m3_sg32" : "q25_kstep_build_tiles_m3",
+			usesBuildTilesM2Sg32 ? Q25_BUILD_TILES_M3_SG32_WGSL : Q25_BUILD_TILES_M3_WGSL,
+		),
+	);
+	bindAlwaysLazy("gateUpSeqH", () =>
+		mk(`q25_seqh_m3_gateup_${tagSeqHGu}`, q25SeqHGateUpWGSL(gateCap, upCap, usesSubgroupsSeqH, seqhMode, 3, false, compact19)),
+	);
+	bindAlwaysLazy("downSeqH", () =>
+		mk(`q25_seqh_m3_down_${tagSeqHDn}`, q25SeqHDownWGSL(seqhMode, 3, false, compact19)),
+	);
+	bindAlwaysLazy("gateUpSeqHDirect", () =>
+		mk(`q25_seqh_m3_gateup_direct_${tagSeqHGu}`, q25SeqHGateUpWGSL(gateCap, upCap, usesSubgroupsSeqH, seqhMode, 3, true, compact19)),
+	);
+	bindAlwaysLazy("downSeqHDirect", () =>
+		mk(`q25_seqh_m3_down_direct_${tagSeqHDn}`, q25SeqHDownWGSL(seqhMode, 3, true, compact19)),
+	);
+	const bindAlwaysLazyNullable = (key: keyof Q25KStepPipelines, create: () => GPUComputePipeline | null) => {
+		Object.defineProperty(out, key, {
+			enumerable: true,
+			configurable: true,
+			get() {
+				const value = create();
+				Object.defineProperty(out, key, { value, enumerable: true, writable: false, configurable: false });
+				return value;
+			},
+		});
+	};
+	bindAlwaysLazy("buildTilesM4", () =>
+		mk(
+			usesBuildTilesM2Sg32 ? "q25_kstep_build_tiles_m4_sg32" : "q25_kstep_build_tiles_m4",
+			usesBuildTilesM2Sg32 ? Q25_BUILD_TILES_M4_SG32_WGSL : Q25_BUILD_TILES_M4_WGSL,
+		),
+	);
+	bindAlwaysLazyNullable("gateUpSeqHF16ShX", () => {
+		assertValidQ25SeqHF16ShXCap("gateCap", gateCap);
+		assertValidQ25SeqHF16ShXCap("upCap", upCap);
+		return supportsSeqHF16ShX
+			? mk(`q25_seqh_m4_f16shx_gateup_${tagSeqHF16ShX}`, q25SeqHF16ShXGateUpWGSL(gateCap, upCap, usesSubgroupsSeqHF16ShX, false, compact19))
+			: null;
+	});
+	bindAlwaysLazyNullable("downSeqHF16ShX", () =>
+		supportsSeqHF16ShX
+			? mk(`q25_seqh_m4_f16shx_down_${tagSeqHF16ShX}`, q25SeqHF16ShXDownWGSL(usesSubgroupsSeqHF16ShX, false, compact19))
+			: null,
+	);
+	bindAlwaysLazyNullable("gateUpSeqHF16ShXDirect", () => {
+		assertValidQ25SeqHF16ShXCap("gateCap", gateCap);
+		assertValidQ25SeqHF16ShXCap("upCap", upCap);
+		return supportsSeqHF16ShX
+			? mk(`q25_seqh_m4_f16shx_gateup_direct_${tagSeqHF16ShX}`, q25SeqHF16ShXGateUpWGSL(gateCap, upCap, usesSubgroupsSeqHF16ShX, true, compact19))
+			: null;
+	});
+	bindAlwaysLazyNullable("downSeqHF16ShXDirect", () =>
+		supportsSeqHF16ShX
+			? mk(`q25_seqh_m4_f16shx_down_direct_${tagSeqHF16ShX}`, q25SeqHF16ShXDownWGSL(usesSubgroupsSeqHF16ShX, true, compact19))
+			: null,
+	);
+	bindAlwaysLazyNullable("gateUpSeqHM2F16ShX", () => {
+		assertValidQ25SeqHF16ShXCap("gateCap", gateCap);
+		assertValidQ25SeqHF16ShXCap("upCap", upCap);
+		return supportsSeqHF16ShX
+			? mk(`q25_seqh_m2_f16shx_gateup_${tagSeqHF16ShX}`, q25SeqHM2F16ShXGateUpWGSL(gateCap, upCap, usesSubgroupsSeqHF16ShX, false, compact19))
+			: null;
+	});
+	bindAlwaysLazyNullable("downSeqHM2F16ShX", () =>
+		supportsSeqHF16ShX
+			? mk(`q25_seqh_m2_f16shx_down_${tagSeqHF16ShX}`, q25SeqHM2F16ShXDownWGSL(usesSubgroupsSeqHF16ShX, false, compact19))
+			: null,
+	);
+	bindAlwaysLazyNullable("gateUpSeqHM2F16ShXDirect", () => {
+		assertValidQ25SeqHF16ShXCap("gateCap", gateCap);
+		assertValidQ25SeqHF16ShXCap("upCap", upCap);
+		return supportsSeqHF16ShX
+			? mk(`q25_seqh_m2_f16shx_gateup_direct_${tagSeqHF16ShX}`, q25SeqHM2F16ShXGateUpWGSL(gateCap, upCap, usesSubgroupsSeqHF16ShX, true, compact19))
+			: null;
+	});
+	bindAlwaysLazyNullable("downSeqHM2F16ShXDirect", () =>
+		supportsSeqHF16ShX
+			? mk(`q25_seqh_m2_f16shx_down_direct_${tagSeqHF16ShX}`, q25SeqHM2F16ShXDownWGSL(usesSubgroupsSeqHF16ShX, true, compact19))
+			: null,
+	);
 	bind("reduceTokens", () => mk("q25_kstep_reduce_tokens", REDUCE_TOKENS_WGSL));
 	return out;
 }
@@ -2163,7 +4029,14 @@ const Q25_PAIR25_F16_ENTRIES = Array.from({ length: 25 }, (_, i) => {
 	return `vec2<f16>(${lo}h, ${hi}h)`;
 }).join(", ");
 
-function emitQ25PrefillTiledF16Shader(isGateUp: boolean, tileM: 8 | 16, gCap: number, uCap: number): string {
+function emitQ25PrefillTiledF16Shader(
+	isGateUp: boolean,
+	tileM: 8 | 16,
+	gCap: number,
+	uCap: number,
+	compact19: Q25CompactMode = false,
+): string {
+	assertValidQ25CompactMode(compact19);
 	const BM = Q25_PREFILL_BM;
 	const BN = tileM;
 	const WG_X = 16;
@@ -2229,7 +4102,43 @@ function emitQ25PrefillTiledF16Shader(isGateUp: boolean, tileM: 8 | 16, gCap: nu
 	//   (tid 0..63 = warps 0..1 decode quads 0..7 + scale; tid 64..127 = warps 2..3 decode quads 8..15).
 	const loadW =
 		tileM === 8
-			? `		{
+			? compact19
+				? `		{
+			let rawRow = rawRowBlock + tid;
+			let dw = tid * ${STR}u;
+			if (rawRow < rawRows) {
+				let flatG = (expert * rawRows + rawRow) * d.groupsPerRow + gi;
+				let pBase = flatG * 5u;
+				let w0 = Packed[pBase + 0u];
+				let w1 = Packed[pBase + 1u];
+				let w2 = Packed[pBase + 2u];
+				let w3 = Packed[pBase + 3u];
+				let w4 = Packed[pBase + 4u];
+${compact19 === "compact20" ? `				let pIdx = w4 >> 24u;
+				let pp = unpack2x16float(Sc[expert * 128u + (pIdx >> 1u)]);
+				smW[dw + 16u] = vec4<f16>(f16(select(pp.x, pp.y, (pIdx & 1u) != 0u)), 0.0h, 0.0h, 0.0h);` : `				let scHi = (Sc[flatG >> 2u] >> ((flatG & 3u) * 8u)) & 0xffu;
+				smW[dw + 16u] = vec4<f16>(f16(unpack2x16float((w4 >> 24u) | (scHi << 8u)).x), 0.0h, 0.0h, 0.0h);`}
+				let p0 = (w0 & 0xffffu) | ((w4 & 7u) << 16u); let q1 = (p0 * 99u) >> 16u;
+				smW[dw + 0u] = decode_quad5_f16(p0 - q1 * 662u); smW[dw + 1u] = decode_quad5_f16(q1);
+				let p1 = (w0 >> 16u) | (((w4 >> 3u) & 7u) << 16u); let q3 = (p1 * 99u) >> 16u;
+				smW[dw + 2u] = decode_quad5_f16(p1 - q3 * 662u); smW[dw + 3u] = decode_quad5_f16(q3);
+				let p2 = (w1 & 0xffffu) | (((w4 >> 6u) & 7u) << 16u); let q5 = (p2 * 99u) >> 16u;
+				smW[dw + 4u] = decode_quad5_f16(p2 - q5 * 662u); smW[dw + 5u] = decode_quad5_f16(q5);
+				let p3 = (w1 >> 16u) | (((w4 >> 9u) & 7u) << 16u); let q7 = (p3 * 99u) >> 16u;
+				smW[dw + 6u] = decode_quad5_f16(p3 - q7 * 662u); smW[dw + 7u] = decode_quad5_f16(q7);
+				let p4 = (w2 & 0xffffu) | (((w4 >> 12u) & 7u) << 16u); let q9 = (p4 * 99u) >> 16u;
+				smW[dw + 8u] = decode_quad5_f16(p4 - q9 * 662u); smW[dw + 9u] = decode_quad5_f16(q9);
+				let p5 = (w2 >> 16u) | (((w4 >> 15u) & 7u) << 16u); let q11 = (p5 * 99u) >> 16u;
+				smW[dw + 10u] = decode_quad5_f16(p5 - q11 * 662u); smW[dw + 11u] = decode_quad5_f16(q11);
+				let p6 = (w3 & 0xffffu) | (((w4 >> 18u) & 7u) << 16u); let q13 = (p6 * 99u) >> 16u;
+				smW[dw + 12u] = decode_quad5_f16(p6 - q13 * 662u); smW[dw + 13u] = decode_quad5_f16(q13);
+				let p7 = (w3 >> 16u) | (((w4 >> 21u) & 7u) << 16u); let q15 = (p7 * 99u) >> 16u;
+				smW[dw + 14u] = decode_quad5_f16(p7 - q15 * 662u); smW[dw + 15u] = decode_quad5_f16(q15);
+			} else {
+				for (var k4 = 0u; k4 <= 16u; k4++) { smW[dw + k4] = vec4<f16>(0.0); }
+			}
+		}`
+				: `		{
 			let rawRow = rawRowBlock + tid;
 			let dw = tid * ${STR}u;
 			if (rawRow < rawRows) {
@@ -2268,7 +4177,52 @@ function emitQ25PrefillTiledF16Shader(isGateUp: boolean, tileM: 8 | 16, gCap: nu
 				for (var k4 = 0u; k4 <= 16u; k4++) { smW[dw + k4] = vec4<f16>(0.0); }
 			}
 		}`
-			: `		{
+			: compact19
+				? `		{
+			let wRow = tid & 63u;
+			let wHalf = tid >> 6u;
+			let rawRow = rawRowBlock + wRow;
+			let dw = wRow * ${STR}u;
+			if (rawRow < rawRows) {
+				let flatG = (expert * rawRows + rawRow) * d.groupsPerRow + gi;
+				let pBase = flatG * 5u;
+				if (wHalf == 0u) {
+					let w0 = Packed[pBase + 0u];
+					let w1 = Packed[pBase + 1u];
+					let w4 = Packed[pBase + 4u];
+${compact19 === "compact20" ? `					let pIdx = w4 >> 24u;
+					let pp = unpack2x16float(Sc[expert * 128u + (pIdx >> 1u)]);
+					smW[dw + 16u] = vec4<f16>(f16(select(pp.x, pp.y, (pIdx & 1u) != 0u)), 0.0h, 0.0h, 0.0h);` : `					let scHi = (Sc[flatG >> 2u] >> ((flatG & 3u) * 8u)) & 0xffu;
+					smW[dw + 16u] = vec4<f16>(f16(unpack2x16float((w4 >> 24u) | (scHi << 8u)).x), 0.0h, 0.0h, 0.0h);`}
+					let p0 = (w0 & 0xffffu) | ((w4 & 7u) << 16u); let q1 = (p0 * 99u) >> 16u;
+					smW[dw + 0u] = decode_quad5_f16(p0 - q1 * 662u); smW[dw + 1u] = decode_quad5_f16(q1);
+					let p1 = (w0 >> 16u) | (((w4 >> 3u) & 7u) << 16u); let q3 = (p1 * 99u) >> 16u;
+					smW[dw + 2u] = decode_quad5_f16(p1 - q3 * 662u); smW[dw + 3u] = decode_quad5_f16(q3);
+					let p2 = (w1 & 0xffffu) | (((w4 >> 6u) & 7u) << 16u); let q5 = (p2 * 99u) >> 16u;
+					smW[dw + 4u] = decode_quad5_f16(p2 - q5 * 662u); smW[dw + 5u] = decode_quad5_f16(q5);
+					let p3 = (w1 >> 16u) | (((w4 >> 9u) & 7u) << 16u); let q7 = (p3 * 99u) >> 16u;
+					smW[dw + 6u] = decode_quad5_f16(p3 - q7 * 662u); smW[dw + 7u] = decode_quad5_f16(q7);
+				} else {
+					let w2 = Packed[pBase + 2u];
+					let w3 = Packed[pBase + 3u];
+					let w4 = Packed[pBase + 4u];
+					let p4 = (w2 & 0xffffu) | (((w4 >> 12u) & 7u) << 16u); let q9 = (p4 * 99u) >> 16u;
+					smW[dw + 8u] = decode_quad5_f16(p4 - q9 * 662u); smW[dw + 9u] = decode_quad5_f16(q9);
+					let p5 = (w2 >> 16u) | (((w4 >> 15u) & 7u) << 16u); let q11 = (p5 * 99u) >> 16u;
+					smW[dw + 10u] = decode_quad5_f16(p5 - q11 * 662u); smW[dw + 11u] = decode_quad5_f16(q11);
+					let p6 = (w3 & 0xffffu) | (((w4 >> 18u) & 7u) << 16u); let q13 = (p6 * 99u) >> 16u;
+					smW[dw + 12u] = decode_quad5_f16(p6 - q13 * 662u); smW[dw + 13u] = decode_quad5_f16(q13);
+					let p7 = (w3 >> 16u) | (((w4 >> 21u) & 7u) << 16u); let q15 = (p7 * 99u) >> 16u;
+					smW[dw + 14u] = decode_quad5_f16(p7 - q15 * 662u); smW[dw + 15u] = decode_quad5_f16(q15);
+				}
+			} else if (wHalf == 0u) {
+				for (var k4 = 0u; k4 < 8u; k4++) { smW[dw + k4] = vec4<f16>(0.0h); }
+				smW[dw + 16u] = vec4<f16>(0.0h);
+			} else {
+				for (var k4 = 8u; k4 < 16u; k4++) { smW[dw + k4] = vec4<f16>(0.0h); }
+			}
+		}`
+				: `		{
 			let wRow = tid & 63u;
 			let wHalf = tid >> 6u;
 			let rawRow = rawRowBlock + wRow;
@@ -2460,30 +4414,31 @@ ${storeLines}
 }
 
 /** Zero-LUT 2D shared-memory `vec4<f16>` `BK=64` Q2.5_G64 prefill `gate_up` + SiTU shader (`TILE_M=8`, 9,856 B smem, 5 storage buffers). */
-export function q25PrefillGateUpF16WGSL(opts: KStepMoePipelineOptions = {}): string {
-	return emitQ25PrefillTiledF16Shader(true, 8, opts.gateCap ?? 4.0, opts.upCap ?? 25.0);
+export function q25PrefillGateUpF16WGSL(opts: Q25PrefillF16PipelineOptions = {}): string {
+	return emitQ25PrefillTiledF16Shader(true, 8, opts.gateCap ?? 4.0, opts.upCap ?? 25.0, resolveQ25CompactMode(opts));
 }
 
 /** Zero-LUT 2D shared-memory `vec4<f16>` `BK=64` Q2.5_G64 prefill `down` shader (`TILE_M=8`, 9,888 B smem, 6 storage buffers). */
-export function q25PrefillDownF16WGSL(): string {
-	return emitQ25PrefillTiledF16Shader(false, 8, 4.0, 25.0);
+export function q25PrefillDownF16WGSL(compact19: Q25CompactMode = false): string {
+	return emitQ25PrefillTiledF16Shader(false, 8, 4.0, 25.0, compact19);
 }
 
 /** Zero-LUT 2D shared-memory `vec4<f16>` `BK=64` Q2.5_G64 prefill `gate_up` + SiTU shader (`TILE_M=16`, 11,008 B smem, 0-ULP vs M8). */
-export function q25PrefillGateUpM16F16WGSL(opts: KStepMoePipelineOptions = {}): string {
-	return emitQ25PrefillTiledF16Shader(true, 16, opts.gateCap ?? 4.0, opts.upCap ?? 25.0);
+export function q25PrefillGateUpM16F16WGSL(opts: Q25PrefillF16PipelineOptions = {}): string {
+	return emitQ25PrefillTiledF16Shader(true, 16, opts.gateCap ?? 4.0, opts.upCap ?? 25.0, resolveQ25CompactMode(opts));
 }
 
 /** Zero-LUT 2D shared-memory `vec4<f16>` `BK=64` Q2.5_G64 prefill `down` shader (`TILE_M=16`, 11,072 B smem, 0-ULP vs M8). */
-export function q25PrefillDownM16F16WGSL(): string {
-	return emitQ25PrefillTiledF16Shader(false, 16, 4.0, 25.0);
+export function q25PrefillDownM16F16WGSL(compact19: Q25CompactMode = false): string {
+	return emitQ25PrefillTiledF16Shader(false, 16, 4.0, 25.0, compact19);
 }
 
 /** Create zero-LUT 2D shared-memory `vec4<f16>` `BK=64` Q2.5_G64 prefill MoE pipelines (M8 >= 9,888 B, fast atomic M8 >= 10,240 B, M16 >= 11,072 B smem). */
 export function createQ25PrefillF16Pipelines(
 	device: GPUDevice,
-	opts: KStepMoePipelineOptions = {},
+	opts: Q25PrefillF16PipelineOptions = {},
 ): Q25PrefillF16Pipelines {
+	const compact19 = resolveQ25CompactMode(opts);
 	if (!device.features.has("shader-f16")) {
 		throw new Error("createQ25PrefillF16Pipelines requires WebGPU feature shader-f16");
 	}
@@ -2499,14 +4454,15 @@ export function createQ25PrefillF16Pipelines(
 			layout: "auto",
 			compute: { module: device.createShaderModule({ label, code }), entryPoint: "main" },
 		});
+	const c19Suffix = compact19 === "compact20" ? "_c20" : compact19 ? "_c19" : "";
 	const hasFastM8 = maxSmem >= Q25_BUILD_TILES_FAST_SMEM_BYTES;
 	const hasM16 = maxSmem >= Q25_PREFILL_M16_SMEM_BYTES;
 	return {
 		buildTilesFastM8: hasFastM8 ? mk("q25_prefill_build_tiles_fast_m8", Q25_BUILD_TILES_FAST_M8_WGSL) : null,
 		buildTilesM16: hasM16 ? mk("q25_prefill_build_tiles_m16", Q25_BUILD_TILES_M16_WGSL) : null,
-		gateUpM8: mk("q25_prefill_f16_bk64_gate_up_m8", q25PrefillGateUpF16WGSL(opts)),
-		downM8: mk("q25_prefill_f16_bk64_down_m8", q25PrefillDownF16WGSL()),
-		gateUpM16: hasM16 ? mk("q25_prefill_f16_bk64_gate_up_m16", q25PrefillGateUpM16F16WGSL(opts)) : null,
-		downM16: hasM16 ? mk("q25_prefill_f16_bk64_down_m16", q25PrefillDownM16F16WGSL()) : null,
+		gateUpM8: mk(`q25_prefill_f16_bk64_gate_up_m8${c19Suffix}`, q25PrefillGateUpF16WGSL(opts)),
+		downM8: mk(`q25_prefill_f16_bk64_down_m8${c19Suffix}`, q25PrefillDownF16WGSL(compact19)),
+		gateUpM16: hasM16 ? mk(`q25_prefill_f16_bk64_gate_up_m16${c19Suffix}`, q25PrefillGateUpM16F16WGSL(opts)) : null,
+		downM16: hasM16 ? mk(`q25_prefill_f16_bk64_down_m16${c19Suffix}`, q25PrefillDownM16F16WGSL(compact19)) : null,
 	};
 }

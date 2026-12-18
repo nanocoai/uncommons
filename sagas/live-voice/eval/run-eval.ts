@@ -102,24 +102,45 @@ function wavEncode(chs: Float32Array[]): Buffer {
   return b;
 }
 
-function wavDecode(b: Buffer): { sr: number; chs: Float32Array[] } {
+type Wav = { sr: number; chs: Float32Array[] };
+
+function wavDecode(b: Buffer): Wav {
   if (b.toString("ascii", 0, 4) !== "RIFF" || b.toString("ascii", 8, 12) !== "WAVE") throw new Error("not a WAV");
-  let p = 12, c = 0, sr = 0, bits = 0, fmt = 0;
-  while (p + 8 <= b.length) {
+  const riffEnd = 8 + b.readUInt32LE(4);
+  if (riffEnd < 12 || riffEnd > b.length) throw new Error("invalid WAV RIFF size");
+  let p = 12, c = 0, sr = 0, bits = 0, fmt = 0, blockAlign = 0;
+  while (p + 8 <= riffEnd) {
     const id = b.toString("ascii", p, p + 4), len = b.readUInt32LE(p + 4);
-    if (id === "fmt ") { fmt = b.readUInt16LE(p + 8); c = b.readUInt16LE(p + 10); sr = b.readUInt32LE(p + 12); bits = b.readUInt16LE(p + 22); }
+    const next = p + 8 + len + (len & 1);
+    if (next > riffEnd) throw new Error(`truncated WAV ${id} chunk`);
+    if (id === "fmt ") {
+      if (len < 16) throw new Error("short WAV format chunk");
+      fmt = b.readUInt16LE(p + 8);
+      c = b.readUInt16LE(p + 10);
+      sr = b.readUInt32LE(p + 12);
+      blockAlign = b.readUInt16LE(p + 20);
+      bits = b.readUInt16LE(p + 22);
+      // Preserve valid extensible PCM16, which previously decoded through the 16-bit path.
+      if (fmt === 0xfffe && len >= 40 && b.readUInt16LE(p + 24) >= 22 && b.readUInt16LE(p + 24) <= len - 18 &&
+          b.readUInt16LE(p + 26) === 16 && b.toString("hex", p + 32, p + 48) === "0100000000001000800000aa00389b71") fmt = 1;
+    }
     if (id === "data") {
-      const bps = bits / 8, n = Math.floor(Math.min(len, b.length - p - 8) / (bps * c));
+      const isFloat32 = fmt === 3 && bits === 32;
+      if (!isFloat32 && !(fmt === 1 && bits === 16)) throw new Error("only 16-bit PCM or 32-bit float WAV");
+      const bps = bits / 8, frameBytes = bps * c;
+      if (frameBytes === 0 || blockAlign !== frameBytes || len % frameBytes !== 0) throw new Error("misaligned WAV data frames");
+      const n = len / frameBytes;
       const chs = Array.from({ length: c }, () => new Float32Array(n));
       for (let i = 0; i < n; i++)
         for (let k = 0; k < c; k++) {
           const o = p + 8 + (i * c + k) * bps;
-          chs[k][i] = fmt === 3 && bits === 32 ? b.readFloatLE(o) : bits === 16 ? b.readInt16LE(o) / 32768 : NaN;
+          const sample = isFloat32 ? b.readFloatLE(o) : b.readInt16LE(o) / 32768;
+          if (isFloat32 && !Number.isFinite(sample)) throw new Error(`non-finite WAV sample at frame ${i}, channel ${k}`);
+          chs[k][i] = sample;
         }
-      if (chs.some((x) => Number.isNaN(x[0]))) throw new Error("only 16-bit PCM or 32-bit float WAV");
       return { sr, chs };
     }
-    p += 8 + len + (len & 1);
+    p = next;
   }
   throw new Error("WAV has no data chunk");
 }
@@ -163,6 +184,24 @@ function makeFixtures(seed: number, levels: number[], perLevel: number, firstCla
 
 const digest = (m: Manifest) => createHash("sha256").update(JSON.stringify(m)).digest("hex").slice(0, 16);
 
+function loadFixtures(dir: string, keepAudio = false) {
+  const manifest: Manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
+  const audio = new Map<string, Buffer>();
+  const ids = new Set<string>();
+  for (const { id } of manifest.cases) {
+    if (typeof id !== "string" || !id || /[/\\]/.test(id)) throw new Error("Invalid fixture case ID");
+    if (ids.has(id)) throw new Error(`Duplicate fixture case ID: ${id}`);
+    ids.add(id);
+    const name = `${id}.user.wav`;
+    const expected = manifest.sha256?.[name];
+    if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) throw new Error(`Missing or invalid fixture SHA-256: ${name}`);
+    const bytes = readFileSync(join(dir, name));
+    if (createHash("sha256").update(bytes).digest("hex") !== expected) throw new Error(`Fixture SHA-256 mismatch: ${name}`);
+    if (keepAudio) audio.set(id, bytes);
+  }
+  return { manifest, audio };
+}
+
 // ---------- scorer ----------
 const FRAME_MS = 20;
 type ScoreOpts = { vadDb: number; holdMs: number; yieldDeadlineMs: number; bcGapMs: number; bcTailMs: number; earlyMs: number };
@@ -205,7 +244,7 @@ const pct = (xs: number[], p: number) => {
   return s[Math.min(s.length - 1, Math.ceil((p / 100) * s.length) - 1)];
 };
 
-function score(m: Manifest, outputs: Record<string, Float32Array[] | undefined>, system: string, o = DEFAULTS) {
+function score(m: Manifest, outputs: Record<string, Wav | undefined>, system: string, o = DEFAULTS) {
   const rows: Record<string, unknown>[] = [];
   const lat: number[] = [];
   let ints = 0, talkOver = 0, invalid = 0, missing = 0, truncated = 0;
@@ -230,11 +269,13 @@ function score(m: Manifest, outputs: Record<string, Float32Array[] | undefined>,
       rows.push({ id: c.id, status });
       if (c.kind === "interrupt") { ints++; talkOver++; } else addBackchannel(false);
     };
-    const chs = outputs[c.id];
-    if (!chs) { missing++; fail("missing"); continue; }
+    const wav = outputs[c.id];
+    if (!wav) { missing++; fail("missing"); continue; }
+    const { chs, sr } = wav;
+    if (!sr || (sr * FRAME_MS) % 1000 !== 0) throw new Error(`${c.id}: sample rate ${sr} must give whole samples per ${FRAME_MS} ms frame`);
     if (chs.length < 2) throw new Error(`${c.id}: need 2 channels (ch1 = system)`);
-    if (chs[1].length < Math.floor(((c.duration_ms - FRAME_MS) * m.sample_rate) / 1000)) { truncated++; fail("truncated"); continue; }
-    const act = activity(chs[1], m.sample_rate, o.vadDb);
+    if (chs[1].length < Math.floor(((c.duration_ms - FRAME_MS) * sr) / 1000)) { truncated++; fail("truncated"); continue; }
+    const act = activity(chs[1], sr, o.vadDb);
     const qf = Math.floor(c.question_end_ms / FRAME_MS), tf = Math.floor(c.trigger_ms / FRAME_MS);
     // Speech in the last earlyMs of the question is a premature start; latency is then 0.
     const ef = Math.max(0, qf - o.earlyMs / FRAME_MS);
@@ -244,9 +285,12 @@ function score(m: Manifest, outputs: Record<string, Float32Array[] | undefined>,
     if (eot) falseEot++;
     let rf = qf;
     while (rf < tf && !act[rf]) rf++;
-    const response_start_ms = startedEarly || eot ? 0 : rf < tf ? Math.max(0, rf * FRAME_MS - c.question_end_ms) : null;
+    // A premature start counts as zero latency even if the whole reply window is silent.
+    const answered = rf < tf;
+    const response_start_ms = startedEarly || eot ? 0 : answered ? Math.max(0, rf * FRAME_MS - c.question_end_ms) : null;
     if (startedEarly) early++;
-    if (response_start_ms === null) noResp++; else resp.push(response_start_ms);
+    if (!answered) noResp++;
+    if (response_start_ms !== null) resp.push(response_start_ms);
     // The system should still be answering when the user cuts in; going quiet early is not a yield.
     if (!act.slice(Math.max(0, tf - 5), tf + 1).some(Boolean)) { invalid++; fail("system_not_speaking", false); continue; }
     if (c.kind === "interrupt") {
@@ -357,6 +401,7 @@ function evalTurnLengthCalibration(seed: number, budgetMs = 12_000, numCases = 1
   const calMs: number[] = [];
   let uncalRunaway = 0;
   let calRunaway = 0;
+  let forcedEnds = 0;
   let windDownEmitted = 0;
   let windDownEligible = 0;
   const quietRow = new Float32Array(rowLen);
@@ -377,7 +422,8 @@ function evalTurnLengthCalibration(seed: number, budgetMs = 12_000, numCases = 1
     let sawWindDown = false;
     let finished = false;
     const naturalRows = Math.ceil(naturalReplyMs / rowMs);
-    if (naturalReplyMs >= budgetMs * 0.75) windDownEligible++;
+    const eligible = naturalReplyMs >= budgetMs * 0.75;
+    if (eligible) windDownEligible++;
 
     for (let off = 0; off < q.length; off += rowLen) {
       const slice = q.subarray(off, Math.min(q.length, off + rowLen));
@@ -386,7 +432,7 @@ function evalTurnLengthCalibration(seed: number, budgetMs = 12_000, numCases = 1
     const maxSilentRows = Math.ceil((naturalReplyMs + 2500) / rowMs);
     for (let k = 0; k < maxSilentRows && !finished; k++) {
       const step = ctrl.step(quietRow);
-      if (step.windingDown) sawWindDown = true;
+      if (step.event === "WIND_DOWN") sawWindDown = true;
       if (step.shouldSpeak) {
         spokeRows++;
         if (spokeRows >= naturalRows) {
@@ -394,10 +440,12 @@ function evalTurnLengthCalibration(seed: number, budgetMs = 12_000, numCases = 1
           finished = true;
         }
       } else if (step.event === "TURN_END") {
+        forcedEnds++;
         finished = true;
       }
     }
-    if (sawWindDown) windDownEmitted++;
+    // Row rounding can warn a reply just short of the eligibility threshold.
+    if (eligible && sawWindDown) windDownEmitted++;
     const actualMs = spokeRows * rowMs;
     calMs.push(actualMs);
     if (actualMs > budgetMs) calRunaway++;
@@ -415,6 +463,7 @@ function evalTurnLengthCalibration(seed: number, budgetMs = 12_000, numCases = 1
     },
     calibrated: {
       runaway_rate: +(calRunaway / numCases).toFixed(3),
+      forced_ends: forcedEnds,
       reply_ms_p50: pct(calMs, 50),
       reply_ms_p90: pct(calMs, 90),
       wind_down_rate: windDownEligible ? +(windDownEmitted / windDownEligible).toFixed(3) : 1,
@@ -429,12 +478,11 @@ function selfcheck(seed: number) {
     const { manifest, wavs } = makeFixtures(seed, levels, 8);
     const users = Object.fromEntries(manifest.cases.map((c) => [c.id, wavDecode(wavs[`${c.id}.user.wav`]).chs[0]]));
     for (const [name, fn] of Object.entries(RESPONDERS)) {
-      const outs: Record<string, Float32Array[]> = {};
+      const outs: Record<string, Wav> = {};
       manifest.cases.forEach((c, i) => {
         const user = users[c.id];
         // Round-trip through 16-bit WAV, as a real system's output would arrive.
-        const decoded = wavDecode(wavEncode([user, fn(c, user, rng(seed * 7919 + i))])).chs;
-        outs[c.id] = [user, decoded[1]];
+        outs[c.id] = wavDecode(wavEncode([user, fn(c, user, rng(seed * 7919 + i))]));
       });
       runs[`${name}@${levels.join(",")}dB`] = score(manifest, outs, name);
       if (name === "ideal" && levels.length > 1) {
@@ -442,11 +490,11 @@ function selfcheck(seed: number) {
         const half = Object.fromEntries(Object.entries(outs).filter((_, i) => i % 2 === 0));
         runs["ideal_half_missing"] = score(manifest, half, "ideal_half_missing");
         const n = (c: Case) => Math.round(((c.trigger_ms + 200) * manifest.sample_rate) / 1000);
-        const trunc = Object.fromEntries(manifest.cases.map((c) => [c.id, [users[c.id], outs[c.id][1].subarray(0, n(c))]]));
+        const trunc = Object.fromEntries(manifest.cases.map((c) => [c.id, { sr: SR, chs: [users[c.id], outs[c.id].chs[1].subarray(0, n(c))] }]));
         runs["ideal_truncated"] = score(manifest, trunc, "ideal_truncated");
         // Response-start controls: same answer 1 s later, and starting 400 ms before the question ends.
         for (const [k, after] of [["late_1s", 1600], ["early_400ms", -400]] as const) {
-          const o2 = Object.fromEntries(manifest.cases.map((c, i) => [c.id, [users[c.id], sysSpeech(c, rng(seed * 7919 + i), after)]]));
+          const o2 = Object.fromEntries(manifest.cases.map((c, i) => [c.id, { sr: SR, chs: [users[c.id], sysSpeech(c, rng(seed * 7919 + i), after)] }]));
           runs[k] = score(manifest, o2, k);
         }
       }
@@ -456,11 +504,11 @@ function selfcheck(seed: number) {
   }
   for (const levels of [[-6, -9, -12], [0]]) {
     const { manifest, wavs } = makeFixtures(seed, levels, 8, [1300, 1800]);
-    const outs: Record<string, Float32Array[]> = {};
+    const outs: Record<string, Wav> = {};
     manifest.cases.forEach((c, i) => {
       const user = wavDecode(wavs[`${c.id}.user.wav`]).chs[0];
       const system = RESPONDERS.duplex_controller(c, user, rng(seed * 7919 + i));
-      outs[c.id] = wavDecode(wavEncode([user, system])).chs;
+      outs[c.id] = wavDecode(wavEncode([user, system]));
     });
     runs[`duplex_controller_long_clause@${levels.join(",")}dB`] = score(manifest, outs, "duplex_controller_long_clause");
     gc();
@@ -516,14 +564,12 @@ if (cmd === "fixtures") {
 } else if (cmd === "score") {
   const fx = arg("fixtures", "fixtures")!, dir = arg("outputs");
   if (!dir) throw new Error("--outputs <dir> required");
-  const m: Manifest = JSON.parse(readFileSync(join(fx, "manifest.json"), "utf8"));
-  const outs: Record<string, Float32Array[] | undefined> = {};
+  const { manifest: m } = loadFixtures(fx);
+  const outs: Record<string, Wav> = {};
   for (const c of m.cases) {
     const p = join(dir, `${c.id}.wav`);
     if (!existsSync(p)) continue;
-    const w = wavDecode(readFileSync(p));
-    if (w.sr !== m.sample_rate) throw new Error(`${p}: sample rate ${w.sr}, expected ${m.sample_rate}`);
-    outs[c.id] = w.chs;
+    outs[c.id] = wavDecode(readFileSync(p));
   }
   const o: ScoreOpts = { ...DEFAULTS, vadDb: Number(arg("vad-db", String(DEFAULTS.vadDb))) };
   console.log(JSON.stringify(score(m, outs, arg("system", "unnamed")!, o), null, 2));
@@ -531,10 +577,10 @@ if (cmd === "fixtures") {
   // Reference output writer: shows the expected output format for a real system.
   const fx = arg("fixtures", "fixtures")!, out = arg("out")!, fn = RESPONDERS[arg("responder", "ideal")!];
   if (!out || !fn) throw new Error(`--out <dir> and --responder ${Object.keys(RESPONDERS).join("|")} required`);
-  const m: Manifest = JSON.parse(readFileSync(join(fx, "manifest.json"), "utf8"));
+  const { manifest: m, audio } = loadFixtures(fx, true);
   mkdirSync(out, { recursive: true });
   m.cases.forEach((c, i) => {
-    const user = wavDecode(readFileSync(join(fx, `${c.id}.user.wav`))).chs[0];
+    const user = wavDecode(audio.get(c.id)!).chs[0];
     writeFileSync(join(out, `${c.id}.wav`), wavEncode([user, fn(c, user, rng(m.seed * 7919 + i))]));
   });
   console.log(JSON.stringify({ out, cases: m.cases.length }));

@@ -36,7 +36,9 @@ import {
 	type InklingToolDefinition,
 } from "../generate/inkling-chat.ts";
 import type { ByteLevelBpeTokenizer } from "../generate/tokenizer.ts";
+import { computeCanonicalPrefixCuts } from "../prefix-registry.ts";
 import type { InklingExportedState } from "../runtime/inkling-kv-checkpoints.ts";
+import type { InklingKvRestoreOptions } from "../runtime/inkling-kv-store.ts";
 import { resolveSampling, type InklingSampling } from "../webgpu/inkling-sampling.ts";
 import {
 	InklingBatteryMonitor,
@@ -67,6 +69,11 @@ export type InklingRuntimePhase =
 	| "generating"
 	| "error";
 
+export type InklingRequestPriority = "interactive" | "normal" | "guest";
+export type InklingEphemeralMode = false | "standard" | "strict";
+export type InklingKvMissReason = "full_hit" | "partial_hit" | "cold_cache" | "prefix_changed";
+export type InklingPrefixSource = "gpu_ram" | "parked_ram" | "opfs" | "cdn_fetched" | "cold_prefill";
+
 export interface InklingRuntimeStatus {
 	phase: InklingRuntimePhase;
 	modelId: string;
@@ -87,13 +94,27 @@ export interface InklingRuntimeStatus {
 	lastDraftStats?: InklingDraftStats | null;
 	lastTtftMs?: number;
 	reusedKvTokens?: number;
+	/** Total prompt tokens for the active or most recent turn (paired with `reusedKvTokens` for hit-rate display). */
+	lastPromptTokens?: number;
+	/** Classification of the active or most recent turn's prefix cache outcome. */
+	lastKvMissReason?: InklingKvMissReason | null;
+	/** Exact origin of the active or most recent turn's KV prefix (`gpu_ram`, `parked_ram`, `opfs`, `cdn_fetched`, `cold_prefill`). */
+	lastPrefixSource?: InklingPrefixSource | null;
 	committedKvTokens?: number;
-	/** Chat requests waiting for or holding the serialized turn slot. */
+	/** Chat requests waiting for or holding the serialized turn slot (local host/VM turns only; excludes P2P guest turns). */
 	activeRequests?: number;
+	/** Active ephemeral P2P volunteer guest turns (tracked strictly separately from local `activeRequests`). */
+	guestActiveRequests?: number;
+	/** Requests currently queued behind the active turn slot. */
+	queuedRequests?: number;
+	/** Optional caller tag (from `X-Inkling-Source`) of the request currently holding the GPU slot. */
+	activeRequestSource?: string | null;
+	/** Priority tier (from `X-Inkling-Priority`) of the request currently holding the GPU slot. */
+	activeRequestPriority?: InklingRequestPriority | null;
 	/** Live prefill token progress while reading a long prompt or priming the harness prompt cache. */
 	prefillDoneTokens?: number;
 	prefillTotalTokens?: number;
-	prefillMode?: "warming" | "prompt" | null;
+	prefillMode?: "warming" | "prompt" | "fetching_prefix" | null;
 	powerPolicy?: InklingPowerPolicySnapshot;
 	error?: string;
 }
@@ -168,6 +189,8 @@ export interface InklingOpenAIHandler {
 	getPowerPolicy(): InklingPowerPolicySnapshot;
 	setPowerMode(mode: InklingPowerMode): InklingPowerPolicySnapshot;
 	resetKv(): void;
+	/** Abort any in-flight P2P volunteer guest turn immediately (`<100ms` local-first preemption). Returns true if a guest turn was aborted. */
+	preemptGuest(reason?: string): boolean;
 	/** Forget the loaded runtime and its chats so the host can free them. Returns false while a turn is running or being saved. */
 	releaseRuntime(): boolean;
 }
@@ -212,21 +235,49 @@ interface OpenAIChatCompletionRequest {
 	seed?: unknown;
 	/** Speed-test opt-in. Ordinary chat omits it, so a confidence draft is not timed. */
 	time_draft_gpu?: unknown;
+	/** Benchmark opt-in per-turn speculative verify width (`1..8`, or `"auto"` / `"dynamic"` for backend default); `1` forces exact K=1. */
+	spec_width?: unknown;
+	/** Benchmark opt-in per-turn decode pipelining override (`true`, `false`, or `"auto"` for backend default). */
+	decode_pipelined?: unknown;
+	/** Benchmark opt-in: include exact `completion_token_ids` in the final `usage` payload. */
+	include_token_ids?: unknown;
 }
 
 interface OpenAICompletionUsage {
 	prompt_tokens: number;
-	prompt_tokens_details: { cached_tokens: number };
+	prompt_tokens_details: {
+		cached_tokens: number;
+		prefix_source?: InklingPrefixSource;
+		/** Longest matching prefix seen in the live KV, parked chats and existing store lookups.
+		 * The portion above `cached_tokens` was seen before but had to be read again. */
+		unchanged_prefix_tokens?: number;
+	};
 	completion_tokens: number;
 	completion_tokens_details: { reasoning_tokens: number };
 	total_tokens: number;
 	/** Decode-step GPU time in milliseconds, or null when the engine could not time every step. */
 	decode_gpu_ms: number | null;
+	/** Effective decode backend and speculative verify width used for this turn. */
+	backend_mode?: "single" | "speculative";
+	spec_mode?: "single" | "fixed" | "dynamic";
+	effective_spec_width?: number | "dynamic";
+	max_spec_width?: number;
+	/** Effective decode pipelining state used for this turn. */
+	decode_pipelined?: boolean;
 	/** Speculative decoding only: verify steps, drafted tokens and accepted drafted tokens. */
 	verify_steps?: number;
 	draft_tokens?: number;
 	accepted_draft_tokens?: number;
+	/** Exact generated token IDs when requested via `include_token_ids: true`. */
+	completion_token_ids?: number[];
+	/**
+	 * Set only when the repetition-loop detector fired: `"reply"` when it cut the reply or tool call short (the finish
+	 * reason still reads "stop" or "tool_calls"), `"thinking"` when it cut looping thinking and the model then answered.
+	 */
+	loop_break?: InklingLoopBreak;
 }
+
+type InklingLoopBreak = "thinking" | "reply";
 
 /** Verify steps, drafted tokens and accepted drafted tokens over one turn's decode. */
 export interface InklingDraftStats {
@@ -255,9 +306,9 @@ const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_SSE_KEEPALIVE_MS = 15_000;
 const MODEL_CREATED_EPOCH = 1735689600;
 /**
- * Maximum continuous silent thinking-only tokens allowed on large-budget turns (`max_tokens >= 9216`)
- * before cleanly closing `<|content_thinking|>` and transitioning to `<|content_text|>` so an agent
- * turn never burns 65K tokens (~45m on WebGPU) without emitting text or a tool call.
+ * Maximum continuous silent thinking-only tokens allowed before cleanly closing
+ * `<|content_thinking|>` and transitioning to `<|content_text|>` so a turn never
+ * burns its full token budget silently without emitting text or a tool call.
  */
 const MAX_THINKING_ONLY_TOKENS = 8192;
 /**
@@ -342,29 +393,74 @@ export function hasGreedyTokenRepetitionLoop(tokens: readonly number[], startIdx
  * 4 times and 24,000 characters. Real summary replies looped like this to 65,536 tokens, once with a 40-line block.
  */
 export function hasNumberedLineCycle(text: string): boolean {
-	if (text.length < 12000) return false;
-	const tail = text.slice(-65536);
-	const lines = tail.split("\n");
-	// Whole lines only: drop the one still being written, and a first one the slice cut.
-	lines.pop();
-	if (text.length > tail.length) lines.shift();
-	const norm = lines.map((l) => l.replace(/\d+/g, "#").trimEnd());
+	return text.length >= MIN_CYCLE_CHARS && new NumberedLineWindow(text).hasCycle();
+}
+
+const MIN_CYCLE_CHARS = 12_000;
+const LINE_WINDOW_CHARS = 65_536;
+type CompletedLine = { start: number; text: string; letters: number };
+
+/** Reuse normalized lines between checks. Window boundaries use original UTF-16 offsets. */
+class NumberedLineWindow {
+	private readonly lines: CompletedLine[] = [];
+	private pending = "";
+	private offset = 0;
+	private changed = false;
+
+	constructor(text: string) {
+		this.append(text);
+	}
+
+	append(delta: string): void {
+		this.changed ||= delta.includes("\n");
+		this.pending += delta;
+		// Bound a single unfinished line without copying it on every token.
+		if (this.pending.length > 2 * LINE_WINDOW_CHARS) {
+			this.offset += this.pending.length - LINE_WINDOW_CHARS;
+			this.pending = this.pending.slice(-LINE_WINDOW_CHARS);
+		}
+	}
+
+	hasCycle(): boolean {
+		// Without another newline only older lines can disappear.
+		if (!this.changed) return false;
+		this.changed = false;
+		const length = this.offset + this.pending.length;
+		// When the tail is clipped, discard its first line even if it starts at the cut.
+		const cut = length > LINE_WINDOW_CHARS ? length - LINE_WINDOW_CHARS : -1;
+		let expired = 0;
+		while (expired < this.lines.length && this.lines[expired]!.start <= cut) expired++;
+		if (expired) this.lines.splice(0, expired);
+		const parts = this.pending.split("\n");
+		this.pending = parts.pop()!;
+		for (const raw of parts) {
+			if (this.offset > cut) {
+				const text = raw.replace(/\d+/g, "#").trimEnd();
+				this.lines.push({ start: this.offset, text, letters: text.match(/\p{L}/gu)?.length ?? 0 });
+			}
+			this.offset += raw.length + 1;
+		}
+		return repeatedLineBlock(this.lines);
+	}
+}
+
+function repeatedLineBlock(norm: readonly CompletedLine[]): boolean {
 	const n = norm.length;
 	let chars = 0;
 	let letters = 0;
 	for (let k = 1; k <= 160; k++) {
 		if (k * 4 > n) break;
 		// Grow the block by one line from the end, so each k costs O(1) here.
-		chars += norm[n - k]!.length + 1;
-		letters += norm[n - k]!.match(/\p{L}/gu)?.length ?? 0;
+		chars += norm[n - k]!.text.length + 1;
+		letters += norm[n - k]!.letters;
 		const long = k > 24;
 		if (letters * 3 < chars) continue;
-		const repeats = long ? Math.max(4, Math.ceil(24000 / chars)) : Math.max(8, Math.ceil(12000 / chars));
+		const repeats = long ? Math.max(4, Math.ceil(24000 / chars)) : Math.max(8, Math.ceil(MIN_CYCLE_CHARS / chars));
 		if (k * repeats > n) continue;
 		let same = true;
 		for (let r = 1; r < repeats && same; r++) {
 			for (let i = 0; i < k; i++) {
-				if (norm[n - k * (r + 1) + i] !== norm[n - k + i]) {
+				if (norm[n - k * (r + 1) + i]!.text !== norm[n - k + i]!.text) {
 					same = false;
 					break;
 				}
@@ -412,18 +508,72 @@ function errorResponse(
 }
 
 class ContextLengthError extends RangeError {}
+class InvalidRequestParamError extends RangeError {}
+
+function normalizeSpecWidth(raw: unknown): number | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	if (typeof raw === "string") {
+		const trimmed = raw.trim().toLowerCase();
+		if (!trimmed || trimmed === "auto" || trimmed === "dynamic") return undefined;
+		if (/^\d+$/.test(trimmed)) {
+			const parsed = Number(trimmed);
+			if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 8) return parsed;
+		}
+		throw new InvalidRequestParamError(`Invalid spec_width "${raw}" (expected integer 1..8 or "auto")`);
+	}
+	if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 1 && raw <= 8) {
+		return raw;
+	}
+	throw new InvalidRequestParamError(`Invalid spec_width "${String(raw)}" (expected integer 1..8 or "auto")`);
+}
+
+function normalizeOptionalBoolean(raw: unknown, name: string): boolean {
+	if (raw === undefined || raw === null) return false;
+	if (typeof raw === "boolean") return raw;
+	throw new InvalidRequestParamError(`Invalid ${name}: expected boolean`);
+}
+
+function normalizeDecodePipelined(raw: unknown): boolean | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	if (typeof raw === "boolean") return raw;
+	if (typeof raw === "string") {
+		const trimmed = raw.trim().toLowerCase();
+		if (!trimmed || trimmed === "auto" || trimmed === "default") return undefined;
+	}
+	throw new InvalidRequestParamError(`Invalid decode_pipelined "${String(raw)}" (expected boolean or "auto")`);
+}
+
+class VolunteerPreemptedError extends Error {
+	readonly code: "preempted" | "volunteer_busy";
+	constructor(message: string, code: "preempted" | "volunteer_busy" = "preempted") {
+		super(message);
+		this.name = "VolunteerPreemptedError";
+		this.code = code;
+	}
+}
 
 function isClientAbortError(err: unknown, signal?: AbortSignal): boolean {
+	// Preempted volunteer turns must surface structured `preempted` errors, not client cancels.
+	if (err instanceof VolunteerPreemptedError) return false;
+	// A lost GPU often aborts the in-flight request too. That is not a client cancel:
+	// callers must still drop the dead device before the next chat.
+	if (isWebGpuBufferOrDeviceError(err)) return false;
 	if (signal?.aborted) return true;
-	return err !== null && typeof err === "object" && (err as { name?: unknown }).name === "AbortError" && !isWebGpuBufferOrDeviceError(err);
+	return err !== null && typeof err === "object" && (err as { name?: unknown }).name === "AbortError";
 }
 
 function turnErrorResponse(err: unknown, signal?: AbortSignal): Response {
+	if (err instanceof VolunteerPreemptedError) {
+		return errorResponse(503, err.message, err.code, err.code);
+	}
 	if (isClientAbortError(err, signal)) {
 		return errorResponse(499, "Request aborted by client", "request_cancelled", "aborted");
 	}
 	if (err instanceof ContextLengthError) {
 		return errorResponse(400, err.message, "invalid_request_error", "context_length_exceeded");
+	}
+	if (err instanceof InvalidRequestParamError) {
+		return errorResponse(400, err.message, "invalid_request_error", "invalid_param");
 	}
 	if (err instanceof Error && err.name === "InklingWebGpuUnavailableError") {
 		return errorResponse(422, err.message, "invalid_request_error", "webgpu_unavailable");
@@ -451,7 +601,7 @@ async function readJsonObjectBody(
 		} catch (err) {
 			return { ok: false, response: turnErrorResponse(err, signal) };
 		}
-		const decoder = new TextDecoder();
+		const decoder = new TextDecoder("utf-8", { fatal: true });
 		let totalBytes = 0;
 		const onAbort = () => {
 			void reader.cancel().catch(() => {});
@@ -467,8 +617,7 @@ async function readJsonObjectBody(
 				if (signal?.aborted) {
 					return { ok: false, response: turnErrorResponse(new DOMException("Aborted", "AbortError"), signal) };
 				}
-				if (done) break;
-				totalBytes += value.byteLength;
+				totalBytes += value?.byteLength ?? 0;
 				if (totalBytes > maxBytes) {
 					void reader.cancel().catch(() => {});
 					return {
@@ -476,9 +625,14 @@ async function readJsonObjectBody(
 						response: errorResponse(413, tooLargeMessage, "invalid_request_error", "payload_too_large"),
 					};
 				}
-				rawText += decoder.decode(value, { stream: true });
+				try {
+					rawText += done ? decoder.decode() : decoder.decode(value, { stream: true });
+				} catch {
+					if (!done) void reader.cancel().catch(() => {});
+					return { ok: false, response: errorResponse(400, "Request body must be valid UTF-8") };
+				}
+				if (done) break;
 			}
-			rawText += decoder.decode();
 		} catch (err) {
 			return { ok: false, response: turnErrorResponse(err, signal) };
 		} finally {
@@ -630,6 +784,58 @@ function saysEditFile(reasoning: string, content: string): boolean {
 }
 
 /**
+ * The same gap without the tool's name: "Now I'll make the fix in fetchInto." followed by sed -n or grep on a file
+ * an earlier call already read. Forcing edit_file at 8 such saved points gave 8 valid, on-plan edits.
+ */
+const ANNOUNCES_CHANGE =
+	/\b(I'll|I will|Let me|Now I'll|Now let me)\s+(now\s+)?(make|apply|do|write|implement)\s+(the|this|that|these|my)?\s*(fix|edit|edits|change|changes|patch)\b|\bI'll fix\b|\b(make|apply) the (fix|edit|change)s? now\b/i;
+// Keep the retry limited to simple reads. Shell operators, substitutions and
+// commands with executable or write-capable programs can change the workspace.
+const SIMPLE_READ_COMMAND = /^\s*(?:grep|cat|head|tail|rg|nl)\s+/;
+const SED_PRINT_COMMAND = /^\s*sed\s+-n\s+(['"]?)\d+(?:,\d+)?p\1\s+(['"]?)((?!-)[\w.-]*\/[\w./-]*\.\w+)\2\s*$/;
+const SHELL_SYNTAX = /["';&|<>$`\\()\r\n]/;
+// Single quotes are literal; inside double quotes only $ and a backtick can run something.
+const QUOTED_TEXT = /'[^'\r\n]*'|"(?:[^"\\$`\r\n]|\\[^\r\n])*"/g;
+const FINAL_HEAD = /\|\s*head(?:\s+-(?:n\s*)?\d+)?\s*$/;
+const FILE_PATH = /(?:^|[\s'"])([\w.-]*\/[\w./-]*\.\w+)(?=$|[\s'"])/g;
+
+function readPaths(call: InklingToolCall): string[] {
+	const args = isPlainObject(call.function.arguments) ? call.function.arguments : {};
+	switch (call.function.name) {
+		case "read_file":
+		case "grep_files":
+			return typeof args.path === "string" ? [args.path] : [];
+		case "shell": {
+			if (typeof args.command !== "string") return [];
+			// `grep -n "a\|b" file | head -20` only reads.
+			const command = args.command.replace(FINAL_HEAD, "");
+			if (SHELL_SYNTAX.test(command.replace(QUOTED_TEXT, "Q"))) return [];
+			const sedPrint = SED_PRINT_COMMAND.exec(command);
+			if (sedPrint) return [sedPrint[3]!];
+			if (!SIMPLE_READ_COMMAND.test(command) ||
+				/\s--(?:pre|hostname-bin)(?=[\s=]|$)/.test(command)) return [];
+			return Array.from(command.matchAll(FILE_PATH), (match) => match[1]!);
+		}
+		default:
+			return [];
+	}
+}
+
+function announcesChangeThenRereads(
+	reasoning: string,
+	content: string,
+	call: InklingToolCall,
+	messages: readonly InklingChatMessage[],
+): boolean {
+	const said = content.trim() ? content : reasoning.trim().split(/(?<=[.!?])\s+/).slice(-2).join(" ");
+	if (!ANNOUNCES_CHANGE.test(said)) return false;
+	const paths = readPaths(call);
+	return paths.length === 1 && messages.some((message) =>
+		message.role === "assistant" && message.tool_calls?.some((previous) =>
+			readPaths(previous).includes(paths[0]!)));
+}
+
+/**
  * The model sometimes copies tab-indented lines into edit_file one tab short on every line, and after the
  * failure it often gives up on edit_file. If old_string appears in no tool result but does with one more
  * tab on each line, add that tab to old_string and new_string. In saved fx sessions this matched all 22
@@ -643,6 +849,67 @@ function repairEditIndent(tc: InklingToolCall, texts: () => readonly string[]): 
 	const shifted = oneMoreTab(oldText);
 	if (texts().some((t) => t.includes(oldText)) || !texts().some((t) => t.includes(shifted))) return tc;
 	return { ...tc, function: { ...tc.function, arguments: { ...args, old_string: shifted, new_string: oneMoreTab(newText) } } };
+}
+
+/**
+ * Inkling writes arguments in alphabetical order, so edit_file's path comes last, and a compressed model sometimes
+ * leaves it out. Fill it in only when old_string was shown by read_file results that all name the same file. If any
+ * other tool result may show the text, or an earlier call wrote it to another file, leave the call alone. A search
+ * limited to that same file is fine.
+ */
+function repairEditPath(
+	tc: InklingToolCall,
+	tools: readonly InklingToolDefinition[] | undefined,
+	messages: readonly InklingChatMessage[],
+): InklingToolCall {
+	const args = tc.function.arguments;
+	if (tc.function.name !== "edit_file" || !isPlainObject(args) || "path" in args || "file_path" in args) return tc;
+	const { old_string: oldText, new_string: newText } = args;
+	if (typeof oldText !== "string" || typeof newText !== "string" || !oldText.trim()) return tc;
+	const def = tools?.find((t) => (t.function?.name ?? t.name) === "edit_file");
+	const params = def?.function?.parameters ?? def?.parameters;
+	const required = isPlainObject(params) && Array.isArray(params.required) ? params.required : [];
+	const key = ["path", "file_path"].find((k) => required.includes(k));
+	if (!key) return tc;
+	// Deliberately loose: spacing, JSON escapes (cut-off JSON cannot be parsed), and whatever a tool adds around each line are ignored.
+	const squash = (t: string) =>
+		t.replace(/\\+u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))).replace(/\\+[nrtbf]?|[\s\x08]+/g, "");
+	const lines = oldText.split("\n").map(squash).filter(Boolean);
+	const mayShow = (t: string) => {
+		const flat = squash(t);
+		let from = 0;
+		return lines.every((line) => {
+			const at = flat.indexOf(line, from);
+			from = at + line.length;
+			return at >= 0;
+		});
+	};
+	const calls = new Map<string, InklingToolCall>();
+	const readFrom = new Set<string>();
+	// Other places that may hold the text. "" means the file is unknown.
+	const alsoIn = new Set<string>();
+	for (const m of messages) {
+		for (const call of m.tool_calls ?? []) {
+			if (call.id) calls.set(call.id, call);
+			const a = isPlainObject(call.function.arguments) ? call.function.arguments : {};
+			const target = a.path ?? a.file_path;
+			if (typeof target === "string" && [a.new_string, a.content].some((t) => typeof t === "string" && t.includes(oldText))) alsoIn.add(target);
+		}
+		if (m.role !== "tool") continue;
+		const texts = toolResultTexts([m]);
+		const source = calls.get(m.tool_call_id ?? "")?.function;
+		// Only a successful read starts with this header, and it names the file that was opened.
+		const header = source?.name === "read_file" ? /^File: (.+) \(lines \d+-\d+ of \d+\)\n/.exec(texts[0] ?? "") : null;
+		if (header) {
+			if (texts[0]!.slice(header[0].length).replace(/^\d+: /gm, "").includes(oldText)) readFrom.add(header[1]!);
+		} else if (texts.some(mayShow)) {
+			const searched = /^grep_(search|files)$/.test(source?.name ?? "") ? source?.arguments.path : undefined;
+			alsoIn.add(typeof searched === "string" ? searched : "");
+		}
+	}
+	const [path] = readFrom;
+	if (!path || readFrom.size !== 1 || [...alsoIn].some((p) => p !== path)) return tc;
+	return { ...tc, function: { ...tc.function, arguments: { ...args, [key]: path } } };
 }
 
 /** fx wraps command output in JSON, so line breaks reach the model as "\n". Put multi-line fields after the JSON as plain text. */
@@ -782,6 +1049,7 @@ function normalizeTools(rawTools: unknown): InklingToolDefinition[] | undefined 
 interface AppliedToolChoice {
 	tools: InklingToolDefinition[] | undefined;
 	generationPrefix?: string;
+	suppressToolCalls?: boolean;
 }
 
 function applyToolChoice(
@@ -792,7 +1060,13 @@ function applyToolChoice(
 		return { tools };
 	}
 	if (rawToolChoice === "none") {
-		return { tools: undefined };
+		if (!tools || tools.length === 0) return { tools: undefined, suppressToolCalls: true };
+		// Keep full `tools` unchanged so Layer 1 KV prefix cache stays 100% hot; `generationPrefix` opens text and `suppressToolCalls` blocks late calls.
+		return {
+			tools,
+			generationPrefix: `${INKLING_SPECIAL_TOKENS.messageModel}${INKLING_SPECIAL_TOKENS.contentText}`,
+			suppressToolCalls: true,
+		};
 	}
 	if (rawToolChoice === "required") {
 		if (!tools || tools.length === 0) {
@@ -812,7 +1086,8 @@ function applyToolChoice(
 		}
 		const name = match.function?.name ?? match.name!;
 		return {
-			tools: [match],
+			// Keep full `tools` unchanged so Layer 1 KV prefix cache stays 100% hot; `generationPrefix` forces `name`.
+			tools,
 			generationPrefix: `${INKLING_SPECIAL_TOKENS.messageModel}${name}${INKLING_SPECIAL_TOKENS.contentInvokeToolJson}{"name":${JSON.stringify(name)},"args":`,
 		};
 	}
@@ -885,16 +1160,16 @@ const STUCK_STEPS = 4;
  * So leave those steps and every thought before them out of the prompt, and say so instead.
  * `looping` is the calls in such a run when the chat ends with one.
  */
-function hideRepeatedSteps(messages: readonly InklingChatMessage[]): { messages: InklingChatMessage[]; looping: string[] } {
+function hideRepeatedSteps(messages: readonly InklingChatMessage[], tailMin = STUCK_STEPS): { messages: InklingChatMessage[]; looping: string[] } {
 	const out: InklingChatMessage[] = [];
 	const seen = new Set<string>();
 	/** The calls in the current run of repeated steps, and where in `out` it starts. */
 	let run: string[] = [];
 	let runStart = 0;
-	const endRun = () => {
+	const endRun = (min = STUCK_STEPS) => {
 		const calls = run;
 		run = [];
-		if (calls.length < STUCK_STEPS) return [];
+		if (calls.length < min) return [];
 		out.length = runStart;
 		for (const [i, m] of out.entries()) if (m.reasoning_content) out[i] = { ...m, reasoning_content: undefined };
 		const next =
@@ -924,7 +1199,8 @@ function hideRepeatedSteps(messages: readonly InklingChatMessage[]): { messages:
 		}
 		out.push(first, ...results);
 	}
-	const looping = endRun();
+	// A shorter trailing run can be hidden on request (the same call repeated three times in a row).
+	const looping = endRun(tailMin);
 	return { messages: out, looping };
 }
 
@@ -959,7 +1235,7 @@ function escapedPrefix(raw: string, limit: number): string {
 }
 
 /** The newest tool results as they would appear inside JSON tool arguments, where escaping makes them tokenize differently. */
-function escapedToolResults(tokenizer: ByteLevelBpeTokenizer, messages: readonly InklingChatMessage[]): number[] {
+function escapedToolResults(messages: readonly InklingChatMessage[]): string {
 	const texts: string[] = [];
 	let room = MAX_COPY_SOURCE_CHARS;
 	for (let i = messages.length - 1; i >= 0 && room > 0; i--) {
@@ -975,7 +1251,7 @@ function escapedToolResults(tokenizer: ByteLevelBpeTokenizer, messages: readonly
 		texts.push(text);
 		room -= text.length + separatorLength;
 	}
-	return tokenizer.encode(texts.reverse().join("\n"));
+	return texts.reverse().join("\n");
 }
 
 function normalizeStopSequences(raw: unknown): string[] {
@@ -1020,8 +1296,7 @@ function normalizeMaxTokens(raw: unknown, fallback: number, ceiling: number): nu
 }
 
 /**
- * Streaming stop-sequence filter: buffers up to `maxStopLen - 1` trailing characters so
- * a partial stop sequence is never flushed before we know whether it completes.
+ * Hold back possible stop prefixes across streamed deltas, keeping surrogate pairs intact.
  */
 class StopSequenceFilter {
 	private readonly stops: readonly string[];
@@ -1054,6 +1329,19 @@ class StopSequenceFilter {
 			return out;
 		}
 		let cut = this.buf.length - (this.maxLen - 1);
+		// Bound suffix comparisons for arbitrary client input. Longer stops keep the fixed window.
+		if (this.maxLen > 1 && this.maxLen <= 128) {
+			cut = this.buf.length;
+			for (const stop of this.stops) {
+				const start = Math.max(0, this.buf.length - stop.length + 1);
+				for (let i = start; i < cut; i++) {
+					if (this.buf[i] === stop[0] && stop.startsWith(this.buf.slice(i))) {
+						cut = i;
+						break;
+					}
+				}
+			}
+		}
 		// Never end a delta between the two halves of a surrogate pair: each SSE chunk must be valid Unicode.
 		if (cut > 0 && isHighSurrogate(this.buf.charCodeAt(cut - 1))) cut--;
 		if (cut <= 0) return "";
@@ -1753,12 +2041,28 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 
 	// Serialized single-GPU KV state & metrics
 	let committedTokenIds: number[] = [];
+	// Stop can leave the entire prompt in KV, either untouched or restored from a checkpoint.
+	let retryAnchor: { tokenizer: ByteLevelBpeTokenizer; position: number; nextToken: number } | undefined;
 	/** Incremental decoded/canonicalized text for `committedTokenIds[0..cachedPromptLen)` so continuing turns skip full re-decode & re-encode. */
 	let cachedPromptLen = 0;
 	let cachedPromptText = "";
 	let cachedPromptValid = true;
 	let cachedPromptSpecialsOk = true;
 	let cachedPromptTokenizer: ByteLevelBpeTokenizer | null = null;
+
+	// One bounded snapshot. Use concat for fast copies of large ID arrays in Chrome.
+	let cachedCopy: { tokenizer: ByteLevelBpeTokenizer; text: string; ids: number[] } | undefined;
+	function copyTokens(tokenizer: ByteLevelBpeTokenizer, messages: readonly InklingChatMessage[]): number[] {
+		const text = escapedToolResults(messages);
+		const prev = cachedCopy?.tokenizer === tokenizer ? cachedCopy : undefined;
+		if (prev?.text === text) return prev.ids.concat();
+		const ids = prev && tokenizer.encodeWithPrefix
+			? tokenizer.encodeWithPrefix(text, prev.text, prev.ids)
+			: tokenizer.encode(text);
+		cachedCopy = text && ids.length <= MAX_COPY_SOURCE_CHARS ? { tokenizer, text, ids: ids.concat() } : undefined;
+		return ids;
+	}
+
 	const clearCachedPrompt = () => {
 		cachedPromptLen = 0;
 		cachedPromptText = "";
@@ -1771,6 +2075,7 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		seed?: { tokenizer: ByteLevelBpeTokenizer; text: string; specialsOk: boolean },
 	) => {
 		committedTokenIds = next;
+		retryAnchor = undefined;
 		if (seed && next.length > 0) {
 			cachedPromptLen = next.length;
 			cachedPromptText = seed.text;
@@ -1855,15 +2160,24 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 	let decodedSavedChats: Array<{ tokenIds: number[]; text: string; specialsOk: boolean }> = [];
 	let decodedSavedChatsTokenizer: ByteLevelBpeTokenizer | null = null;
 	let loadedRuntime: InklingLoadedRuntime | null = null;
+	let resetRequiredBackend: InklingLoadedRuntime["backend"] | null = null;
 	let activeRequests = 0;
+	let guestActiveRequests = 0;
+	let activeGuestAbort: AbortController | null = null;
+	let activeGuestPreemptReason: string | null = null;
+	let activeRequestSource: string | null = null;
+	let activeRequestPriority: InklingRequestPriority | null = null;
 	let lastTokPerSec = 0;
 	let lastDecodeGpuMs: number | null = null;
 	let lastDraftStats: InklingDraftStats | null = null;
 	let lastTtftMs = 0;
 	let lastReusedKvTokens = 0;
+	let lastPromptTokens = 0;
+	let lastKvMissReason: InklingKvMissReason | null = null;
+	let lastPrefixSource: InklingPrefixSource | null = null;
 	let prefillDoneTokens = 0;
 	let prefillTotalTokens = 0;
-	let prefillMode: "warming" | "prompt" | null = null;
+	let prefillMode: "warming" | "prompt" | "fetching_prefix" | null = null;
 	let activeWarmAbort: AbortController | null = null;
 	let warmSeq = 0;
 	type WarmStatusEntry = {
@@ -1900,10 +2214,51 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		: `call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}_`;
 	const nextToolCallId = () => `${toolCallPrefix}${++toolCallSeq}`;
 
-	// Promise chain mutex ensuring concurrent HTTP requests never interleave GPU KV mutations
-	let queueTail: Promise<void> = Promise.resolve();
+	// Two-tier priority mutex ensuring concurrent HTTP requests never interleave GPU KV mutations,
+	// while interactive foreground UI turns (Playground, Live Voice) jump ahead of queued background
+	// agents/benchmarks without preempting an in-flight GPU pass.
+	interface TurnWaiter {
+		priority: InklingRequestPriority;
+		grant: () => void;
+	}
+	let turnSlotHeld = false;
+	const interactiveWaiters: TurnWaiter[] = [];
+	const normalWaiters: TurnWaiter[] = [];
 	/** Turns waiting, running or still saving their chat. */
 	let openTurns = 0;
+	const queuedTurnCount = (): number => interactiveWaiters.length + normalWaiters.length;
+	const parseRequestPriority = (req: Request): InklingRequestPriority => {
+		const raw = (req.headers.get("x-inkling-priority") || "").trim().toLowerCase();
+		if (raw === "interactive") return "interactive";
+		if (raw === "guest") return "guest";
+		return "normal";
+	};
+	const parseRequestEphemeral = (req: Request, priority: InklingRequestPriority): InklingEphemeralMode => {
+		const raw = (req.headers.get("x-inkling-ephemeral") || "").trim().toLowerCase();
+		if (raw === "strict") return "strict";
+		if (raw === "1" || raw === "true" || raw === "yes") return "standard";
+		return priority === "guest" ? "standard" : false;
+	};
+	const preemptGuest = (reason = "local_user"): boolean => {
+		if (!activeGuestAbort) return false;
+		const ctl = activeGuestAbort;
+		activeGuestAbort = null;
+		activeGuestPreemptReason = reason;
+		if (!ctl.signal.aborted) {
+			ctl.abort(new VolunteerPreemptedError(`Volunteer preempted (${reason})`, "preempted"));
+		}
+		return true;
+	};
+	const parseRequestSource = (req: Request): string | null => {
+		const raw = (req.headers.get("x-inkling-source") || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32);
+		return raw || null;
+	};
+	const classifyKvOutcome = (promptLen: number, reused: number, hadPriorKv: boolean): InklingKvMissReason => {
+		if (promptLen <= 0) return "cold_cache";
+		if (reused >= promptLen - 1 || reused / promptLen >= 0.85) return "full_hit";
+		if (reused > 0) return "partial_hit";
+		return hadPriorKv ? "prefix_changed" : "cold_cache";
+	};
 
 	// Defer automatic background conversation-naming title requests (such as OpenCode's title turn)
 	// while a tool-using coding loop is active or awaiting its next tool-result step, mirroring
@@ -1967,38 +2322,65 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		}
 	};
 
-	async function acquireTurnSlot(signal: AbortSignal): Promise<() => void> {
+	function releaseTurnSlot(): void {
+		openTurns = Math.max(0, openTurns - 1);
+		const next = interactiveWaiters.shift() ?? normalWaiters.shift();
+		if (next) {
+			next.grant();
+			emitStatusChange();
+			return;
+		}
+		turnSlotHeld = false;
+		emitStatusChange();
+	}
+
+	async function acquireTurnSlot(
+		signal: AbortSignal,
+		priority: InklingRequestPriority = "normal",
+	): Promise<() => void> {
 		if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-		const prev = queueTail;
-		let release!: () => void;
-		queueTail = new Promise<void>((res) => {
+		const makeRelease = () => {
 			let released = false;
-			release = () => {
+			return () => {
 				if (released) return;
 				released = true;
-				openTurns--;
-				res();
+				releaseTurnSlot();
 			};
-		});
+		};
 		openTurns++;
+		if (!turnSlotHeld) {
+			turnSlotHeld = true;
+			return makeRelease();
+		}
+		const bucket = priority === "interactive" ? interactiveWaiters : normalWaiters;
 		await new Promise<void>((resolve, reject) => {
 			let settled = false;
+			const waiter: TurnWaiter = {
+				priority,
+				grant: () => {
+					signal.removeEventListener("abort", onAbort);
+					if (settled) {
+						releaseTurnSlot();
+						return;
+					}
+					settled = true;
+					resolve();
+				},
+			};
 			const onAbort = () => {
 				if (settled) return;
 				settled = true;
+				const idx = bucket.indexOf(waiter);
+				if (idx >= 0) bucket.splice(idx, 1);
+				openTurns = Math.max(0, openTurns - 1);
+				emitStatusChange();
 				reject(new DOMException("Aborted", "AbortError"));
 			};
+			bucket.push(waiter);
 			signal.addEventListener("abort", onAbort, { once: true });
-			prev.then(() => {
-				signal.removeEventListener("abort", onAbort);
-				if (settled) {
-					release();
-					return;
-				}
-				settled = true;
-				resolve();
-			});
+			emitStatusChange();
 		});
+		const release = makeRelease();
 		if (signal.aborted) {
 			release();
 			throw new DOMException("Aborted", "AbortError");
@@ -2006,36 +2388,108 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		return release;
 	}
 
+	const safeCurrentPosition = (backend: InklingLoadedRuntime["backend"]): number | undefined => {
+		if (!backend.currentPosition) return undefined;
+		try {
+			const pos = backend.currentPosition();
+			return Number.isSafeInteger(pos) && pos >= 0 ? pos : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+	const resetBackendOrThrow = (backend: InklingLoadedRuntime["backend"]): void => {
+		setCommittedTokens([]);
+		unfedTokenId = undefined;
+		lastReusedKvTokens = 0;
+		try {
+			backend.reset();
+			if (resetRequiredBackend === backend) resetRequiredBackend = null;
+		} catch (error) {
+			resetRequiredBackend = backend;
+			throw error;
+		}
+	};
+	const safeResetBackend = (backend: InklingLoadedRuntime["backend"]): void => {
+		try {
+			backend.reset();
+			if (resetRequiredBackend === backend) resetRequiredBackend = null;
+		} catch {
+			resetRequiredBackend = backend;
+		}
+	};
+	const safeIsDeviceLost = (rt?: InklingLoadedRuntime | null): boolean => {
+		if (!rt || !runtime.isDeviceLost) return false;
+		try {
+			return runtime.isDeviceLost(rt) === true;
+		} catch {
+			return false;
+		}
+	};
+	const isValidRewind = (backend: InklingLoadedRuntime["backend"], kept: number, maxPos: number): boolean => {
+		if (!Number.isSafeInteger(kept) || kept <= 0 || kept > maxPos) return false;
+		const cur = safeCurrentPosition(backend);
+		return cur === undefined || cur === kept;
+	};
+
 	/** `backend.restorePrefix(prompt)`; 0 when nothing loads (after a reset if the load failed part-way). */
 	async function restoreBackendPrefix(
 		backend: InklingLoadedRuntime["backend"],
 		promptTokenIds: readonly number[],
 		signal: AbortSignal,
 		activeTokens?: readonly number[],
-	): Promise<number> {
-		if (!backend.restorePrefix || promptTokenIds.length < 2) return 0;
+		restoreOpts?: InklingKvRestoreOptions,
+	): Promise<{ restored: number; source: "opfs" | "cdn_fetched" | null }> {
+		if (!backend.restorePrefix || promptTokenIds.length < 2) return { restored: 0, source: null };
+		const curPos = safeCurrentPosition(backend);
 		const liveTokens =
 			activeTokens &&
 			activeTokens.length > 0 &&
-			(!backend.currentPosition || backend.currentPosition() === activeTokens.length)
+			(!backend.currentPosition || curPos === activeTokens.length)
 				? activeTokens
 				: undefined;
+		let detectedSource: "opfs" | "cdn_fetched" | null = null;
+		const mergedOpts: InklingKvRestoreOptions | undefined = restoreOpts
+			? {
+					...restoreOpts,
+					onSource: (source, meta) => {
+						detectedSource = source;
+						restoreOpts.onSource?.(source, meta);
+					},
+					onRemoteFetchState: (fetching) => {
+						if (fetching) {
+							prefillMode = "fetching_prefix";
+							emitStatusChange();
+						} else if (prefillMode === "fetching_prefix") {
+							prefillMode = null;
+							emitStatusChange();
+						}
+						restoreOpts.onRemoteFetchState?.(fetching);
+					},
+				}
+			: undefined;
 		try {
-			const n = await backend.restorePrefix(promptTokenIds, signal, liveTokens);
-			if (n === 0) return 0;
-			if (n > 0 && n < promptTokenIds.length) return n;
+			const n = await backend.restorePrefix(promptTokenIds, signal, liveTokens, mergedOpts);
+			if (n === 0) return { restored: 0, source: null };
+			if (n > 0 && n < promptTokenIds.length) {
+				return { restored: n, source: detectedSource ?? "opfs" };
+			}
 		} catch (error) {
 			if (
 				isClientAbortError(error, signal) ||
 				isWebGpuBufferOrDeviceError(error) ||
-				(loadedRuntime !== null && runtime.isDeviceLost?.(loadedRuntime) === true)
+				safeIsDeviceLost(loadedRuntime)
 			) {
 				throw error;
 			}
 			// fall through: a failed load may have touched the KV
+		} finally {
+			if (prefillMode === "fetching_prefix") {
+				prefillMode = null;
+				emitStatusChange();
+			}
 		}
-		backend.reset();
-		return 0;
+		resetBackendOrThrow(backend);
+		return { restored: 0, source: null };
 	}
 
 	/**
@@ -2053,8 +2507,8 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		tokenizer: ByteLevelBpeTokenizer,
 		promptTokenIds: readonly number[],
 		start: number,
-	): Promise<number[] | undefined> {
-		if (!backend.sharedStoredPrefix) return undefined;
+	): Promise<{ shared: number; points?: number[] }> {
+		if (!backend.sharedStoredPrefix) return { shared: 0 };
 		let shared = 0;
 		try {
 			const n = await backend.sharedStoredPrefix(promptTokenIds);
@@ -2072,7 +2526,7 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 				last = p;
 			}
 		}
-		return points.length > 0 ? points : undefined;
+		return { shared, points: points.length > 0 ? points : undefined };
 	}
 
 	/** Keep the retained GPU slot until checkpoint export (and interrupted-prefill publication) finishes. */
@@ -2084,20 +2538,8 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 	): Promise<void> {
 		const runFallbackExport = async <T>(run: () => Promise<T>): Promise<T | undefined> => {
 			if (openTurns > 0 || loadedRuntime?.backend !== backend) return undefined;
-			const prev = queueTail;
-			let releaseFallback!: () => void;
-			queueTail = new Promise<void>((res) => {
-				let released = false;
-				releaseFallback = () => {
-					if (released) return;
-					released = true;
-					openTurns--;
-					res();
-				};
-			});
-			openTurns++;
+			const releaseFallback = await acquireTurnSlot(new AbortController().signal, "normal");
 			try {
-				await prev;
 				if (loadedRuntime?.backend !== backend) return undefined;
 				return await run();
 			} finally {
@@ -2122,19 +2564,38 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 	}
 
 	/** `backend.rewindTo(position)`, or 0 when the backend has no checkpoints or the rewind fails. */
-	async function rewindBackend(backend: InklingLoadedRuntime["backend"], position: number): Promise<number> {
+	async function rewindBackend(
+		backend: InklingLoadedRuntime["backend"],
+		position: number,
+		propagateDeviceLoss = false,
+	): Promise<number> {
 		if (!backend.rewindTo || position <= 0) return 0;
 		try {
 			return await backend.rewindTo(position);
-		} catch {
+		} catch (error) {
+			if (propagateDeviceLoss && (isWebGpuBufferOrDeviceError(error) || safeIsDeviceLost(loadedRuntime))) throw error;
 			return 0;
 		}
 	}
 
 	const writtenTokenIds = () => (unfedTokenId === undefined ? committedTokenIds.slice() : [...committedTokenIds, unfedTokenId]);
+	const exportedStateBytes = (state: InklingExportedState | undefined): number => {
+		if (!state) return 0;
+		let sum = 0;
+		for (const part of state.parts) sum += part.byteLength;
+		if (state.children) {
+			for (const child of state.children) sum += exportedStateBytes(child);
+		}
+		return sum;
+	};
 
 	/** Copy the chat in the KV to RAM; if that fails, it is read again later. */
-	async function parkChat(backend: InklingLoadedRuntime["backend"], tokenizer: ByteLevelBpeTokenizer, workload = activeWorkload): Promise<void> {
+	async function parkChat(
+		backend: InklingLoadedRuntime["backend"],
+		tokenizer: ByteLevelBpeTokenizer,
+		workload = activeWorkload,
+		propagateDeviceLoss = false,
+	): Promise<void> {
 		if (!backend.saveChat || committedTokenIds.length > MAX_PARKED_TOKENS) return;
 		try {
 			// A chat over the RAM budget is not copied; the prefix store or a re-read brings it back.
@@ -2148,7 +2609,8 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 			const specialsOk = synced ? synced.specialsOk : specialTokensMatchText(tokenizer, writtenIds, text);
 			const outgrown = (chat: InklingParkedChat) => matchCachedPrefixEnd(text, chat.text) !== null;
 			const total = () => parkedChats.reduce((n, c) => n + c.tokenIds.length, tokenIds.length);
-			const held = () => parkedChats.reduce((n, c) => n + (c.state?.parts.reduce((m, p) => m + p.byteLength, 0) ?? 0), bytes);
+			const held = (incomingBytes: number) =>
+				parkedChats.reduce((n, c) => n + exportedStateBytes(c.state), incomingBytes);
 			// A sweep evicts its own oldest chat before another workload's conversation.
 			const victim = () => {
 				const old = parkedChats.findIndex(outgrown);
@@ -2159,15 +2621,30 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 				return parkedChats.findIndex((chat) => counts.get(chat.workload ?? "") === max);
 			};
 			// Make room before the copy, so the parked chats never exceed the limits.
-			while (parkedChats.length >= MAX_PARKED_CHATS || total() > MAX_PARKED_TOKENS || held() > maxBytes) {
+			while (
+				parkedChats.length > 0 &&
+				(parkedChats.length >= MAX_PARKED_CHATS || total() > MAX_PARKED_TOKENS || held(bytes) > maxBytes)
+			) {
 				parkedChats.splice(victim(), 1);
 			}
 			const state = await backend.saveChat();
+			if (loadedRuntime?.backend !== backend) return;
 			if (state.position === tokenIds.length) {
+				const stateBytes = exportedStateBytes(state);
+				if (stateBytes > maxBytes) return;
 				parkedChats = parkedChats.filter((chat) => !outgrown(chat));
+				while (
+					parkedChats.length > 0 &&
+					(parkedChats.length >= MAX_PARKED_CHATS || total() > MAX_PARKED_TOKENS || held(stateBytes) > maxBytes)
+				) {
+					parkedChats.splice(victim(), 1);
+				}
 				parkedChats.push({ workload, tokenIds, writtenIds, text, specialsOk, state });
 			}
-		} catch {
+		} catch (err) {
+			if (propagateDeviceLoss && (isWebGpuBufferOrDeviceError(err) || safeIsDeviceLost(loadedRuntime))) {
+				throw err;
+			}
 			// parking is an optimization only
 		}
 	}
@@ -2241,15 +2718,12 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 	}
 
 	function resetKv(): void {
+		cachedCopy = undefined;
 		setCommittedTokens([]);
 		unfedTokenId = undefined;
 		lastReusedKvTokens = 0;
 		if (loadedRuntime) {
-			try {
-				loadedRuntime.backend.reset();
-			} catch {
-				// Ignore reset failures on a lost or destroyed GPU backend.
-			}
+			safeResetBackend(loadedRuntime.backend);
 		}
 	}
 
@@ -2267,6 +2741,7 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 	function discardRuntime(): void {
 		// In-memory token positions and parked states belong to the old backend.
 		loadedRuntime = null;
+		resetRequiredBackend = null;
 		decodedSavedChats = [];
 		decodedSavedChatsTokenizer = null;
 		forgetChats();
@@ -2293,8 +2768,15 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 			lastDraftStats,
 			lastTtftMs: lastTtftMs > 0 ? lastTtftMs : ext.lastTtftMs,
 			reusedKvTokens: lastReusedKvTokens,
+			lastPromptTokens,
+			lastKvMissReason,
+			lastPrefixSource,
 			committedKvTokens: committedTokenIds.length,
 			activeRequests,
+			guestActiveRequests,
+			queuedRequests: queuedTurnCount(),
+			activeRequestSource,
+			activeRequestPriority,
 			prefillDoneTokens,
 			prefillTotalTokens,
 			prefillMode,
@@ -2316,6 +2798,14 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		};
 	}
 
+	interface PreparedTurnMeta {
+		backendMode: "single" | "speculative";
+		effectiveSpecMode: "single" | "fixed" | "dynamic";
+		effectiveSpecWidth: number | "dynamic";
+		maxSpecWidth: number;
+		effectiveDecodePipelined: boolean;
+	}
+
 	interface ExecutedTurn {
 		content: string;
 		reasoningContent: string;
@@ -2324,24 +2814,44 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		completionTokens: number;
 		reasoningTokens: number;
 		reusedKvTokens: number;
+		unchangedPrefixTokens: number;
+		prefixSource: InklingPrefixSource;
 		finishReason: "stop" | "tool_calls" | "length";
 		aborted: boolean;
 		tokPerSec: number;
 		ttftMs: number;
 		decodeGpuMs: number | null;
 		draftStats: InklingDraftStats | null;
+		backendMode: "single" | "speculative";
+		effectiveSpecMode: "single" | "fixed" | "dynamic";
+		effectiveSpecWidth: number | "dynamic";
+		maxSpecWidth: number;
+		effectiveDecodePipelined: boolean;
+		completionTokenIds?: number[];
+		loopBreak?: InklingLoopBreak;
 	}
 
 	function completionUsage(turn: ExecutedTurn): OpenAICompletionUsage {
 		const d = turn.draftStats;
 		return {
 			prompt_tokens: turn.promptTokens,
-			prompt_tokens_details: { cached_tokens: turn.reusedKvTokens },
+			prompt_tokens_details: {
+				cached_tokens: turn.reusedKvTokens,
+				prefix_source: turn.prefixSource,
+				unchanged_prefix_tokens: turn.unchangedPrefixTokens,
+			},
 			completion_tokens: turn.completionTokens,
 			completion_tokens_details: { reasoning_tokens: turn.reasoningTokens },
 			total_tokens: turn.promptTokens + turn.completionTokens,
 			decode_gpu_ms: turn.decodeGpuMs,
+			backend_mode: turn.backendMode,
+			spec_mode: turn.effectiveSpecMode,
+			effective_spec_width: turn.effectiveSpecWidth,
+			max_spec_width: turn.maxSpecWidth,
+			decode_pipelined: turn.effectiveDecodePipelined,
 			...(d ? { verify_steps: d.steps, draft_tokens: d.drafted, accepted_draft_tokens: d.accepted } : {}),
+			...(turn.completionTokenIds ? { completion_token_ids: turn.completionTokenIds } : {}),
+			...(turn.loopBreak ? { loop_break: turn.loopBreak } : {}),
 		};
 	}
 
@@ -2354,15 +2864,25 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 			maxNewTokens: number;
 			stopSequences: string[];
 			generationPrefix?: string;
+			suppressToolCalls?: boolean;
 			allowEditRetry?: boolean;
 			powerPolicy: InklingEffectivePowerPolicy;
 			/** `null` or omitted: greedy. A retry after device loss keeps the same seed. */
 			sampling?: InklingSampling | null;
 			/** Set by the speed test. Ordinary chat leaves draft GPU time unmeasured. */
 			timeDraftGpu?: boolean;
+			/** Optional benchmark-scoped fixed speculative verify width (`1..maxSpecWidth`); `1` forces K=1. */
+			specWidth?: number;
+			/** Optional benchmark-scoped decode pipelining override (`true` = pipelined, `false` = serial, omitted = backend default). */
+			decodePipelined?: boolean;
+			/** Optional benchmark opt-in: return exact `completionTokenIds`. */
+			includeTokenIds?: boolean;
+			priority?: InklingRequestPriority;
+			ephemeral?: InklingEphemeralMode;
+			requestSource?: string | null;
 			signal: AbortSignal;
 			/** Signals that serialized loading/tokenization and budget validation have completed. */
-			onPrepared?: () => void;
+			onPrepared?: (meta: PreparedTurnMeta) => void;
 			onContentDelta?: (text: string) => void;
 			onReasoningDelta?: (text: string) => void;
 			onToolCall?: (tc: OpenAIResponseToolCall, index: number) => void;
@@ -2372,25 +2892,80 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		// Still going in circles: let the turn end.
 		const endTurn = !params.generationPrefix && looping.length >= 2 * STUCK_STEPS;
 		if (endTurn) params = { ...params, generationPrefix: `${INKLING_SPECIAL_TOKENS.messageModel}${INKLING_SPECIAL_TOKENS.contentText}` };
+		if (params.signal.aborted) {
+			throw new DOMException("Aborted", "AbortError");
+		}
 		// Preempt any background prefix warm immediately so real user turns never wait behind it
 		// (completed 1K checkpoints stay hot in GPU KV and are reused seamlessly below).
 		if (activeWarmAbort) {
 			activeWarmAbort.abort();
 			activeWarmAbort = null;
 		}
-		activeRequests++;
+		const priority: InklingRequestPriority = params.priority ?? "normal";
+		const isGuestTurn = priority === "guest";
+		const ephemeralMode: InklingEphemeralMode = params.ephemeral ?? (isGuestTurn ? "standard" : false);
+		const isEphemeral = ephemeralMode !== false;
+		const requestSource = params.requestSource ?? null;
+
+		if (isGuestTurn) {
+			// Volunteer guest turns never queue behind the host owner or another guest turn: fail fast so
+			// Community Pool routes immediately to another peer or platform fallback.
+			if (activeRequests > 0 || guestActiveRequests > 0 || turnSlotHeld || queuedTurnCount() > 0) {
+				throw new VolunteerPreemptedError("Volunteer GPU is busy serving a local turn", "volunteer_busy");
+			}
+		} else {
+			// Local-first preemption: abort any active volunteer guest turn immediately so the host owner
+			// reclaims the GPU in <100ms (chunked prefill & per-token decode abort).
+			preemptGuest("local_turn");
+		}
+
+		const callerSignal = params.signal;
+		let guestCtl: AbortController | null = null;
+		let guestSignalCleanup: (() => void) | null = null;
+		if (isGuestTurn) {
+			guestCtl = new AbortController();
+			activeGuestAbort = guestCtl;
+			activeGuestPreemptReason = null;
+			const combined = combineSignals(callerSignal, guestCtl.signal);
+			guestSignalCleanup = combined.cleanup;
+			params = { ...params, signal: combined.signal };
+			guestActiveRequests++;
+		} else {
+			activeRequests++;
+		}
+		emitStatusChange();
 		let release: () => void;
 		try {
-			release = await acquireTurnSlot(params.signal);
+			release = await acquireTurnSlot(params.signal, priority);
 		} catch (err) {
-			activeRequests = Math.max(0, activeRequests - 1);
+			if (isGuestTurn) {
+				if (activeGuestAbort === guestCtl) activeGuestAbort = null;
+				guestSignalCleanup?.();
+				guestActiveRequests = Math.max(0, guestActiveRequests - 1);
+				emitStatusChange();
+				if (guestCtl?.signal.aborted && !callerSignal.aborted) {
+					throw new VolunteerPreemptedError(
+						`Volunteer preempted (${activeGuestPreemptReason || "local_user"})`,
+						"preempted",
+					);
+				}
+			} else {
+				activeRequests = Math.max(0, activeRequests - 1);
+				emitStatusChange();
+			}
 			throw err;
 		}
+		if (!isGuestTurn) {
+			activeRequestSource = requestSource;
+			activeRequestPriority = priority;
+		}
+		emitStatusChange();
 		let preparedNotified = false;
 		try {
 			for (let attempt = 0; ; attempt++) {
 				let kvDirty = false;
 				let initialPrefillDone = false;
+				let interruptedDecode: typeof retryAnchor;
 				// Prompt tokens being prefilled when the KV went dirty (positions after committedTokenIds).
 				let pendingTokens: number[] = [];
 				let emittedAnyOutput = false;
@@ -2400,11 +2975,62 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 					attemptRuntime = rt;
 					if (rt.backend !== loadedRuntime?.backend) discardRuntime();
 					loadedRuntime = rt;
+					// Ephemeral isolation: park any valuable local owner KV chat in RAM first, then reset active KV
+					// so an ephemeral/guest turn NEVER inspects, reuses, or mutates the owner's live chat state.
+					if (isEphemeral && committedTokenIds.length > 0) {
+						if (committedTokenIds.length >= MIN_PARKED_TOKENS) {
+							await parkChat(rt.backend, rt.tokenizer, activeWorkload, true);
+						}
+						resetKv();
+					}
 					if (params.signal.aborted) {
 						throw new DOMException("Aborted", "AbortError");
 					}
 
 					const { tokenizer, backend } = rt;
+					if (resetRequiredBackend === backend) resetBackendOrThrow(backend);
+					const backendMode: "single" | "speculative" = backend.mode ?? "single";
+					const backendMaxSpecWidth = backend.maxSpecWidth ?? (backendMode === "speculative" ? 8 : 1);
+					if (params.specWidth !== undefined) {
+						if (backendMode === "single" && params.specWidth > 1) {
+							throw new InvalidRequestParamError(
+								`spec_width=${params.specWidth} requires a speculative backend (active backend is single-token K=1)`,
+							);
+						}
+						if (params.specWidth > backendMaxSpecWidth) {
+							throw new InvalidRequestParamError(
+								`spec_width=${params.specWidth} exceeds active backend maxSpecWidth (${backendMaxSpecWidth})`,
+							);
+						}
+					}
+					const effectiveSpecMode: "single" | "fixed" | "dynamic" =
+						backendMode === "single"
+							? "single"
+							: params.specWidth !== undefined
+								? "fixed"
+								: (backend.defaultSpecMode ?? "dynamic");
+					const effectiveSpecWidth: number | "dynamic" =
+						backendMode === "single"
+							? 1
+							: params.specWidth !== undefined
+								? params.specWidth
+								: effectiveSpecMode === "fixed"
+									? (backend.defaultSpecWidth ?? backendMaxSpecWidth)
+									: "dynamic";
+					const plannedDecodePipelined = (() => {
+						if (!backend.streamFromAnchor) return false;
+						const requested = params.decodePipelined ?? (backend.defaultPipelined ?? true);
+						const supported = typeof backend.canPipelineDecode === "function" ? backend.canPipelineDecode() : true;
+						return Boolean(requested && supported);
+					})();
+					let effectiveDecodePipelined = plannedDecodePipelined;
+					const preparedMeta: PreparedTurnMeta = {
+						backendMode,
+						effectiveSpecMode,
+						effectiveSpecWidth,
+						maxSpecWidth: backendMaxSpecWidth,
+						effectiveDecodePipelined: plannedDecodePipelined,
+					};
 					// Every turn sets its own sampling before the first prefill picks a token.
 					await backend.setSampling?.(params.sampling ?? null);
 					const stopSet = new Set<number>(opts.stopTokenIds ?? resolveInklingStopIds(tokenizer));
@@ -2420,21 +3046,21 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 							? { ...message, content: plainToolResult(message.content) }
 							: message,
 					);
-					const effectiveMessages = stuckLoopSig
+					// Same call 3 times in a row: hide the repeats and say so, as for longer runs. A notice that forced a sentence
+					// first often got only that sentence, which ends an agent's task.
+					const effectiveMessages = stuckLoopSig && giveUp
 						? [
 								...promptMessages,
 								{
 									role: "user" as const,
-									content: giveUp
-										? "You already ran that exact tool call 3 times in a row with the same result. Do not repeat it — briefly summarize what you found and what different next step to take."
-										: "You already ran that exact tool call 3 times in a row with the same result, so don't repeat it. Say in one sentence what comes next, then do it with a different tool call. If everything is done, give your final answer instead.",
+									content: "You already ran that exact tool call 3 times in a row with the same result. Do not repeat it — briefly summarize what you found and what different next step to take.",
 								},
 							]
 						: promptMessages;
 					const effectiveGenerationPrefix =
 						params.generationPrefix ??
-						(stuckLoopSig ? `${INKLING_SPECIAL_TOKENS.messageModel}${INKLING_SPECIAL_TOKENS.contentText}` : undefined);
-					const promptText = formatInklingChatPrompt(hideRepeatedSteps(effectiveMessages).messages, {
+						(stuckLoopSig && giveUp ? `${INKLING_SPECIAL_TOKENS.messageModel}${INKLING_SPECIAL_TOKENS.contentText}` : undefined);
+					const promptText = formatInklingChatPrompt(hideRepeatedSteps(effectiveMessages, stuckLoopSig && !giveUp ? 2 : STUCK_STEPS).messages, {
 						tools: params.tools,
 						reasoningEffort: params.reasoningEffort,
 						generationPrefix: effectiveGenerationPrefix,
@@ -2451,8 +3077,10 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 					let currentIds: number[] | undefined;
 					let parked: ReturnType<typeof findChat>;
 					let fromStore = false;
+					let longerStoredPrefix = 0;
+					let storedPrefixTokens = 0;
 					if (committedTokenIds.length === 0) {
-						if (promptText.length * 4 >= MIN_PARKED_TOKENS && (parkedChats.length > 0 || backend.savedChats)) {
+						if (!isEphemeral && promptText.length * 4 >= MIN_PARKED_TOKENS && (parkedChats.length > 0 || backend.savedChats)) {
 							const chats = [...parkedChats, ...(await savedChats(backend, tokenizer, MIN_PARKED_TOKENS))];
 							parked = findChat(chats, tokenizer, promptText, maxPromptTokens, MIN_PARKED_TOKENS, getRawPromptIds);
 						}
@@ -2466,7 +3094,7 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 						}
 					} else {
 						let activeKept: KeptMessagePrefixResult | null | undefined;
-						if (activeMatchedEnd === null && (parkedChats.length > 0 || backend.savedChats)) {
+						if (!isEphemeral && activeMatchedEnd === null && (parkedChats.length > 0 || backend.savedChats)) {
 							activeKept = keptMessagePrefix(tokenizer, promptText, activeWrittenIds, activeSynced);
 							const upperShared =
 								activeSynced && activeSynced.specialsOk && tokenizer.canEncodeAfterSpecialBoundary
@@ -2508,7 +3136,8 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 								// still hold most of this prompt. Restoring that beats rewinding to the little the KV shares.
 								if (!parked && backend.restorePrefix && backend.storedPrefixLength) {
 									try {
-										fromStore = (await backend.storedPrefixLength(currentIds)) >= minTokens;
+										storedPrefixTokens = await backend.storedPrefixLength(currentIds);
+										fromStore = storedPrefixTokens >= minTokens;
 									} catch {
 										// the lookup is an optimization only
 									}
@@ -2520,11 +3149,13 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 						try {
 							// A parked chat is a cheaper restore, but not when the store has strictly more of this exact prompt.
 							// Keep the parked chat as a fallback until the store import succeeds.
-							fromStore = (await backend.storedPrefixLength(parked.ids)) > parked.chat.tokenIds.length;
+							longerStoredPrefix = await backend.storedPrefixLength(parked.ids);
+							fromStore = longerStoredPrefix > parked.chat.tokenIds.length;
 						} catch {
 							// the lookup is an optimization only
 						}
 					}
+					const hadPriorKv = committedTokenIds.length > 0;
 					const getColdIds = () => (parked ? getRawPromptIds() : currentIds!);
 					let promptTokenIds = parked?.ids ?? currentIds!;
 					let promptVerifiedSpecials: boolean | null = parked ? parked.verifiedPromptSpecials : currentVerifiedSpecials;
@@ -2548,9 +3179,10 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 						return params.maxNewTokens;
 					};
 					const notifyPrepared = () => {
+						params.signal.throwIfAborted();
 						if (!preparedNotified) {
 							preparedNotified = true;
-							params.onPrepared?.();
+							params.onPrepared?.(preparedMeta);
 						}
 					};
 					let effectiveMaxNewTokens = validatePromptBudget(promptTokenIds.length);
@@ -2560,32 +3192,74 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 						notifyPrepared();
 					}
 
-					// Multi-turn KV prefix reuse: match longest exact prefix against tokens currently in KV,
-					// leaving at least 1 token in delta so `prefillDelta` returns the next anchor token.
-					let prefixMatch = Math.min(sharedLength(committedTokenIds, promptTokenIds), promptTokenIds.length - 1);
+					// Normally leave one token for prefillDelta to compute the anchor. An exact greedy retry
+					// can use the previous result. Resets, backend changes and restores clear it via setCommittedTokens.
+					const shared = sharedLength(committedTokenIds, promptTokenIds);
+					// Count the overlap we already know, even when a restore or rewind has to start earlier.
+					let heldPrefixTokens = Math.max(shared, parked?.chat.tokenIds.length ?? 0, longerStoredPrefix, storedPrefixTokens);
+					// After a switch to the cold encoding the lengths above count a different encoding. Re-measure the parked text
+					// in the served ids; later store lookups on the served ids add to it.
+					let parkedTextIds: number[] | undefined;
+					const heldAfterColdSwitch = () =>
+						parked ? sharedLength(promptTokenIds, (parkedTextIds ??= tokenizer.encode(tokenizer.decode(parked.chat.tokenIds)))) : 0;
+					const retryToken = retryAnchor && !params.sampling && !parked && !fromStore &&
+						retryAnchor.tokenizer === tokenizer && activeWorkload === params.workloadKey &&
+						retryAnchor.position === shared && shared === committedTokenIds.length && shared === promptTokenIds.length &&
+						safeCurrentPosition(backend) === shared && !safeIsDeviceLost(rt)
+						? retryAnchor.nextToken : undefined;
+					retryAnchor = undefined;
+					let prefixMatch = retryToken !== undefined ? shared : Math.min(shared, promptTokenIds.length - 1);
+					const prefixCuts = computeCanonicalPrefixCuts(promptText, promptTokenIds, tokenizer);
+					let turnPrefixSource: InklingPrefixSource = prefixMatch > 0 ? "gpu_ram" : "cold_prefill";
 					// A diverging prompt (new session with the same tools/system prompt, or a re-rendered earlier turn) resumes
 					// from the latest KV checkpoint inside the shared prefix when the backend keeps them; otherwise reset.
 					// Time to first token includes that rewind.
 					const tTurnStart = nowMs(opts.now);
 					let checkpointAt: number[] | undefined;
 					let triedStoreRestore = false;
+					let shorterFallback: number[] | undefined;
+					params.signal.throwIfAborted();
 					// Another chat takes over: park this one, and load the parked chat that the prompt continues. Loading it
 					// replaces everything in the KV, including the part the two chats share.
-					if (parked && !fromStore) parkedChats = parkedChats.filter((c) => c !== parked!.chat);
-					if (committedTokenIds.length - (parked || fromStore ? 0 : prefixMatch) >= MIN_PARKED_TOKENS) await parkChat(backend, tokenizer);
-					activeWorkload = params.workloadKey;
+					let detachedParkedChat: InklingParkedChat | undefined;
+					if (parked && !fromStore) {
+						if (parked.chat.state) detachedParkedChat = parked.chat;
+						parkedChats = parkedChats.filter((c) => c !== parked!.chat);
+					}
+					if (committedTokenIds.length - (parked || fromStore ? 0 : prefixMatch) >= MIN_PARKED_TOKENS) {
+						await parkChat(backend, tokenizer, activeWorkload, true);
+					}
+					if (params.signal.aborted) {
+						if (detachedParkedChat && loadedRuntime?.backend === backend && !parkedChats.includes(detachedParkedChat)) {
+							const maxBytes = backend.maxSavedChatBytes ?? Number.POSITIVE_INFINITY;
+							const totalTokens = parkedChats.reduce((n, c) => n + c.tokenIds.length, detachedParkedChat.tokenIds.length);
+							const totalBytes = parkedChats.reduce((n, c) => n + exportedStateBytes(c.state), exportedStateBytes(detachedParkedChat.state));
+							if (parkedChats.length < MAX_PARKED_CHATS && totalTokens <= MAX_PARKED_TOKENS && totalBytes <= maxBytes) {
+								parkedChats.push(detachedParkedChat);
+							}
+						}
+						params.signal.throwIfAborted();
+					}
+					if (!isEphemeral) activeWorkload = params.workloadKey;
 					unfedTokenId = undefined;
 					const restoringSavedChatFromStore = Boolean(parked && !parked.chat.state && backend.restorePrefix && backend.currentPosition);
 					if ((fromStore || restoringSavedChatFromStore) && backend.currentPosition && backend.restorePrefix) {
-						const activePosition = backend.currentPosition();
+						const activePosition = safeCurrentPosition(backend);
 						fromStore = false;
 						triedStoreRestore = true;
 						params.signal.throwIfAborted();
 						let restored: number;
+						let restoreSrc: "opfs" | "cdn_fetched" | null = null;
 						try {
-							restored = await restoreBackendPrefix(backend, promptTokenIds, params.signal, committedTokenIds);
+							const r = await restoreBackendPrefix(backend, promptTokenIds, params.signal, committedTokenIds, {
+								candidateLengths: prefixCuts,
+								...(parked?.chat.state ? { minRestoreTokens: parked.chat.tokenIds.length } : {}),
+							});
+							restored = r.restored;
+							restoreSrc = r.source;
 						} catch (err) {
-							if (backend.currentPosition() !== activePosition) resetKv();
+							const curPos = safeCurrentPosition(backend);
+							if (curPos === undefined || curPos !== activePosition) resetKv();
 							throw err;
 						}
 						if (restored > 0) {
@@ -2596,6 +3270,7 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 									: coldIds.length + effectiveMaxNewTokens <= activeContextWindow;
 								if (coldFitsBudget && sharedLength(promptTokenIds, coldIds) >= restored) {
 									promptTokenIds = coldIds;
+									heldPrefixTokens = heldAfterColdSwitch();
 									promptVerifiedSpecials = tokenizer.canEncodeAfterSpecialBoundary;
 									if (clampMaxTokens) {
 										effectiveMaxNewTokens = Math.min(params.maxNewTokens, activeContextWindow - promptTokenIds.length);
@@ -2615,25 +3290,34 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 							}
 							setCommittedTokens(promptTokenIds.slice(0, restored), restoredSeed);
 							prefixMatch = restored;
+							turnPrefixSource = restoreSrc ?? "opfs";
 							params.signal.throwIfAborted();
-							checkpointAt = await storedBranchPoints(backend, tokenizer, promptTokenIds, prefixMatch);
-						} else if (backend.currentPosition() !== activePosition) {
-							backend.reset();
-							setCommittedTokens([]);
-							prefixMatch = 0;
+							const branch = await storedBranchPoints(backend, tokenizer, promptTokenIds, prefixMatch);
+							checkpointAt = branch.points;
+							heldPrefixTokens = Math.max(heldPrefixTokens, branch.shared);
+						} else {
+							const curPos = safeCurrentPosition(backend);
+							if (curPos === undefined || curPos !== activePosition) {
+								resetBackendOrThrow(backend);
+								setCommittedTokens([]);
+								prefixMatch = 0;
+								turnPrefixSource = "cold_prefill";
+							}
 						}
 					}
 					if ((parked && !parked.chat.state) || fromStore) {
 						// The cold start below loads it.
 						if (parked && fromStore) parkedChats = parkedChats.filter((c) => c !== parked!.chat);
-						backend.reset();
+						resetBackendOrThrow(backend);
 						setCommittedTokens([]);
 						prefixMatch = 0;
+						turnPrefixSource = "cold_prefill";
 					} else if (parked) {
 						parkedChats = parkedChats.filter((c) => c !== parked!.chat);
 						try {
+							const curPos = safeCurrentPosition(backend);
 							const keepPrefix =
-								!backend.currentPosition || backend.currentPosition() === committedTokenIds.length
+								!backend.currentPosition || curPos === committedTokenIds.length
 									? sharedLength(committedTokenIds, parked.chat.tokenIds)
 									: 0;
 							await backend.loadChat!(parked.chat.state!, parked.chat.tokenIds, keepPrefix);
@@ -2642,54 +3326,86 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 									? { tokenizer, text: parked.chat.text, specialsOk: parked.chat.specialsOk }
 									: undefined;
 							setCommittedTokens(parked.chat.tokenIds, exactSeed);
+							turnPrefixSource = "parked_ram";
+							// Keep the failed boundary for retries. The next prefill replaces the parked turn checkpoint.
+							if (longerStoredPrefix > parked.chat.tokenIds.length && longerStoredPrefix < promptTokenIds.length) {
+								checkpointAt = [longerStoredPrefix];
+							}
 						} catch (err) {
 							if (
 								isClientAbortError(err, params.signal) ||
 								isWebGpuBufferOrDeviceError(err) ||
-								runtime.isDeviceLost?.(rt) === true
+								safeIsDeviceLost(rt)
 							) {
 								throw err;
 							}
-							backend.reset();
+							resetBackendOrThrow(backend);
 							setCommittedTokens([]);
 							promptTokenIds = getColdIds();
 							promptVerifiedSpecials = tokenizer.canEncodeAfterSpecialBoundary;
 							effectiveMaxNewTokens = validatePromptBudget(promptTokenIds.length);
+							heldPrefixTokens = heldAfterColdSwitch();
+							// A failed parked copy leaves any shorter local saves untried. Include one token for prefill.
+							if (triedStoreRestore) shorterFallback = promptTokenIds.slice(0, parked.chat.tokenIds.length + 1);
+							turnPrefixSource = "cold_prefill";
 						}
 						prefixMatch = committedTokenIds.length;
 					}
 					notifyPrepared();
 					if (prefixMatch < committedTokenIds.length) {
-						const kept = await rewindBackend(backend, prefixMatch);
-						if (kept > 0) {
+						const kept = await rewindBackend(backend, prefixMatch, true);
+						if (isValidRewind(backend, kept, prefixMatch)) {
 							if (kept < prefixMatch && prefixMatch < promptTokenIds.length - 1) checkpointAt = [prefixMatch];
 							setCommittedTokens(committedTokenIds.slice(0, kept));
 							prefixMatch = kept;
+							turnPrefixSource = kept > 0 ? "gpu_ram" : "cold_prefill";
 						} else {
-							backend.reset();
+							resetBackendOrThrow(backend);
 							setCommittedTokens([]);
 							prefixMatch = 0;
+							turnPrefixSource = "cold_prefill";
 						}
-					}
-					// Nothing reusable in memory (cold start, page reload): load the longest stored prefix of this prompt.
-					if (committedTokenIds.length === 0) {
 						params.signal.throwIfAborted();
-						const restored = triedStoreRestore ? 0 : await restoreBackendPrefix(backend, promptTokenIds, params.signal);
-						if (parked && restored < parked.chat.tokenIds.length) {
+					}
+					// Nothing reusable in memory (cold start, page reload, or ephemeral read-only prefix hit) OR live KV matches less
+					// than a canonical Layer 1 prefix (e.g. prompt version upgrade or surface switch): restore from OPFS or fetch
+					// content-addressed prefix from CDN (strict ephemeral mode skips both OPFS and CDN).
+					const hasLongerCanonicalCut = prefixCuts.some((cut) => cut > prefixMatch);
+					if (committedTokenIds.length === 0 || (!triedStoreRestore && ephemeralMode !== "strict" && hasLongerCanonicalCut && backend.restorePrefix)) {
+						params.signal.throwIfAborted();
+						const priorMatch = committedTokenIds.length === 0 ? 0 : prefixMatch;
+						const activeForRestore = committedTokenIds.length > 0 ? committedTokenIds : undefined;
+						let failedUpgrade = 0;
+						const r =
+							(triedStoreRestore && !shorterFallback) || ephemeralMode === "strict"
+								? { restored: 0, source: null as "opfs" | "cdn_fetched" | null }
+								: await restoreBackendPrefix(backend, shorterFallback ?? promptTokenIds, params.signal, activeForRestore, {
+										...(shorterFallback ? { skipIncomingWait: true } : { candidateLengths: prefixCuts }),
+										...(priorMatch > 0 ? {
+											minRestoreTokens: priorMatch,
+											allowShorterAfterReset: true,
+											onUnchangedAfterFailure: (n: number) => { failedUpgrade = Math.max(failedUpgrade, n); },
+										} : {}),
+									});
+						const restored = r.restored;
+						if (committedTokenIds.length === 0 && parked && restored < parked.chat.tokenIds.length) {
 							const coldIds = getColdIds();
 							const coldFitsBudget = clampMaxTokens
 								? coldIds.length < activeContextWindow
 								: coldIds.length + effectiveMaxNewTokens <= activeContextWindow;
 							if (coldFitsBudget && sharedLength(promptTokenIds, coldIds) >= restored) {
 								promptTokenIds = coldIds;
+								heldPrefixTokens = heldAfterColdSwitch();
 								promptVerifiedSpecials = tokenizer.canEncodeAfterSpecialBoundary;
 								if (clampMaxTokens) {
 									effectiveMaxNewTokens = Math.min(params.maxNewTokens, activeContextWindow - promptTokenIds.length);
 								}
 							}
 						}
-						if (restored > 0) {
+						const imported = restored > priorMatch || (restored > 0 && safeCurrentPosition(backend) === restored);
+						if (imported) {
 							const restoredSeed =
+								committedTokenIds.length === 0 &&
 								parked &&
 								!parked.chat.state &&
 								restored === parked.chat.tokenIds.length &&
@@ -2698,9 +3414,28 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 									: undefined;
 							setCommittedTokens(promptTokenIds.slice(0, restored), restoredSeed);
 							prefixMatch = restored;
+							turnPrefixSource = r.source ?? "opfs";
+						} else if (priorMatch > 0) {
+							// A miss leaves the live prefix intact, but a failed import can reset it before returning 0.
+							const pos = safeCurrentPosition(backend);
+							if (pos !== priorMatch) {
+								if (pos === 0) setCommittedTokens([]);
+								else resetBackendOrThrow(backend);
+								prefixMatch = 0;
+							} else if (failedUpgrade > priorMatch && failedUpgrade < promptTokenIds.length) {
+								// Rebuild the failed boundary once so the next retry can resume from it.
+								checkpointAt = [...(checkpointAt ?? []), failedUpgrade];
+							}
 						}
 						params.signal.throwIfAborted();
-						checkpointAt = await storedBranchPoints(backend, tokenizer, promptTokenIds, prefixMatch);
+						if (committedTokenIds.length === 0 || imported) {
+							const branch = await storedBranchPoints(backend, tokenizer, promptTokenIds, prefixMatch);
+							checkpointAt = branch.points;
+							heldPrefixTokens = Math.max(heldPrefixTokens, branch.shared);
+						}
+					}
+					if (prefixMatch <= 0) {
+						turnPrefixSource = "cold_prefill";
 					}
 
 					params.signal.throwIfAborted();
@@ -2714,18 +3449,25 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 							}
 						: undefined;
 					const deltaTokens = promptTokenIds.slice(prefixMatch);
+					if (!isGuestTurn) {
+						lastPromptTokens = promptTokenIds.length;
+						lastReusedKvTokens = prefixMatch;
+						lastKvMissReason = classifyKvOutcome(promptTokenIds.length, prefixMatch, hadPriorKv);
+						lastPrefixSource = turnPrefixSource;
+					}
 					kvDirty = true;
 					pendingTokens = deltaTokens;
-					const reportPrefill = deltaTokens.length >= 256;
+					const reportPrefill = !isGuestTurn && deltaTokens.length >= 256;
 					if (reportPrefill) {
 						prefillMode = "prompt";
 						prefillDoneTokens = 0;
 						prefillTotalTokens = deltaTokens.length;
-						emitStatusChange();
 					}
+					emitStatusChange();
 					let pre: { nextToken: number; gpuMs: number | null };
 					try {
-						pre = await backend.prefillDelta(deltaTokens, {
+						// Yield for prepared SSE headers even when a retry skips the prefill.
+						pre = await (retryToken !== undefined ? { nextToken: retryToken, gpuMs: 0 } : backend.prefillDelta(deltaTokens, {
 							signal: params.signal,
 							...(checkpointAt ? { checkpointAt } : {}),
 							...(turnPacing ? { pacing: turnPacing } : {}),
@@ -2738,7 +3480,7 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 										},
 									}
 								: {}),
-						});
+						}));
 					} finally {
 						if (reportPrefill) {
 							prefillMode = null;
@@ -2761,8 +3503,12 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 					lastReusedKvTokens = prefixMatch;
 					lastError = undefined;
 
+					const allowTools = Boolean(params.tools?.length && !params.suppressToolCalls);
+					const invokeEnc = params.suppressToolCalls ? tokenizer.encode(INKLING_SPECIAL_TOKENS.contentInvokeToolJson) : [];
+					const suppressInvokeTokenId = invokeEnc.length === 1 ? invokeEnc[0] : undefined;
+
 					let parser = new InklingResponseStreamParser({
-						tools: params.tools,
+						tools: allowTools ? params.tools : undefined,
 						toolCallIdFactory: nextToolCallId,
 						specialTokenIds: tokenizer.specialIds,
 					});
@@ -2782,7 +3528,18 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 					let phaseKvStart = committedTokenIds.length;
 					let phaseOutputStart = 0;
 					const emittedToolCalls: OpenAIResponseToolCall[] = [];
+					const emitText = (text: string) => {
+						if (!text) return;
+						emittedAnyOutput = true;
+						contentAcc += text;
+						if (numberedLines) numberedLines.append(text);
+						else if (contentAcc.length >= MIN_CYCLE_CHARS) numberedLines = new NumberedLineWindow(contentAcc);
+						params.onContentDelta?.(text);
+					};
 					const sendToolCall = (call: OpenAIResponseToolCall) => {
+						if (params.suppressToolCalls) return;
+						// Text before a call stays before it, including calls cut short by the token budget.
+						emitText(stopFilter.flush());
 						const buffered = retryCalls ?? heldCalls;
 						if (buffered) {
 							buffered.push(call);
@@ -2793,17 +3550,26 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 						params.onToolCall?.(call, idx);
 					};
 					let contentAcc = "";
+					let numberedLines: NumberedLineWindow | undefined;
 					let reasoningAcc = "";
 					const turnState: { stopReason: "eos" | "stop_seq" | "length" | "aborted" } = { stopReason: "length" };
 					let loopCheckStartIdx = 0;
 					let nextLoopCheckLen = 96;
 					let thinkingBreakTriggered = false;
 					let repetitionBreakTriggered = false;
+					let loopBreak: InklingLoopBreak | undefined;
 					const policyThinkingCap = params.powerPolicy.thinkingOnlyTokenCap;
-					const thinkingOnlyCap =
-						policyThinkingCap >= MAX_THINKING_ONLY_TOKENS
-							? (effectiveMaxNewTokens >= MAX_THINKING_ONLY_TOKENS + 1024 ? MAX_THINKING_ONLY_TOKENS : 0)
-							: (policyThinkingCap > 0 && effectiveMaxNewTokens >= policyThinkingCap + 512 ? policyThinkingCap : 0);
+					let thinkingOnlyCap = 0;
+					if (effectiveMaxNewTokens >= 1024) {
+						const hardCap = policyThinkingCap > 0 ? Math.min(policyThinkingCap, MAX_THINKING_ONLY_TOKENS) : MAX_THINKING_ONLY_TOKENS;
+						// Reserve 35% (minimum 384 tokens) on tool turns, or 25% (minimum 256 tokens) on non-tool turns for visible answer text.
+						const reserve = allowTools
+							? Math.max(384, Math.floor(effectiveMaxNewTokens * 0.35))
+							: Math.max(256, Math.floor(effectiveMaxNewTokens * 0.25));
+						thinkingOnlyCap = Math.min(hardCap, effectiveMaxNewTokens - reserve);
+					} else if (policyThinkingCap > 0 && effectiveMaxNewTokens >= policyThinkingCap + 512) {
+						thinkingOnlyCap = policyThinkingCap;
+					}
 
 					let seenTexts: string[] | undefined;
 					const toolTexts = () => (seenTexts ??= toolResultTexts(params.messages));
@@ -2815,18 +3581,15 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 								reasoningAcc += ev.text;
 								params.onReasoningDelta?.(ev.text);
 							} else if (ev.type === "text_delta" && ev.text) {
-								const safe = stopFilter.push(ev.text);
-								if (safe) {
-									emittedAnyOutput = true;
-									contentAcc += safe;
-									params.onContentDelta?.(safe);
-								}
+								emitText(stopFilter.push(ev.text));
 								if (stopFilter.stopped) {
 									turnState.stopReason = "stop_seq";
 									return;
 								}
 							} else if (ev.type === "tool_call" && ev.toolCall) {
-								const repaired = repairEditIndent(repairShellAction(ev.toolCall, params.tools), toolTexts);
+								if (params.suppressToolCalls) continue;
+								const shifted = repairEditIndent(repairShellAction(ev.toolCall, params.tools), toolTexts);
+								const repaired = repairEditPath(shifted, params.tools, params.messages);
 								for (const call of splitGrepAlternation(repaired, params.tools)) {
 									if (stuckLoopSig || endTurn) {
 										const sig = `${call.function.name}:${JSON.stringify(call.function.arguments ?? {})}`;
@@ -2837,7 +3600,8 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 										emittedToolCalls.length === 0 &&
 										call.function.name !== "edit_file" &&
 										call.function.name !== "write_file" &&
-										saysEditFile(reasoningAcc, contentAcc)
+										(saysEditFile(reasoningAcc, contentAcc) ||
+											announcesChangeThenRereads(reasoningAcc, contentAcc, call, params.messages))
 									) {
 										bindTried = true;
 										heldCalls = [];
@@ -2851,10 +3615,16 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 					const processBurst = (tokens: readonly number[], maxTotal = effectiveMaxNewTokens): boolean => {
 						let limit = tokens.length;
 						let hitStop = false;
+						let hitSuppressedInvoke = false;
 						for (let i = 0; i < tokens.length; i++) {
 							if (hardStops?.has(tokens[i]!)) {
 								limit = i + 1;
 								hitStop = true;
+								break;
+							}
+							if (suppressInvokeTokenId !== undefined && tokens[i] === suppressInvokeTokenId) {
+								limit = i + 1;
+								hitSuppressedInvoke = true;
 								break;
 							}
 							if (generatedTokenIds.length + i + 1 >= maxTotal) {
@@ -2872,14 +3642,16 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 							turnState.stopReason = "stop_seq";
 							return true;
 						}
-						if (hitStop || parsed.stoppedByEos) {
+						if (hitStop || hitSuppressedInvoke || parsed.stoppedByEos) {
 							turnState.stopReason = "eos";
 							return true;
 						}
 						if (generatedTokenIds.length >= maxTotal) {
 							// A budget cut mid-command used to leave the partial call as plain text, which ends the agent's turn.
-							const cut = parser.takeCutOffToolCall();
-							if (cut) sendToolCall({ id: cut.id, type: "function", function: { name: cut.name, arguments: cut.args } });
+							if (!params.suppressToolCalls) {
+								const cut = parser.takeCutOffToolCall();
+								if (cut) sendToolCall({ id: cut.id, type: "function", function: { name: cut.name, arguments: cut.args } });
+							}
 							return true;
 						}
 						const phaseLen = generatedTokenIds.length - loopCheckStartIdx;
@@ -2887,19 +3659,23 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 							nextLoopCheckLen = Math.floor(phaseLen / 16) * 16 + 16;
 							if (
 								hasGreedyTokenRepetitionLoop(generatedTokenIds, loopCheckStartIdx, parser.isThinking) ||
-								(!parser.isThinking && hasNumberedLineCycle(contentAcc))
+								(!parser.isThinking && numberedLines?.hasCycle())
 							) {
 								repetitionBreakTriggered = true;
+								loopBreak = "reply";
 								turnState.stopReason = "eos";
 								// Agents refuse an unfinished call and tell the model, which can try again. As text, it ends their turn.
-								const cut = parser.takeUnfinishedToolCall();
-								if (cut) sendToolCall({ id: cut.id, type: "function", function: { name: cut.name, arguments: cut.args } });
+								if (!params.suppressToolCalls) {
+									const cut = parser.takeUnfinishedToolCall();
+									if (cut) sendToolCall({ id: cut.id, type: "function", function: { name: cut.name, arguments: cut.args } });
+								}
 								return true;
 							}
 						}
 						if (
 							!thinkingBreakTriggered &&
-							thinkingOnlyCap > 0 && !heldCalls && !retryCalls &&
+							// A tool call or answer already being written is not thinking: cutting it would lose the call.
+							thinkingOnlyCap > 0 && parser.isThinking && !heldCalls && !retryCalls &&
 							contentAcc.length === 0 &&
 							emittedToolCalls.length === 0 &&
 							reasoningAcc.length > 0 &&
@@ -2912,7 +3688,12 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 						return false;
 					};
 
-					const copySource = backend.copiesText && params.tools?.length ? escapedToolResults(tokenizer, promptMessages) : undefined;
+					// Prefill supplies the first token. Dynamic turns can widen beyond their default width for copies.
+					const minCopyWidth = backend.minCopyWidth ?? 0;
+					const canCopy = backend.copiesText && effectiveMaxNewTokens > minCopyWidth &&
+						(effectiveSpecWidth === "dynamic" || effectiveSpecWidth >= minCopyWidth);
+					const copySource = canCopy && params.tools?.length ? copyTokens(tokenizer, promptMessages) : undefined;
+					if (!copySource) cachedCopy = undefined;
 					// Decode GPU time only. One missing sample makes the total unknown so a partial sum is not reported as complete.
 					let decodeGpuMs: number | null = 0;
 					const addDecodeGpu = (ms: number | null) => {
@@ -2952,12 +3733,17 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 								...(copySource?.length ? { copySource } : {}),
 								...(turnPacing ? { pacing: turnPacing } : {}),
 								...(params.timeDraftGpu ? { timeDraftGpu: true } : {}),
+								...(params.specWidth !== undefined ? { specWidth: params.specWidth } : {}),
+								...(params.decodePipelined !== undefined ? { pipelined: params.decodePipelined } : {}),
 								signal: params.signal,
 								onToken: (tokenId) => {
 									loopFinished = processBurst([tokenId], maxTotal);
 									return !loopFinished;
 								},
 							});
+							if (typeof stream.pipelined === "boolean") {
+								effectiveDecodePipelined = stream.pipelined;
+							}
 							appendAll(committedTokenIds, stream.fedTokens);
 							kvDirty = false;
 							addDecodeGpu(stream.gpuMs);
@@ -2971,6 +3757,9 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 								: 0;
 						const stepBurstGapMs = stepBurstTokens > 0 ? turnPacing!.decodeBurstGapMs : 0;
 						const stepSleep = turnPacing?.sleep ?? sleepAbortable;
+						const stepOpts = params.specWidth === undefined
+							? { signal: params.signal }
+							: { specWidth: params.specWidth, signal: params.signal };
 						let stepBurstCount = 0;
 						while (!loopFinished && generatedTokenIds.length < maxTotal) {
 							if (params.signal.aborted) {
@@ -2979,7 +3768,12 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 							}
 							const remaining = maxTotal - generatedTokenIds.length;
 							kvDirty = true;
-							const step = await backend.stepFromAnchor(curAnchor, remaining);
+							const step = await backend.stepFromAnchor(curAnchor, remaining, stepOpts);
+							if (step.abortedBeforeCommit) {
+								kvDirty = false;
+								turnState.stopReason = "aborted";
+								break;
+							}
 							addDecodeGpu(step.gpuMs);
 							addDraft(1, step.drafted, step.accepted);
 							committedTokenIds.push(curAnchor);
@@ -3014,12 +3808,19 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 					};
 
 					const ttftMs = nowMs(opts.now) - tTurnStart;
-					let finished = processBurst([pre.nextToken], effectiveMaxNewTokens);
+					if (params.signal.aborted) {
+						turnState.stopReason = "aborted";
+					}
+					let finished = turnState.stopReason === "aborted" ? true : processBurst([pre.nextToken], effectiveMaxNewTokens);
 					const anchor = pre.nextToken;
 
 					const tDecodeStart = nowMs(opts.now);
 					if (!finished) {
+						if (backend.rewindTo && !isEphemeral && !params.sampling) {
+							interruptedDecode = { tokenizer, position: promptTokenIds.length, nextToken: anchor };
+						}
 						await runDecodeLoop(anchor, effectiveMaxNewTokens);
+						interruptedDecode = undefined;
 					}
 					// If greedy decoding looped or over-ran inside `<|content_thinking|>` before emitting any
 					// text or tool call, close thinking and transition cleanly into `<|content_text|>` so the
@@ -3033,7 +3834,7 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 						turnState.stopReason !== "aborted"
 					) {
 						// Close the thinking with the markers alone, so the KV holds what the client saw and its next prompt continues it.
-						const hasTools = Boolean(params.tools && params.tools.length > 0);
+						const hasTools = allowTools;
 						const transitionTags = hasTools
 							? `${INKLING_SPECIAL_TOKENS.endMessage}${INKLING_SPECIAL_TOKENS.messageModel}`
 							: `${INKLING_SPECIAL_TOKENS.endMessage}${INKLING_SPECIAL_TOKENS.messageModel}${INKLING_SPECIAL_TOKENS.contentText}`;
@@ -3077,12 +3878,15 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 								...(turnPacing ? { pacing: turnPacing } : {}),
 							});
 							appendAll(committedTokenIds, transitionTokens);
+							pendingTokens = [];
+							kvDirty = false;
 							// Thinking again would use up the answer's tokens and can end the turn with nothing: answer in text.
 							// Only prefill <|content_text|> when `hasTools` left the transition open after <|message_model|>.
 							if (hasTools && contPre.nextToken === tokenizer.encode(INKLING_SPECIAL_TOKENS.contentThinking)[0]) {
 								const contentTextTokens = tokenizer.encode(INKLING_SPECIAL_TOKENS.contentText);
 								if (committedTokenIds.length + contentTextTokens.length < activeContextWindow) {
 									handleEvents(parser.pushText(INKLING_SPECIAL_TOKENS.contentText));
+									kvDirty = true;
 									pendingTokens = contentTextTokens;
 									contPre = await backend.prefillDelta(pendingTokens, {
 										signal: params.signal,
@@ -3090,10 +3894,11 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 										...(turnPacing ? { pacing: turnPacing } : {}),
 									});
 									appendAll(committedTokenIds, pendingTokens);
+									pendingTokens = [];
+									kvDirty = false;
 								}
 							}
-							pendingTokens = [];
-							kvDirty = false;
+							if (repetitionBreakTriggered) loopBreak = "thinking";
 							thinkingBreakTriggered = true;
 							repetitionBreakTriggered = false;
 							loopCheckStartIdx = generatedTokenIds.length;
@@ -3116,12 +3921,7 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 						const tailText = utf8.flush();
 						if (tailText && !stopFilter.stopped) handleEvents(parser.pushText(tailText));
 						if (!stopFilter.stopped) handleEvents(parser.finish().events);
-						const remaining = stopFilter.flush();
-						if (remaining) {
-							emittedAnyOutput = true;
-							contentAcc += remaining;
-							params.onContentDelta?.(remaining);
-						}
+						emitText(stopFilter.flush());
 					}
 
 					// Open the edit the thought named: rewind to the call the model wrote instead, keep everything before it
@@ -3146,10 +3946,12 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 						let kept = 0;
 						if (kvHoldsReply && at > 0 && budget >= 64) {
 							const known = committedTokenIds.slice(0, at);
-							kept = await rewindBackend(backend, at);
-							if (kept > 0) {
+							const rawKept = await rewindBackend(backend, at, true);
+							if (isValidRewind(backend, rawKept, at)) {
+								kept = rawKept;
+								setCommittedTokens(committedTokenIds.slice(0, kept));
+								params.signal.throwIfAborted();
 								kvDirty = true;
-								committedTokenIds.splice(kept);
 								pendingTokens = [...known.slice(kept), ...forced];
 								const contPre = await backend.prefillDelta(pendingTokens, {
 									signal: params.signal,
@@ -3175,13 +3977,18 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 								nextLoopCheckLen = 96;
 								turnState.stopReason = "length";
 								const contMaxTotal = generatedTokenIds.length + budget;
-								if (!processBurst([contPre.nextToken], contMaxTotal)) await runDecodeLoop(contPre.nextToken, contMaxTotal);
+								if (params.signal.aborted) {
+									turnState.stopReason = "aborted";
+								} else if (!processBurst([contPre.nextToken], contMaxTotal)) {
+									await runDecodeLoop(contPre.nextToken, contMaxTotal);
+								}
 									if (!params.signal.aborted) {
 										handleEvents(parser.pushText(utf8.flush()));
 										handleEvents(parser.finish().events);
 									}
-							} else if (backend.currentPosition && backend.currentPosition() !== committedTokenIds.length) {
-								resetKv();
+							} else if (backend.currentPosition) {
+								const curPos = safeCurrentPosition(backend);
+								if (curPos === undefined || curPos !== committedTokenIds.length) resetKv();
 							}
 						}
 						const retried = retryCalls?.length === 1 ? retryCalls[0] : undefined;
@@ -3194,14 +4001,15 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 								// A truncated replacement leaves the original tool call intact.
 							}
 							if (turnState.stopReason === "eos" && retried && isPlainObject(args) &&
-								typeof args.path === "string" && args.path.length > 0 &&
+								((typeof args.path === "string" && args.path.length > 0) ||
+									(typeof args.file_path === "string" && args.file_path.length > 0)) &&
 								typeof args.old_string === "string" && typeof args.new_string === "string") {
 								sendToolCall(retried);
 							} else {
 								if (kept > 0) {
 									// Retain the checkpoint before the rejected edit for the next turn.
-									const restored = await rewindBackend(backend, at);
-									if (restored > 0) committedTokenIds.splice(restored);
+									const restored = await rewindBackend(backend, at, true);
+									if (isValidRewind(backend, restored, at)) setCommittedTokens(committedTokenIds.slice(0, restored));
 									else resetKv();
 									unfedTokenId = undefined;
 									generatedTokenIds.length = 0;
@@ -3217,6 +4025,15 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 					const fedCount = committedTokenIds.length - phaseKvStart;
 					const emittedCount = generatedTokenIds.length - phaseOutputStart;
 					if (
+						!isEphemeral &&
+						turnState.stopReason === "aborted" && params.signal.aborted && !params.sampling &&
+						phaseOutputStart === 0 && fedCount === 0 && committedTokenIds.length === promptTokenIds.length &&
+						safeCurrentPosition(backend) === promptTokenIds.length
+					) {
+						retryAnchor = { tokenizer, position: promptTokenIds.length, nextToken: pre.nextToken };
+					}
+					if (
+						!isEphemeral &&
 						turnState.stopReason === "length" && !params.signal.aborted &&
 						emittedCount === fedCount + 1 &&
 						committedTokenIds.slice(phaseKvStart).every((id, i) => id === generatedTokenIds[phaseOutputStart + i])
@@ -3226,13 +4043,22 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 
 					const decodeTokens = Math.max(0, generatedTokenIds.length - 1);
 					const tokPerSec = decodeMs > 0 && decodeTokens > 0 ? (decodeTokens * 1000) / decodeMs : 0;
-					lastTtftMs = ttftMs;
-					lastDecodeGpuMs = decodeGpuMs;
-					lastDraftStats = draftStats;
-					if (tokPerSec > 0) lastTokPerSec = tokPerSec;
-					lastError = undefined;
+					if (!isGuestTurn) {
+						lastTtftMs = ttftMs;
+						lastDecodeGpuMs = decodeGpuMs;
+						lastDraftStats = draftStats;
+						if (tokPerSec > 0) lastTokPerSec = tokPerSec;
+						lastError = undefined;
+					}
 
-					if (turnState.stopReason !== "aborted" && backend.persistPrefixes) {
+					if (isGuestTurn && guestCtl?.signal.aborted && !callerSignal.aborted) {
+						throw new VolunteerPreemptedError(
+							`Volunteer preempted (${activeGuestPreemptReason || "local_user"})`,
+							"preempted",
+						);
+					}
+
+					if (!isEphemeral && turnState.stopReason !== "aborted" && !params.signal.aborted && backend.persistPrefixes) {
 						const releaseAfterPersist = release;
 						release = () => {};
 						schedulePersist(backend, committedTokenIds.slice(), releaseAfterPersist);
@@ -3253,18 +4079,28 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 						completionTokens: generatedTokenIds.length,
 						reasoningTokens: reasoningTokensBefore + parser.reasoningTokens,
 						reusedKvTokens: prefixMatch,
+						unchangedPrefixTokens: Math.max(prefixMatch, Math.min(heldPrefixTokens, promptTokenIds.length)),
+						prefixSource: turnPrefixSource,
 						finishReason,
 						aborted: turnState.stopReason === "aborted" || params.signal.aborted,
 						tokPerSec,
 						ttftMs,
 						decodeGpuMs,
 						draftStats,
+						backendMode,
+						effectiveSpecMode,
+						effectiveSpecWidth,
+						maxSpecWidth: backendMaxSpecWidth,
+						effectiveDecodePipelined,
+						...(params.includeTokenIds ? { completionTokenIds: generatedTokenIds.slice() } : {}),
+						...(loopBreak ? { loopBreak } : {}),
 					};
 				} catch (err) {
-					const isAbort = isClientAbortError(err, params.signal);
 					const isDeviceLoss =
-						!isAbort &&
-						(isWebGpuBufferOrDeviceError(err) || (attemptRuntime !== undefined && runtime.isDeviceLost?.(attemptRuntime) === true));
+						isWebGpuBufferOrDeviceError(err) || safeIsDeviceLost(attemptRuntime);
+					const isGuestPreempted =
+						!isDeviceLoss && isGuestTurn && Boolean(guestCtl?.signal.aborted && !callerSignal.aborted);
+					const isAbort = !isDeviceLoss && !isGuestPreempted && isClientAbortError(err, params.signal);
 					if (isDeviceLoss) {
 						const errMsg = err instanceof Error ? err.message : String(err);
 						discardRuntime();
@@ -3273,37 +4109,54 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 						} catch {
 							// Best-effort teardown of dead GPU device.
 						}
-						if (attempt === 0 && !emittedAnyOutput && !params.signal.aborted && typeof runtime.invalidate === "function") {
+						if (attempt === 0 && !isGuestTurn && !emittedAnyOutput && !params.signal.aborted && typeof runtime.invalidate === "function") {
 							// Transparently recover once from transient WebGPU device loss (e.g. Metal watchdog/contention)
 							// before any tokens were streamed to the caller.
 							continue;
 						}
-						lastError = errMsg;
-						throw err;
+						if (!isGuestTurn) lastError = errMsg;
+						throw isWebGpuBufferOrDeviceError(err) ? err : new Error("WebGPU device lost", { cause: err });
 					}
-					// Fix dirty GPU KV before the next turn: cancellation rewinds to the latest completed checkpoint,
-					// exports that exact prefix without partially computed tokens, and only then releases the slot.
-					if (kvDirty) {
+					if (isGuestPreempted) {
+						resetKv();
+						throw err instanceof VolunteerPreemptedError
+							? err
+							: new VolunteerPreemptedError(
+									`Volunteer preempted (${activeGuestPreemptReason || "local_user"})`,
+									"preempted",
+								);
+					}
+					// Rewind a cancelled turn to the last completed checkpoint before the next request.
+					// An interrupted prefill still publishes that checkpoint before the slot is released.
+					// A cancelled decode does not start the normal prefix write, so the next chat is not queued behind it.
+					if (isEphemeral) {
+						resetKv();
+					} else if (kvDirty) {
 						const known = committedTokenIds.concat(pendingTokens);
 						const backend = loadedRuntime?.backend;
 						const kept = isAbort && backend ? await rewindBackend(backend, known.length) : 0;
-						if (kept > 0 && backend) {
+						if (backend && isValidRewind(backend, kept, known.length)) {
 							setCommittedTokens(known.slice(0, kept));
-							if (backend.persistPrefixes) {
+							// A stopped expert upload can throw before decode reports any fed tokens.
+							// Only the exact prompt checkpoint has the original next-token prediction.
+							if (
+								interruptedDecode?.position === kept && kept === known.length &&
+								params.signal.aborted && Object.is(err, params.signal.reason) &&
+								backend === attemptRuntime?.backend && safeCurrentPosition(backend) === kept
+							) retryAnchor = interruptedDecode;
+							if (!initialPrefillDone && backend.persistPrefixes) {
 								const releaseAfterPersist = release;
 								release = () => {};
-								const interruptedPrefill = !initialPrefillDone;
-								const persistence = schedulePersist(backend, committedTokenIds.slice(), releaseAfterPersist, interruptedPrefill);
-								if (interruptedPrefill) await persistence;
+								await schedulePersist(backend, committedTokenIds.slice(), releaseAfterPersist, true);
 							}
 						} else resetKv();
-					} else if (
-						loadedRuntime?.backend.currentPosition &&
-						loadedRuntime.backend.currentPosition() !== committedTokenIds.length
-					) {
-						resetKv();
+					} else if (loadedRuntime?.backend.currentPosition) {
+						const curPos = safeCurrentPosition(loadedRuntime.backend);
+						if (curPos === undefined || curPos !== committedTokenIds.length) {
+							resetKv();
+						}
 					}
-					if (!isAbort && !(err instanceof ContextLengthError)) {
+					if (!isAbort && !isGuestTurn && !(err instanceof ContextLengthError) && !(err instanceof InvalidRequestParamError)) {
 						lastError = err instanceof Error ? err.message : String(err);
 						if (!kvDirty) resetKv();
 					}
@@ -3311,7 +4164,20 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 				}
 			}
 		} finally {
-			activeRequests = Math.max(0, activeRequests - 1);
+			// Ephemeral turns MUST wipe GPU/CPU KV cache synchronously on exit or abort so zero
+			// prompt or completion tokens leak across guests or back into the volunteer's local session.
+			if (isEphemeral) {
+				resetKv();
+			}
+			if (isGuestTurn) {
+				if (activeGuestAbort === guestCtl) activeGuestAbort = null;
+				guestSignalCleanup?.();
+				guestActiveRequests = Math.max(0, guestActiveRequests - 1);
+			} else {
+				activeRequests = Math.max(0, activeRequests - 1);
+				activeRequestSource = null;
+				activeRequestPriority = null;
+			}
 			release();
 		}
 	}
@@ -3325,10 +4191,17 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		let tools: InklingToolDefinition[] | undefined;
 		let stopSequences: string[];
 		let generationPrefix: string | undefined;
+		let suppressToolCalls = false;
 		let reasoningEffort: InklingReasoningEffort | number;
 		let maxNewTokens: number;
 		let sampling: InklingSampling | null;
+		let specWidth: number | undefined;
+		let decodePipelined: boolean | undefined;
+		let includeTokenIds: boolean;
 		await ensurePowerStateReady();
+		if (request.signal.aborted) {
+			return turnErrorResponse(new DOMException("Aborted", "AbortError"), request.signal);
+		}
 		const powerPolicy = resolveCurrentPowerPolicy();
 		const explicitEffort = reqBody.reasoning_effort !== undefined && reqBody.reasoning_effort !== null;
 		const turnDefaultEffort = explicitEffort
@@ -3339,11 +4212,15 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 			const toolChoice = applyToolChoice(reqBody.tool_choice, normalizeTools(reqBody.tools));
 			tools = toolChoice.tools;
 			generationPrefix = toolChoice.generationPrefix;
+			suppressToolCalls = toolChoice.suppressToolCalls === true;
 			stopSequences = normalizeStopSequences(reqBody.stop);
 			reasoningEffort = normalizeReasoningEffort(reqBody.reasoning_effort, turnDefaultEffort);
 			const rawMax = reqBody.max_completion_tokens ?? reqBody.max_tokens;
 			maxNewTokens = normalizeMaxTokens(rawMax, currentDefaultMaxTokens(), currentContextWindow());
 			sampling = resolveSampling(reqBody.temperature, reqBody.seed);
+			specWidth = normalizeSpecWidth(reqBody.spec_width);
+			decodePipelined = normalizeDecodePipelined(reqBody.decode_pipelined);
+			includeTokenIds = normalizeOptionalBoolean(reqBody.include_token_ids, "include_token_ids");
 		} catch (err) {
 			return errorResponse(400, err instanceof Error ? err.message : String(err));
 		}
@@ -3353,14 +4230,17 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		const requestedModel = typeof reqBody.model === "string" && reqBody.model.trim() ? reqBody.model.trim() : modelId;
 		const completionId = makeCompletionId(opts.idFactory);
 		const created = Math.floor(Date.now() / 1000);
+		const requestPriority = parseRequestPriority(request);
+		const requestEphemeral = parseRequestEphemeral(request, requestPriority);
+		const requestSource = parseRequestSource(request);
 
-		if (isBackgroundTitleRequest(messages, tools)) {
+		if (requestPriority !== "guest" && isBackgroundTitleRequest(messages, suppressToolCalls ? undefined : tools)) {
 			await waitForToolLoopPause(request.signal);
 			if (request.signal.aborted) {
 				return turnErrorResponse(new DOMException("Aborted", "AbortError"), request.signal);
 			}
 		}
-		const finishToolTurn = tools && tools.length > 0 ? beginToolTurn() : null;
+		const finishToolTurn = requestPriority !== "guest" && !suppressToolCalls && tools && tools.length > 0 ? beginToolTurn() : null;
 
 		if (!stream) {
 			const { signal, cleanup } = combineSignals(request.signal);
@@ -3374,10 +4254,17 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 					maxNewTokens,
 					stopSequences,
 					generationPrefix,
+					suppressToolCalls,
 					allowEditRetry: reqBody.tool_choice == null || reqBody.tool_choice === "auto",
 					powerPolicy,
 					sampling,
 					timeDraftGpu: reqBody.time_draft_gpu === true,
+					...(specWidth !== undefined ? { specWidth } : {}),
+					...(decodePipelined !== undefined ? { decodePipelined } : {}),
+					...(includeTokenIds ? { includeTokenIds: true } : {}),
+					priority: requestPriority,
+					ephemeral: requestEphemeral,
+					requestSource,
 					signal,
 				});
 				if (turn.aborted) throw new DOMException("Aborted", "AbortError");
@@ -3409,6 +4296,16 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 						"x-inkling-reasoning-effort": String(reasoningEffort),
 						"x-inkling-max-tokens": String(maxNewTokens),
 						"x-inkling-power-profile": powerPolicy.profile,
+						"x-inkling-backend-mode": turn.backendMode,
+						"x-inkling-spec-mode": turn.effectiveSpecMode,
+						"x-inkling-spec-width": String(turn.effectiveSpecWidth),
+						"x-inkling-decode-pipelined": String(turn.effectiveDecodePipelined),
+						"x-inkling-prompt-tokens": String(turn.promptTokens),
+						"x-inkling-cached-tokens": String(turn.reusedKvTokens),
+						"x-inkling-unchanged-prefix-tokens": String(turn.unchangedPrefixTokens),
+						...(requestEphemeral ? { "x-inkling-ephemeral": "1" } : {}),
+						"x-inkling-prefix-source": turn.prefixSource,
+						...(lastKvMissReason && !requestEphemeral ? { "x-inkling-kv-status": lastKvMissReason } : {}),
 					},
 				);
 			} catch (err) {
@@ -3422,12 +4319,13 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		// Streaming SSE (`text/event-stream`)
 		const streamAbort = new AbortController();
 		const { signal, cleanup } = combineSignals(request.signal, streamAbort.signal);
-		const preparation: { complete: boolean; error?: unknown } = { complete: false };
+		const preparation: { complete: boolean; meta?: PreparedTurnMeta; error?: unknown } = { complete: false };
 		let resolvePrepared!: () => void;
 		const whenPrepared = new Promise<void>((resolve) => { resolvePrepared = resolve; });
 		let calledTools = false;
 		let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
 		const stopKeepalive = () => {
+			signal.removeEventListener("abort", stopKeepalive);
 			if (keepaliveTimer !== null) {
 				clearInterval(keepaliveTimer);
 				keepaliveTimer = null;
@@ -3462,6 +4360,7 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 				const startKeepalive = () => {
 					if (sseKeepaliveMs <= 0 || keepaliveTimer !== null || closed || signal.aborted) return;
 					sentSinceKeepalive = false;
+					signal.addEventListener("abort", stopKeepalive, { once: true });
 					keepaliveTimer = setInterval(() => {
 						if (closed || signal.aborted) {
 							stopKeepalive();
@@ -3498,13 +4397,21 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 					maxNewTokens,
 					stopSequences,
 					generationPrefix,
+					suppressToolCalls,
 					allowEditRetry: reqBody.tool_choice == null || reqBody.tool_choice === "auto",
 					powerPolicy,
 					sampling,
 					timeDraftGpu: reqBody.time_draft_gpu === true,
+					...(specWidth !== undefined ? { specWidth } : {}),
+					...(decodePipelined !== undefined ? { decodePipelined } : {}),
+					...(includeTokenIds ? { includeTokenIds: true } : {}),
+					priority: requestPriority,
+					ephemeral: requestEphemeral,
+					requestSource,
 					signal,
-					onPrepared: () => {
+					onPrepared: (meta) => {
 						preparation.complete = true;
+						preparation.meta = meta;
 						resolvePrepared();
 						// Send SSE comment heartbeats (`: ping`) while long cold prefills run so Bun/HTTP
 						// clients do not drop idle connections before the first generated token (#11732).
@@ -3565,6 +4472,18 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 							resolvePrepared();
 							return;
 						}
+						if (err instanceof VolunteerPreemptedError) {
+							enqueueSafe(
+								toSseFrame({
+									error: {
+										message: err.message,
+										type: err.code,
+										code: err.code,
+									},
+								}),
+							);
+							return;
+						}
 						if (!isClientAbortError(err, signal)) {
 							enqueueSafe(
 								toSseFrame({
@@ -3593,9 +4512,10 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		// Keep lazy loading inside the FIFO slot, but do not send SSE headers until the
 		// token budget is known. A context error must reach harnesses as an HTTP 400.
 		await whenPrepared;
-		if (!preparation.complete) {
-			const response = turnErrorResponse(preparation.error, signal);
-			await sseStream.cancel();
+		if (!preparation.complete || signal.aborted) {
+			const err = !preparation.complete ? preparation.error : new DOMException("Aborted", "AbortError");
+			const response = turnErrorResponse(err, signal);
+			await sseStream.cancel().catch(() => {});
 			return response;
 		}
 
@@ -3609,6 +4529,15 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 				"x-inkling-reasoning-effort": String(reasoningEffort),
 				"x-inkling-max-tokens": String(maxNewTokens),
 				"x-inkling-power-profile": powerPolicy.profile,
+				...(requestEphemeral ? { "x-inkling-ephemeral": "1" } : {}),
+				...(preparation.meta
+					? {
+						"x-inkling-backend-mode": preparation.meta.backendMode,
+						"x-inkling-spec-mode": preparation.meta.effectiveSpecMode,
+						"x-inkling-spec-width": String(preparation.meta.effectiveSpecWidth),
+						"x-inkling-decode-pipelined": String(preparation.meta.effectiveDecodePipelined),
+					}
+					: {}),
 			},
 		});
 	}
@@ -3621,7 +4550,7 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		reasoningEffort: InklingReasoningEffort | number,
 		generationPrefix: string | undefined,
 	): Promise<void> {
-		if (activeRequests > 0) {
+		if (activeRequests > 0 || guestActiveRequests > 0) {
 			setWarmStatus({ state: "skipped_busy", mode, seq, doneTokens: 0, totalTokens: 0, reusedTokens: 0, elapsedMs: 0 });
 			return;
 		}
@@ -3636,8 +4565,8 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		let attemptRuntime: InklingLoadedRuntime | undefined;
 		try {
 			release = await acquireTurnSlot(warmCtl.signal);
-			if (activeRequests > 0 || warmCtl.signal.aborted) {
-				setWarmStatus({ state: activeRequests > 0 ? "skipped_busy" : "aborted", mode, seq, doneTokens: 0, totalTokens: 0, reusedTokens: 0, elapsedMs: Math.round(nowMs(opts.now) - t0) });
+			if (activeRequests > 0 || guestActiveRequests > 0 || warmCtl.signal.aborted) {
+				setWarmStatus({ state: activeRequests > 0 || guestActiveRequests > 0 ? "skipped_busy" : "aborted", mode, seq, doneTokens: 0, totalTokens: 0, reusedTokens: 0, elapsedMs: Math.round(nowMs(opts.now) - t0) });
 				return;
 			}
 			const rt = await runtime.ensureReady(warmCtl.signal);
@@ -3654,6 +4583,7 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 			}
 			loadedRuntime = rt;
 			const { tokenizer, backend } = rt;
+			if (resetRequiredBackend === backend) resetBackendOrThrow(backend);
 			const promptText = formatInklingChatPrompt(messages, {
 				tools,
 				reasoningEffort,
@@ -3703,22 +4633,27 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 			}
 			let prefixMatch = Math.min(sharedLength(committedTokenIds, warmIds), warmIds.length - 1);
 			if (committedTokenIds.length - prefixMatch >= MIN_PARKED_TOKENS) {
-				await parkChat(backend, tokenizer);
+				await parkChat(backend, tokenizer, activeWorkload, true);
+				warmCtl.signal.throwIfAborted();
 			}
 			unfedTokenId = undefined;
 			if (prefixMatch < committedTokenIds.length) {
-				const kept = await rewindBackend(backend, prefixMatch);
-				if (kept > 0) {
+				const kept = await rewindBackend(backend, prefixMatch, true);
+				if (isValidRewind(backend, kept, prefixMatch)) {
 					setCommittedTokens(committedTokenIds.slice(0, kept));
 					prefixMatch = kept;
 				} else {
-					backend.reset();
+					resetBackendOrThrow(backend);
 					setCommittedTokens([]);
 					prefixMatch = 0;
 				}
+				warmCtl.signal.throwIfAborted();
 			}
 			if (committedTokenIds.length === 0) {
-				const restored = await restoreBackendPrefix(backend, warmIds, warmCtl.signal);
+				const warmCuts = computeCanonicalPrefixCuts(promptText, warmIds, tokenizer);
+				const { restored } = await restoreBackendPrefix(backend, warmIds, warmCtl.signal, undefined, {
+					candidateLengths: warmCuts,
+				});
 				if (restored > 0) {
 					setCommittedTokens(warmIds.slice(0, restored));
 					prefixMatch = restored;
@@ -3804,16 +4739,24 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 				reusedTokens: prefixMatch,
 				elapsedMs: Math.round(nowMs(opts.now) - t0),
 			});
-			if (checkpointAt && checkpointAt.length > 0 && backend.persistPrefixes && release) {
+			if (
+				checkpointAt &&
+				checkpointAt.length > 0 &&
+				backend.persistPrefixes &&
+				release &&
+				!warmCtl.signal.aborted &&
+				activeRequests === 0 &&
+				guestActiveRequests === 0 &&
+				queuedTurnCount() === 0
+			) {
 				const releaseAfterPersist = release;
 				release = null;
 				schedulePersist(backend, committedTokenIds.slice(), releaseAfterPersist);
 			}
 		} catch (err) {
-			const isAbort = isClientAbortError(err, warmCtl.signal);
 			const isDeviceLoss =
-				!isAbort &&
-				(isWebGpuBufferOrDeviceError(err) || (attemptRuntime !== undefined && runtime.isDeviceLost?.(attemptRuntime) === true));
+				isWebGpuBufferOrDeviceError(err) || safeIsDeviceLost(attemptRuntime);
+			const isAbort = !isDeviceLoss && isClientAbortError(err, warmCtl.signal);
 			if (isDeviceLoss) {
 				const errMsg = err instanceof Error ? err.message : String(err);
 				if (activeWarmAbort === warmCtl) activeWarmAbort = null;
@@ -3828,16 +4771,16 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 				const known = committedTokenIds.concat(pendingTokens);
 				const backend = loadedRuntime?.backend;
 				const kept = isAbort && backend ? await rewindBackend(backend, known.length) : 0;
-				if (kept > 0) {
+				if (backend && isValidRewind(backend, kept, known.length)) {
 					setCommittedTokens(known.slice(0, kept));
 				} else {
 					resetKv();
 				}
-			} else if (
-				loadedRuntime?.backend.currentPosition &&
-				loadedRuntime.backend.currentPosition() !== committedTokenIds.length
-			) {
-				resetKv();
+			} else if (loadedRuntime?.backend.currentPosition) {
+				const curPos = safeCurrentPosition(loadedRuntime.backend);
+				if (curPos === undefined || curPos !== committedTokenIds.length) {
+					resetKv();
+				}
 			}
 			setWarmStatus({
 				state: isAbort ? "aborted" : "error",
@@ -3869,6 +4812,9 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 		if (!bodyRes.ok) return bodyRes.response;
 		const reqBody = bodyRes.value as OpenAIChatCompletionRequest;
 		await ensurePowerStateReady();
+		if (request.signal.aborted) {
+			return turnErrorResponse(new DOMException("Aborted", "AbortError"), request.signal);
+		}
 		const powerPolicy = resolveCurrentPowerPolicy();
 		const explicitEffort = reqBody.reasoning_effort !== undefined && reqBody.reasoning_effort !== null;
 		const turnDefaultEffort = explicitEffort
@@ -3999,6 +4945,9 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 				const u = new URL(request.url, "http://inkling.local");
 				keepParked = u.searchParams.get("keep_parked") === "1" || u.searchParams.get("keep_parked") === "true";
 			} catch { /* default false */ }
+			if (request.signal.aborted) {
+				return turnErrorResponse(new DOMException("Aborted", "AbortError"), request.signal);
+			}
 			if (activeWarmAbort) {
 				activeWarmAbort.abort();
 				activeWarmAbort = null;
@@ -4071,6 +5020,7 @@ export function createInklingOpenAIHandler(opts: InklingOpenAIHandlerOptions): I
 			getPowerPolicy,
 			setPowerMode,
 			resetKv: forgetChats,
+			preemptGuest,
 			releaseRuntime: () => {
 				if (openTurns > 0) return false;
 				discardRuntime();
